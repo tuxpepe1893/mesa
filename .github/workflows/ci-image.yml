@@ -90,7 +90,7 @@ jobs:
           '
 
       - name: Push image to GHCR
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/aurora-wip'
+        if: github.event_name != 'pull_request' && github.repository == 'aurora-silicon/mesa' && github.ref == 'refs/heads/aurora-wip'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
