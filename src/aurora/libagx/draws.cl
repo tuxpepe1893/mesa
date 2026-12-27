@@ -627,6 +627,34 @@ libagx_write_adj_indices(global uint *out, uint64_t index_buffer,
                                : src);
 }
 
+static void
+libagx_write_adj_indices_indirect_emit(global uint *out, uint count, uint first,
+                                       uint vertex_offset,
+                                       uint64_t index_buffer,
+                                       uint index_buffer_range_el,
+                                       uint index_size_B, enum mesa_prim prim,
+                                       uint flatshade_first, uint tid)
+{
+   uint64_t in_buf =
+      index_size_B
+         ? poly_index_buffer(index_buffer, index_buffer_range_el, first,
+                             index_size_B, nir_load_ro_sink_address_poly())
+         : 0;
+   uint in_range_el =
+      index_size_B ? poly_index_buffer_range_el(index_buffer_range_el, first)
+                   : 0;
+
+   for (uint i = tid; i < count; i += 1024) {
+      uint src = poly_map_adj_vertex(i, prim, flatshade_first);
+
+      out[i] =
+         index_size_B
+            ? vertex_offset +
+                 poly_load_index(in_buf, in_range_el, src, index_size_B)
+            : first + src;
+   }
+}
+
 /*
  * The indirect form of libagx_write_adj_indices.  The output index count is
  * not known until the GPU has read the indirect command, so the index buffer
@@ -676,17 +704,10 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
       return;
 
    global uint *out = (global uint *)(heap->base + offs_sh);
-
-   for (uint i = tid; i < count; i += 1024) {
-      uint src = poly_map_adj_vertex(i, prim, flatshade_first);
-
-      out[i] =
-         index_size_B
-            ? vertex_offset + poly_load_index(
-                                 index_buffer + (uint64_t)first * index_size_B,
-                                 index_buffer_range_el, src, index_size_B)
-            : first + src;
-   }
+   libagx_write_adj_indices_indirect_emit(out, count, first, vertex_offset,
+                                          index_buffer, index_buffer_range_el,
+                                          index_size_B, prim, flatshade_first,
+                                          tid);
 }
 
 /*

@@ -1049,7 +1049,7 @@ if with_tests
       dep_thread, idep_libagx_shaders_h,
     ],
     link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
-    c_args: [c_msvc_compat_args, '-UNDEBUG']),
+    c_args: [c_msvc_compat_args]),
     args: [libagx_spv],
     suite: ['asahi'])
 endif

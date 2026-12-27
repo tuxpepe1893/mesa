@@ -6731,6 +6731,299 @@ test_packed_vtx_img_dims_narrowing(void)
         pcs->sync.vtx_dim_vdm_fallback == NULL);
 }
 
+static void
+test_suffix_scoped_member_tail_sync(void)
+{
+   const unsigned k_frag = util_logbase2(HK_SYNC_GFX_FRAG);
+   const unsigned k_img = util_logbase2(HK_SYNC_GFX_IMG);
+   const unsigned k_vb = util_logbase2(HK_SYNC_GFX_VTX_VB);
+   const unsigned k_ubo = util_logbase2(HK_SYNC_GFX_VTX_UBO);
+   const unsigned k_vmem = util_logbase2(HK_SYNC_GFX_VTX_MEM);
+   const unsigned k_xfer = util_logbase2(HK_SYNC_XFER);
+   const unsigned k_comp = util_logbase2(HK_SYNC_COMPUTE);
+   const unsigned k_stamp = util_logbase2(HK_SYNC_STAMP);
+
+   /* 1. xcb=2: CB0 has every vertex gate and trailing TRANSFER -> vertex/
+    * indirect/fragment barriers (including HK_SYNC_XFER_MEM on VDM and
+    * HK_SYNC_XFER on CDM); CB1 is fragment/attachment-only (no vertex gates).
+    * With suffix scoping from CB1, the packet's TA half drops the spurious
+    * vertex/indirect waits while fragment waits and packet->sync.req /
+    * req_vtx_indirect stay intact for later CBs. */
+   for (unsigned exact = 0; exact < 2; ++exact) {
+      struct hk_cmd_buffer *cb_x = new_cmd();
+      cb_x->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x_cs = add_stream(cb_x, true);
+      cb_x->sync.kind_override = 0;
+      x_cs->stats.cmds = 1;
+
+      struct hk_cmd_buffer *cb0 = split(4);
+      struct hk_cmd_buffer *cb1 = split(4);
+      struct hk_cs *r0 = first_cs(cb0);
+      struct hk_cs *r1 = first_cs(cb1);
+      r0->sync.vtx_vb = true;
+      r0->sync.vtx_ubo = true;
+      r0->sync.vtx_mem = true;
+      r0->sync.vtx_indirect = true;
+      r0->sync.vtx_images = true;
+      r0->sync.vtx_img_unsafe = true;
+
+      cb0->sync.req[k_vb][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      cb0->sync.req[k_ubo][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      cb0->sync.req[k_vmem][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      cb0->sync.req[k_img][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      cb0->sync.req[k_frag][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      cb0->sync.req[k_vb][HK_SYNC_VDM].prior = HK_SYNC_XFER_MEM;
+      cb0->sync.req[k_img][HK_SYNC_VDM].prior = HK_SYNC_XFER_MEM;
+      cb0->sync.req_vtx_indirect[HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      cb0->sync.req_vtx_indirect[HK_SYNC_VDM].prior = HK_SYNC_XFER_MEM;
+
+      const struct hk_render_pack_suffix_sync sfx0 = {
+         .carry = hk_sync_full_kinds(r1->sync.kind),
+         .ta_carry = r1->sync.kind,
+         .vtx_indirect = false,
+      };
+      const struct hk_render_pack_suffix_sync sfx1 = {0};
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *pair[2] = {cb0, cb1};
+      hk_render_pack_init(pkt, pcs, pair, 2);
+      uint16_t prec = 0;
+      T("suffix_sync: xcb=2 packet builds cleanly",
+        hk_render_pack_add_ex_suffix(pkt, pcs, cb0, r0, true, false, &prec,
+                                     false, &sfx0) &&
+           hk_render_pack_add_ex_suffix(pkt, pcs, cb1, r1, false, true, &prec,
+                                        false, &sfx1));
+      hk_render_pack_finish(pkt, pcs);
+
+      T("suffix_sync: fragment-only CB1 keeps TA dep clean of CB0 tail barriers",
+        pcs->sync.dep_ta[HK_SYNC_VDM].prior == 0 &&
+           pcs->sync.dep_ta[HK_SYNC_CDM].prior == 0 &&
+           pcs->sync.dep_ta_img_prior == 0 &&
+           pcs->sync.dep_ta_cdm_img_prior == 0 &&
+           (pcs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0);
+      T("suffix_sync: packet->sync.req preserves all CB0 tails for later CBs",
+        (pkt->sync.req[k_vb][HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           (pkt->sync.req[k_ubo][HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           (pkt->sync.req[k_vmem][HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           (pkt->sync.req[k_img][HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           (pkt->sync.req_vtx_indirect[HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           (pkt->sync.req[k_vb][HK_SYNC_VDM].prior & HK_SYNC_XFER_MEM) != 0 &&
+           (pkt->sync.req_vtx_indirect[HK_SYNC_VDM].prior & HK_SYNC_XFER_MEM) !=
+              0);
+
+      /* End-to-end submit: pkt waits on x_cs in fragment half ONLY (TA does
+       * not wait on x_cs), while a following indirect-draw CB still waits on
+       * x_cs in its TA half via pkt->sync.req_vtx_indirect. */
+      struct hk_cmd_buffer *cb_after = split(2);
+      struct hk_cs *r_after = first_cs(cb_after);
+      r_after->sync.vtx_indirect = true;
+      struct hk_cmd_buffer *sub[] = {cb_x, pkt, cb_after};
+      T("suffix_sync: end-to-end submission resolves cleanly",
+        hk_sync_resolve_submit(new_queue(exact != 0), sub, 3, false, false, 0,
+                               NULL));
+      T("suffix_sync: packed render waits on XFER in FRG only, not TA",
+        wait_of(pcs, HK_SYNC_CDM, 0, exact != 0) == x_cs->sync.resolved.index &&
+           pcs->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           pcs->sync.resolved.prior_ta[HK_SYNC_CDM] == 0);
+      T("suffix_sync: later indirect CB still waits on XFER in TA",
+        r_after->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+           x_cs->sync.resolved.index);
+
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+   }
+
+   /* 2. Negative hazard controls: if CB1 sets ANY individual vertex gate
+    * (vtx_vb, vtx_ubo, vtx_mem, vtx_indirect, vtx_images, vtx_exec), CB0's
+    * matching trailing barrier MUST still land on pcs->sync.dep_ta. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      struct hk_cmd_buffer *cb0 = split(3);
+      struct hk_cmd_buffer *cb1 = split(3);
+      struct hk_cs *r0 = first_cs(cb0);
+      struct hk_cs *r1 = first_cs(cb1);
+
+      if (mode == 0) {
+         cb0->sync.req[k_vb][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+         r1->sync.vtx_vb = true;
+      } else if (mode == 1) {
+         cb0->sync.req[k_ubo][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+         r1->sync.vtx_ubo = true;
+      } else if (mode == 2) {
+         cb0->sync.req[k_vmem][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+         r1->sync.vtx_mem = true;
+      } else if (mode == 3) {
+         cb0->sync.req_vtx_indirect[HK_SYNC_CDM].prior = HK_SYNC_XFER;
+         r1->sync.vtx_indirect = true;
+      } else if (mode == 4) {
+         cb0->sync.req[k_img][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+         r1->sync.vtx_images = true;
+         r1->sync.vtx_img_unsafe = true;
+      } else {
+         cb0->sync.req[k_frag][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+         r1->sync.vtx_exec = true;
+      }
+
+      const struct hk_render_pack_suffix_sync sfx0 = {
+         .carry = hk_sync_full_kinds(r1->sync.kind),
+         .ta_carry = r1->sync.kind |
+                     (r1->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+                     (r1->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
+                     hk_sync_stream_vtx_gates(&r1->sync),
+         .vtx_indirect = r1->sync.vtx_indirect,
+      };
+      const struct hk_render_pack_suffix_sync sfx1 = {0};
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *pair[2] = {cb0, cb1};
+      hk_render_pack_init(pkt, pcs, pair, 2);
+      uint16_t prec = 0;
+      T("suffix_sync: negative hazard packet builds cleanly",
+        hk_render_pack_add_ex_suffix(pkt, pcs, cb0, r0, true, false, &prec,
+                                     false, &sfx0) &&
+           hk_render_pack_add_ex_suffix(pkt, pcs, cb1, r1, false, true, &prec,
+                                        false, &sfx1));
+      hk_render_pack_finish(pkt, pcs);
+      T("suffix_sync: CB1 vertex gate preserves TA XFER wait",
+        (pcs->sync.dep_ta[HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+   }
+
+   /* 3. Empty bridge & timestamp-only bridge CBs with suffix scoping. */
+   {
+      struct hk_cmd_buffer *cb0 = split(2);
+      struct hk_cmd_buffer *eb = make_empty_bridge_cb();
+      struct hk_cmd_buffer *cb1 = split(2);
+      first_cs(cb0)->sync.vtx_vb = true;
+      first_cs(cb0)->sync.vtx_indirect = true;
+      eb->sync.req[k_vb][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      eb->sync.req[k_frag][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      eb->sync.req_vtx_indirect[HK_SYNC_CDM].prior = HK_SYNC_XFER;
+
+      const struct hk_render_pack_suffix_sync sfx_frag_only = {
+         .carry = hk_sync_full_kinds(HK_SYNC_GFX),
+         .ta_carry = HK_SYNC_GFX,
+         .vtx_indirect = false,
+      };
+      const struct hk_render_pack_suffix_sync sfx_zero = {0};
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *members[3] = {cb0, eb, cb1};
+      hk_render_pack_init(pkt, pcs, members, 3);
+      uint16_t prec = 0;
+      T("suffix_sync: empty bridge before fragment-only CB1 keeps TA clean",
+        hk_render_pack_add_ex_suffix(pkt, pcs, cb0, first_cs(cb0), true, false,
+                                     &prec, false, &sfx_frag_only) &&
+           (hk_render_pack_add_empty_bridge_suffix(pkt, pcs, eb, &prec,
+                                                   &sfx_frag_only),
+            true) &&
+           hk_render_pack_add_ex_suffix(pkt, pcs, cb1, first_cs(cb1), false,
+                                        true, &prec, false, &sfx_zero) &&
+           pcs->sync.dep_ta[HK_SYNC_CDM].prior == 0 &&
+           (pcs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           (pkt->sync.req[k_vb][HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           (pkt->sync.req_vtx_indirect[HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+
+      /* Negative hazard: empty bridge before CB1 with vtx_indirect MUST wait on TA. */
+      first_cs(cb1)->sync.vtx_indirect = true;
+      const struct hk_render_pack_suffix_sync sfx_ind = {
+         .carry = hk_sync_full_kinds(HK_SYNC_GFX),
+         .ta_carry = HK_SYNC_GFX,
+         .vtx_indirect = true,
+      };
+      pkt = new_cmd();
+      pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      hk_render_pack_init(pkt, pcs, members, 3);
+      prec = 0;
+      T("suffix_sync: empty bridge before indirect CB1 keeps TA wait",
+        hk_render_pack_add_ex_suffix(pkt, pcs, cb0, first_cs(cb0), true, false,
+                                     &prec, false, &sfx_ind) &&
+           (hk_render_pack_add_empty_bridge_suffix(pkt, pcs, eb, &prec,
+                                                   &sfx_ind),
+            true) &&
+           hk_render_pack_add_ex_suffix(pkt, pcs, cb1, first_cs(cb1), false,
+                                        true, &prec, false, &sfx_zero) &&
+           (pcs->sync.dep_ta[HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+
+      /* Timestamp-only CB after CB0 with XFER -> STAMP carries STAMP onto dep
+       * (fragment end), not dep_ta. */
+      struct hk_cmd_buffer *cb0_ts = split(2);
+      struct hk_cmd_buffer *ts_cb = make_ts_only_cb(7, 0, false);
+      struct hk_cmd_buffer *cb1_ts = split(2);
+      cb0_ts->sync.req[k_stamp][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      ts_cb->sync.req[k_vb][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+      const struct hk_render_pack_suffix_sync sfx_before_ts = {
+         .carry = hk_sync_full_kinds(HK_SYNC_GFX | HK_SYNC_STAMP),
+         .ta_carry = HK_SYNC_GFX,
+         .vtx_indirect = false,
+      };
+      pkt = new_cmd();
+      pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *ts_members[3] = {cb0_ts, ts_cb, cb1_ts};
+      hk_render_pack_init(pkt, pcs, ts_members, 3);
+      prec = 0;
+      T("suffix_sync: ts-only CB folds STAMP wait on dep only, not dep_ta",
+        hk_render_pack_add_ex_suffix(pkt, pcs, cb0_ts, first_cs(cb0_ts), true,
+                                     false, &prec, false, &sfx_before_ts) &&
+           (hk_render_pack_add_ts_cb_suffix(pkt, pcs, ts_cb, &prec,
+                                            &sfx_frag_only),
+            true) &&
+           hk_render_pack_add_ex_suffix(pkt, pcs, cb1_ts, first_cs(cb1_ts),
+                                        false, true, &prec, false, &sfx_zero) &&
+           (pcs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0 &&
+           pcs->sync.dep_ta[HK_SYNC_CDM].prior == 0 &&
+           (pkt->sync.req[k_vb][HK_SYNC_CDM].prior & HK_SYNC_XFER) != 0);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pcs->timestamp_end_aliases);
+      util_dynarray_fini(&pkt->sync_pass_records);
+   }
+
+   /* 4. render_pack_chain() guards HK_SYNC_XFER_MEM and
+    * HK_SYNC_CHAIN_COMPUTE_MEM to sq == HK_SYNC_VDM: GFX -> XFER/COMPUTE
+    * promotes HK_SYNC_GFX_MEM on VDM (preserving GFX_MEM -> XFER -> VERTEX
+    * chains), and does not inject HK_SYNC_GFX_MEM onto CDM. */
+   {
+      struct hk_cmd_buffer *cb0 = split(2);
+      struct hk_cmd_buffer *cb1 = split(2);
+      cb0->sync.req[k_xfer][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+      cb0->sync.req[k_xfer][HK_SYNC_CDM].prior = HK_SYNC_GFX;
+      cb0->sync.req[k_comp][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+      cb0->sync.req[k_comp][HK_SYNC_CDM].prior = HK_SYNC_GFX;
+
+      first_cs(cb1)->sync.dep_ta[HK_SYNC_VDM].prior =
+         HK_SYNC_XFER_MEM | HK_SYNC_CHAIN_COMPUTE_MEM;
+      first_cs(cb1)->sync.dep_ta[HK_SYNC_CDM].prior =
+         HK_SYNC_XFER_MEM | HK_SYNC_CHAIN_COMPUTE_MEM;
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *pair[2] = {cb0, cb1};
+      hk_render_pack_init(pkt, pcs, pair, 2);
+      uint16_t prec = 0;
+      T("render_pack_chain: VDM-only XFER_MEM / CHAIN_COMPUTE_MEM guard",
+        hk_render_pack_add(pkt, pcs, cb0, first_cs(cb0), true, false, &prec) &&
+           hk_render_pack_add(pkt, pcs, cb1, first_cs(cb1), false, true,
+                              &prec) &&
+           (pcs->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX_MEM) != 0 &&
+           (pcs->sync.dep_ta[HK_SYNC_CDM].prior & HK_SYNC_GFX_MEM) == 0);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6809,6 +7102,7 @@ main(int argc, char **argv)
       test_slice_preserves_usc_inval_elided();
       test_slice_propagates_summary_flags();
       test_packed_vtx_img_dims_narrowing();
+      test_suffix_scoped_member_tail_sync();
    }
 
    ralloc_free(test_context);

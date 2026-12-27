@@ -138,9 +138,14 @@ struct hk_device_memory {
    void *map;
 
    /* map is this object's own mapping of map_size bytes rather than the
-    * BO's shared one: the BO may be aliased by other memory objects. */
+    * BO's shared one: the BO may be aliased by other memory objects or placed
+    * at an application-reserved virtual address. */
    size_t map_size;
    bool map_owned;
+   /* Fallback for backends without bo_mmap_independent: map lives in bo->_map
+    * at an application-reserved placed address and must be unmapped before the
+    * BO returns to the BO cache on vkFreeMemory. */
+   bool map_placed;
 
    /* The mapping host image copies go through (hk_device_memory_copy_map()),
     * NULL until the first copy. It covers the whole BO and lives until

@@ -1474,6 +1474,12 @@ agx_pressure_schedule(agx_context *ctx)
    const signed spill_budget =
       is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx)
               : (has_spill_budget ? (signed)agx_remat_register_budget(ctx) : 0);
+   const signed pressure_budget =
+      (is_agx3 && ctx->stage == MESA_SHADER_VERTEX &&
+       ctx->early_vertex_outputs && ctx->occupancy_remat_cap > 0 &&
+       ctx->m5_dense_sample_cap == 0)
+         ? MIN2(spill_budget, (signed)ctx->occupancy_remat_cap)
+         : spill_budget;
 
    const unsigned nr_blocks = ctx->num_blocks;
    bool stack_block_has_matmad[128];
@@ -1612,7 +1618,7 @@ agx_pressure_schedule(agx_context *ctx)
       const bool break_peak_ties = is_agx3;
       const enum pressure_result initial =
          pressure_schedule_block(ctx, block, &sctx, &all_nodes, break_peak_ties,
-                                 spill_budget, false, false, false, false,
+                                 pressure_budget, false, false, false, false,
                                  &block_peak);
       bool same_deps = false;
       bool retry_reorder = !has_matmad;
@@ -1621,21 +1627,21 @@ agx_pressure_schedule(agx_context *ctx)
        * retry with LIFO collect/texture-sample draining and independent
        * non-coherent load reordering so pressure scheduling can shrink live
        * load ranges before RA. Non-spilling blocks skip these retries. */
-      if (has_spill_budget && block_peak > spill_budget) {
+      if (has_spill_budget && block_peak > pressure_budget) {
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, has_matmad);
          if (sctx.dag) {
             const enum pressure_result lifo =
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       spill_budget, true, false, false, false,
-                                       &block_peak);
+                                       pressure_budget, true, false, false,
+                                       false, &block_peak);
 
             /* Without independent loads, the pending lists stay empty and
              * reordering cannot change an edge. Both retries would repeat
              * their earlier objective only if the first used peak ties and
              * neither attempt applied a schedule or failed.
              */
-            if (retry_reorder && block_peak > spill_budget &&
+            if (retry_reorder && block_peak > pressure_budget &&
                 ctx->stage == MESA_SHADER_COMPUTE) {
                same_deps = !has_independent_load_candidate(block);
                if (same_deps && break_peak_ties &&
@@ -1644,24 +1650,24 @@ agx_pressure_schedule(agx_context *ctx)
             }
          }
       }
-      if (has_spill_budget && retry_reorder && block_peak > spill_budget) {
+      if (has_spill_budget && retry_reorder && block_peak > pressure_budget) {
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    spill_budget, false, false, false, false,
+                                    pressure_budget, false, false, false, false,
                                     &block_peak);
-         if (block_peak > spill_budget) {
+         if (block_peak > pressure_budget) {
             sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                   &dag_state, false, true);
             if (sctx.dag)
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       spill_budget, true, false, false, false,
-                                       &block_peak);
+                                       pressure_budget, true, false, false,
+                                       false, &block_peak);
          }
       }
 
-      if (has_spill_budget && block_peak > spill_budget &&
+      if (has_spill_budget && block_peak > pressure_budget &&
           (!ra_size16 || !remat_size16)) {
          free(ra_size16);
          free(remat_size16);
@@ -1683,15 +1689,15 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      if (has_spill_budget && block_peak > spill_budget &&
+      if (has_spill_budget && block_peak > pressure_budget &&
           ra_size16 && remat_size16) {
          unsigned nr_orig = 0;
          agx_instr **orig_order = save_block_order(block, &nr_orig);
          if (orig_order) {
             signed best_remat =
                ilp_block_ra_demand_live(ctx, block, remat_size16, live);
-            int64_t best_excess =
-               block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+            int64_t best_excess = block_remat_excess(
+               ctx, block, remat_size16, pressure_budget, live);
             signed best_ra =
                ilp_block_ra_demand_live(ctx, block, ra_size16, live);
             signed best_peak = block_peak;
@@ -1708,12 +1714,12 @@ agx_pressure_schedule(agx_context *ctx)
                signed tmp_peak = 0;
                const enum pressure_result remat =
                   pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                          spill_budget, false, true, false,
+                                          pressure_budget, false, true, false,
                                           false, &tmp_peak);
                const signed cand_remat =
                   ilp_block_ra_demand_live(ctx, block, remat_size16, live);
-               const int64_t cand_excess =
-                  block_remat_excess(ctx, block, remat_size16, spill_budget, live);
+               const int64_t cand_excess = block_remat_excess(
+                  ctx, block, remat_size16, pressure_budget, live);
                const signed cand_ra =
                   ilp_block_ra_demand_live(ctx, block, ra_size16, live);
                if (cand_remat < best_remat ||
@@ -1737,7 +1743,7 @@ agx_pressure_schedule(agx_context *ctx)
                   break;
             }
 
-            if (best_remat > spill_budget) {
+            if (best_remat > pressure_budget) {
                unsigned nr_tex = 0;
                agx_foreach_instr_in_block(block, I) {
                   if (instr_after_logical_end(I))
@@ -1752,12 +1758,12 @@ agx_pressure_schedule(agx_context *ctx)
                   if (sctx.dag) {
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
-                                             true, spill_budget, true, false,
+                                             true, pressure_budget, true, false,
                                              true, false, &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
-                        ctx, block, remat_size16, spill_budget, live);
+                        ctx, block, remat_size16, pressure_budget, live);
                      const signed cand_ra =
                         ilp_block_ra_demand_live(ctx, block, ra_size16, live);
                      if (cand_remat < best_remat ||
@@ -1775,7 +1781,8 @@ agx_pressure_schedule(agx_context *ctx)
                }
             }
 
-            if (best_remat > spill_budget && ctx->stage == MESA_SHADER_VERTEX) {
+            if (best_remat > pressure_budget &&
+                ctx->stage == MESA_SHADER_VERTEX) {
                unsigned nr_vary = 0;
                agx_foreach_instr_in_block(block, I) {
                   if (instr_after_logical_end(I))
@@ -1790,12 +1797,12 @@ agx_pressure_schedule(agx_context *ctx)
                   if (sctx.dag) {
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
-                                             true, spill_budget, true, false,
+                                             true, pressure_budget, true, false,
                                              false, true, &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
-                        ctx, block, remat_size16, spill_budget, live);
+                        ctx, block, remat_size16, pressure_budget, live);
                      const signed cand_ra =
                         ilp_block_ra_demand_live(ctx, block, ra_size16, live);
                      if (cand_remat < best_remat ||
@@ -7401,7 +7408,10 @@ agx_ilp_schedule(agx_context *ctx)
          !ilp_block_writes_memory(block);
       const bool gfx_ilp_candidate = flat_vertex ||
          ((m5_vertex_ilp || agx3b_vertex_ilp) && in_loop[block->index] &&
-          !copy && !loop_samples && (dynamic || occupancy_cap > 0)) ||
+          !copy && !loop_samples &&
+          (dynamic || occupancy_cap > 0 ||
+           (m5_vertex_ilp && ctx->early_vertex_outputs &&
+            ctx->occupancy_remat_cap > 0))) ||
          (agx2_vertex_ilp && in_loop[block->index] && !copy && !loop_samples &&
           (agx2_step_cap > 0 || agx2_subpeak_cap > 0)) ||
          (m5_fragment_ilp &&
@@ -7647,19 +7657,30 @@ agx_ilp_schedule(agx_context *ctx)
                }
             } else {
                const signed peak = ilp_block_peak(ctx, block, size16, memctx);
+               const unsigned vtx_remat_cap =
+                  (ctx->early_vertex_outputs && ctx->m5_dense_sample_cap == 0)
+                     ? ctx->occupancy_remat_cap
+                     : 0u;
                if (flat_vertex) {
                   /* Fetching ahead extends live ranges. Include alignment
                    * rounding for vector loads in the final schedule check,
                    * and leave space for packing at the current occupancy.
                    */
-                  const signed limit =
+                  signed limit =
                      MIN2((signed)budget,
                           agx3b_vertex_ilp ? AGX_ILP_AGX3B_MAX_HALVES
                                            : AGX_ILP_M5_MAX_HALVES);
-                  if (ra_size16 && program_ra_peak > 0 &&
-                      program_ra_peak + 4 <= limit) {
-                     signed top = agx_occupancy_for_register_count(
-                        program_ra_peak).max_registers;
+                  if (vtx_remat_cap > 0)
+                     limit = MIN2(limit, (signed)vtx_remat_cap);
+                  if (ra_size16 && program_ra_peak > 0 && limit > 0) {
+                     signed top =
+                        program_ra_peak <= AGX_NUM_REGS
+                           ? (signed)agx_occupancy_for_register_count(
+                                program_ra_peak)
+                                .max_registers
+                           : limit;
+                     if (vtx_remat_cap > 0)
+                        top = MIN2(top, (signed)vtx_remat_cap);
                      if (agx3b_vertex_ilp &&
                          program_ra_peak <= AGX_ILP_AGX3B_GRANULE_HALVES)
                         top = MIN2(top, AGX_ILP_AGX3B_GRANULE_HALVES);
@@ -7670,20 +7691,33 @@ agx_ilp_schedule(agx_context *ctx)
                          top <= AGX_ILP_AGX3B_GRANULE_HALVES)
                            ? AGX_ILP_M5_OCCUPANCY_MARGIN
                            : 4;
-                     gfx_hard_cap = MIN2(top, limit) - flat_margin;
-                     if (agx3b_vertex_ilp && gfx_hard_cap > 0)
-                        gfx_fwd_cap =
-                           MIN2(AGX_ILP_FS_SAMPLE_HALVES, gfx_hard_cap);
-                     gfx_cap_sizes = ra_size16;
-                     gfx_strict_ra = true;
-                     load_growth = MIN2(gfx_hard_cap - ra_peak,
-                                        AGX_ILP_FS_SAMPLE_HALVES);
+                     if (program_ra_peak + 4 <= limit ||
+                         (vtx_remat_cap > 0 &&
+                          ra_peak + flat_margin < limit)) {
+                        gfx_hard_cap = MIN2(top, limit) - flat_margin;
+                        if (agx3b_vertex_ilp && gfx_hard_cap > 0)
+                           gfx_fwd_cap =
+                              MIN2(AGX_ILP_FS_SAMPLE_HALVES, gfx_hard_cap);
+                        gfx_cap_sizes = ra_size16;
+                        gfx_strict_ra = true;
+                        load_growth = MIN2(gfx_hard_cap - ra_peak,
+                                           AGX_ILP_FS_SAMPLE_HALVES);
+                     }
                   }
                } else if (agx3b_vertex_ilp) {
-                  const signed vtx_cap =
+                  signed vtx_cap =
                      agx_ilp_agx3b_vertex_cap(program_peak, budget);
-                  const signed vtx_ra_cap = agx_ilp_agx3b_vertex_ra_cap(
+                  signed vtx_ra_cap = agx_ilp_agx3b_vertex_ra_cap(
                      program_peak, program_ra_peak, budget);
+                  if (vtx_remat_cap > 0) {
+                     const signed remat_cap =
+                        MAX2(MIN2((signed)vtx_remat_cap, (signed)budget) - 4,
+                             0);
+                     vtx_cap = vtx_cap > 0 ? MIN2(vtx_cap, remat_cap)
+                                           : remat_cap;
+                     vtx_ra_cap = vtx_ra_cap > 0 ? MIN2(vtx_ra_cap, remat_cap)
+                                                 : remat_cap;
+                  }
                   if (vtx_cap > peak && ra_size16 && vtx_ra_cap > 0) {
                      const signed ra_peak =
                         ilp_block_ra_demand(ctx, block, ra_size16, memctx);
@@ -7696,6 +7730,21 @@ agx_ilp_schedule(agx_context *ctx)
                         gfx_cap_sizes = ra_size16;
                         gfx_strict_ra = true;
                      }
+                  }
+               } else if (m5_vertex_ilp && vtx_remat_cap > 0 && ra_size16) {
+                  const signed vtx_limit =
+                     budget > 0
+                        ? MIN2((signed)vtx_remat_cap, (signed)budget)
+                        : (signed)vtx_remat_cap;
+                  const signed vtx_cap = vtx_limit - 4;
+                  const signed ra_peak =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  if (vtx_cap > peak && vtx_cap > ra_peak) {
+                     load_growth =
+                        MIN2(vtx_cap - peak, AGX_ILP_FS_SAMPLE_HALVES);
+                     gfx_hard_cap = vtx_cap;
+                     gfx_cap_sizes = ra_size16;
+                     gfx_strict_ra = true;
                   }
                } else if (m5_fragment_ilp && !dynamic) {
                   /* First try chained bindless-descriptor -> sample batching
@@ -7881,10 +7930,13 @@ agx_ilp_schedule(agx_context *ctx)
                 * pointer-chase stalls at zero modeled register growth. */
                const signed ra_peak =
                   ilp_block_ra_demand(ctx, block, ra_size16, memctx);
-               const signed limit =
+               signed limit =
                   MIN2((signed)budget,
                        agx3b_vertex_ilp ? AGX_ILP_AGX3B_MAX_HALVES
                                         : AGX_ILP_M5_MAX_HALVES);
+               if (ctx->early_vertex_outputs && ctx->occupancy_remat_cap > 0 &&
+                   ctx->m5_dense_sample_cap == 0)
+                  limit = MIN2(limit, (signed)ctx->occupancy_remat_cap);
                if (ra_peak > 0 && ra_peak <= limit &&
                    (!agx3b_vertex_ilp || gfx_hard_cap <= 0 ||
                     ra_peak <= gfx_hard_cap)) {

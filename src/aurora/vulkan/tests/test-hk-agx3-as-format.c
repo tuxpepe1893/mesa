@@ -7,7 +7,6 @@
  * refit programs its pipelines are created from. GEN1 (G17P and the other
  * non-M5 chips) and M5 (G17G/G17S) must not share any of them.
  */
-#undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
 #include "hk_agx3c_acceleration_structure.h"
@@ -24,11 +23,16 @@
 #include "util/hash_table.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
-#include <assert.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. Only
+ * after nir.h: a release libnir has no validation functions to link with.
+ */
+#undef NDEBUG
+#include <assert.h>
 
 static const uint32_t hploc_spv[] = {
 #include "vulkan/runtime/bvh/hploc_internal.spv.h"

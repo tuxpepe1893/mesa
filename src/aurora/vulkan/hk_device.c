@@ -1645,6 +1645,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->vk.shader_ops = &hk_device_shader_ops;
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
+   dev->vk.sync_bind_sparse = true;
    dev->may_alias_memory = hk_device_may_alias_memory(dev, instance);
    simple_mtx_init(&dev->host_alias.lock, mtx_plain);
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);

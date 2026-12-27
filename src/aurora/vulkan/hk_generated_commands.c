@@ -297,9 +297,9 @@ bool
 hk_queue_dgc_vdm(struct hk_cmd_buffer *cmd, uint64_t desc_gpu,
                  uint32_t max_count, bool recycled_ioto_block)
 {
-   assert(desc_gpu != 0);
+   assert(desc_gpu != 0 && max_count > 0);
    const uint32_t total_wgs =
-      DIV_ROUND_UP(max_count + 1u, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      DIV_ROUND_UP(max_count, LIBAGX_DGC_VDM_SEQS_PER_WG);
    uint32_t wg_done = 0;
 
    while (wg_done < total_wgs) {

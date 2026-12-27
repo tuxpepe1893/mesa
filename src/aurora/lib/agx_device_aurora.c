@@ -552,35 +552,16 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       };
       ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_BIND, &bind);
       if (ret) {
-         int saved_errno = errno;
-         /* Best-effort rollback of prior mapped chunks when a multi-chunk bind
-          * fails partway through. */
-         if (off > 0) {
-            for (uint32_t r = 0; r < off; r++) {
-               if (v2_ops[r].op != DRM_AURORA_VM_BIND_OP_UNMAP) {
-                  v2_ops[r].op = DRM_AURORA_VM_BIND_OP_UNMAP;
-                  v2_ops[r].handle = 0;
-                  v2_ops[r].bo_offset = 0;
-                  v2_ops[r].prot = 0;
-               }
-            }
-            for (uint32_t roff = 0; roff < off; roff += max_chunk) {
-               uint32_t rchunk = MIN2(off - roff, max_chunk);
-               struct drm_aurora_vm_bind undo = {
-                  .vm_id = dev->vm_id,
-                  .num_ops = rchunk,
-                  .op_stride = sizeof(*v2_ops),
-                  .ops_ptr = (uintptr_t)(v2_ops + roff),
-               };
-               (void)agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_BIND, &undo);
-            }
-         }
-         errno = saved_errno;
+         if (off > 0)
+            ret = AGX_BO_BIND_PARTIAL;
          break;
       }
    }
-   if (v2_ops != stack_ops)
+   if (v2_ops != stack_ops) {
+      int saved_errno = errno;
       free(v2_ops);
+      errno = saved_errno;
+   }
    return ret;
 }
 

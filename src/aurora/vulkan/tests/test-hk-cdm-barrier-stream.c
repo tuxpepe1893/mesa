@@ -16948,6 +16948,342 @@ test_agx3_non_cdm_src_only_and_batched_att_xfer_mem_write(void)
    }
 }
 
+/* FS2CS dispatches scope cdm_dirty_img_bloom to their actual optimal
+ * non-aliased color attachment(s) across G17P, M5, G18G, and AGX2, while
+ * failing closed to UINT64_MAX on any meta/alias/sparse/linear/external/zero-VA
+ * or texel-buffer hazard, and keeping access_bloom = UINT64_MAX so pre-existing
+ * pending image flushes still materialize before FS2CS reads graphics
+ * descriptors. */
+static void
+test_fs2cs_color_att_write_bloom_scoping(void)
+{
+   uint64_t va_a = UINT64_C(0x81000000);
+   uint64_t va_b = UINT64_C(0x82000000);
+   uint64_t va_c = UINT64_C(0x83000000);
+   uint64_t va_p1 = UINT64_C(0x84000000);
+   const uint64_t bloom_a = hk_sync_image_bloom(va_a);
+   while (hk_sync_image_bloom(va_b) & bloom_a)
+      va_b += UINT64_C(0x10000);
+   const uint64_t bloom_b = hk_sync_image_bloom(va_b);
+   while (hk_sync_image_bloom(va_c) & (bloom_a | bloom_b))
+      va_c += UINT64_C(0x10000);
+   const uint64_t bloom_c = hk_sync_image_bloom(va_c);
+   while (hk_sync_image_bloom(va_p1) & (bloom_a | bloom_b | bloom_c))
+      va_p1 += UINT64_C(0x10000);
+   const uint64_t bloom_p1 = hk_sync_image_bloom(va_p1);
+
+   /* 1. Direct helper tests (exact scoping + every fail-closed hazard). */
+   {
+      struct hk_cmd_buffer cmd = {0};
+      struct hk_image img_a = {
+         .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+                .tiling = VK_IMAGE_TILING_OPTIMAL},
+         .plane_count = 1,
+         .planes = {{.addr = va_a}},
+      };
+      struct hk_image img_b = {
+         .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+                .tiling = VK_IMAGE_TILING_OPTIMAL},
+         .plane_count = 1,
+         .planes = {{.addr = va_b}},
+      };
+      struct hk_image_view iv_a = {.vk = {.image = &img_a.vk}};
+      struct hk_image_view iv_b = {.vk = {.image = &img_b.vk}};
+
+      assert(hk_fs2cs_color_att_write_bloom(NULL) == UINT64_MAX);
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+
+      cmd.state.gfx.render.color_att_count = 1;
+      cmd.state.gfx.render.color_att[0].iview = &iv_a;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == bloom_a);
+
+      /* Multi-RT with a NULL slot unions active attachments cleanly. */
+      cmd.state.gfx.render.color_att_count = 3;
+      cmd.state.gfx.render.color_att[1].iview = NULL;
+      cmd.state.gfx.render.color_att[2].iview = &iv_b;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == (bloom_a | bloom_b));
+
+      /* Multi-plane image unions all planes. */
+      cmd.state.gfx.render.color_att_count = 1;
+      img_a.plane_count = 2;
+      img_a.planes[1].addr = va_p1;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == (bloom_a | bloom_p1));
+      img_a.planes[1].addr = 0;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.plane_count = 1;
+
+      /* Every fail-closed guard returns UINT64_MAX. */
+      cmd.in_meta = true;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      cmd.in_meta = false;
+
+      cmd.state.gfx.render.color_att_count =
+         ARRAY_SIZE(cmd.state.gfx.render.color_att) + 1;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+
+      cmd.state.gfx.render.color_att_count = 1;
+      cmd.state.gfx.render.color_att[0].iview = NULL;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      cmd.state.gfx.render.color_att[0].iview = &iv_a;
+
+      iv_a.vk.image = NULL;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      iv_a.vk.image = &img_a.vk;
+
+      const VkImageCreateFlags unsafe_flags[] = {
+         VK_IMAGE_CREATE_ALIAS_BIT,
+         VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
+      };
+      for (unsigned k = 0; k < ARRAY_SIZE(unsafe_flags); ++k) {
+         img_a.vk.create_flags = unsafe_flags[k];
+         assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      }
+      img_a.vk.create_flags = 0;
+
+      img_a.vk.external_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.vk.external_handle_types = 0;
+
+      img_a.vk.tiling = VK_IMAGE_TILING_LINEAR;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+
+      img_a.swapchain_memory = true;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.swapchain_memory = false;
+
+      img_a.ax03 = true;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.ax03 = false;
+
+      img_a.alias_fd = true;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.alias_fd = false;
+
+      img_a.plane_count = 0;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.plane_count = ARRAY_SIZE(img_a.planes) + 1;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.plane_count = 1;
+
+      __atomic_store_n(&img_a.has_va_alias, 1, __ATOMIC_SEQ_CST);
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      __atomic_store_n(&img_a.has_va_alias, 0, __ATOMIC_SEQ_CST);
+
+      img_a.planes[0].addr = 0;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == UINT64_MAX);
+      img_a.planes[0].addr = va_a;
+      assert(hk_fs2cs_color_att_write_bloom(&cmd) == bloom_a);
+   }
+
+   /* 2. End-to-end FS2CS dispatch across G17P, M5, G18G, and AGX2. */
+   const struct {
+      enum agx_chip chip;
+      uint32_t gen;
+      bool is_m5;
+      bool is_agx2;
+      bool defer_bloom_flush;
+   } chips[] = {
+      {AGX_CHIP_G17P, 16, false, false, true},
+      {AGX_CHIP_G17S, 17, true, false, true},
+      {AGX_CHIP_G18G, 18, true, false, false},
+      {AGX_CHIP_G14G, 14, false, true, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct precomp_barrier_fixture pf;
+      precomp_barrier_fixture_init(&pf, chips[i].chip, chips[i].gen, 0);
+      list_addtail(&pf.base.cs.node, &pf.base.cmd.control_streams);
+      pf.base.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      pf.base.dev.dev.params.num_dies = 1;
+      pf.base.dev.host_alias.dynamic = true;
+      pf.base.dev.host_alias.flush_word = 0x6000157cu;
+      if (chips[i].chip == AGX_CHIP_G18G) {
+         pf.ioto_va.addr = UINT64_C(0x100090000);
+         pf.base.cmd.ioto.base = pf.ioto_va.addr;
+      }
+      if (chips[i].is_agx2) {
+         pf.base.cmd.uploader.usc.base = UINT64_C(0x102000000);
+         memset(pf.linked.usc.data, 0, 16);
+         pf.linked.usc.size = 16;
+      }
+
+      struct hk_shader shader = {
+         .info = {
+            .stage = MESA_SHADER_COMPUTE,
+            .writes_images = true,
+            .agx3_root_uniform = 0,
+         },
+         .b.info = {
+            .stage = MESA_SHADER_COMPUTE,
+            .agx3_staging_known = true,
+         },
+         .only_linked = &pf.linked,
+      };
+      struct agx_ptr root_alloc =
+         hk_pool_alloc(&pf.base.cmd, sizeof(struct hk_root_descriptor_table), 64);
+      assert(root_alloc.cpu && root_alloc.gpu);
+      struct hk_root_descriptor_table root_copy = {
+         .root_desc_addr = root_alloc.gpu,
+      };
+      memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+      struct hk_image att_img = {
+         .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+                .tiling = VK_IMAGE_TILING_OPTIMAL},
+         .plane_count = 1,
+         .planes = {{.addr = va_a}},
+      };
+      struct hk_image img_c = {
+         .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+                .tiling = VK_IMAGE_TILING_OPTIMAL},
+         .plane_count = 1,
+         .planes = {{.addr = va_c}},
+      };
+      struct hk_image_view att_iv = {.vk = {.image = &att_img.vk}};
+      pf.base.cmd.state.gfx.render.color_att_count = 1;
+      pf.base.cmd.state.gfx.render.color_att[0].iview = &att_iv;
+
+      /* (a) Optimal non-aliased RT scopes cdm_dirty_img_bloom == bloom_a. */
+      bool ok = chips[i].is_agx2
+         ? hk_fs2cs_dispatch_agx2(&pf.base.cmd, &pf.base.cs, &shader,
+                                  root_alloc.gpu, 2, 2, 8, NULL)
+         : (chips[i].is_m5
+               ? hk_fs2cs_dispatch_m5(&pf.base.cmd, &pf.base.cs, &shader,
+                                      &root_copy, root_alloc.gpu, 2, 2, 8, NULL)
+               : hk_fs2cs_dispatch_g17p(&pf.base.cmd, &pf.base.cs, &shader,
+                                        &root_copy, root_alloc.gpu, 2, 2, 8,
+                                        NULL));
+      assert(ok);
+      assert(pf.base.cmd.state.cs.cdm_stream_has_images);
+      assert(pf.base.cmd.state.cs.cdm_stream_optimal_images_only);
+      assert(pf.base.cmd.state.cs.cdm_dirty_img_bloom == bloom_a);
+
+      /* (b) On G17P & M5, FS2CS dirty bloom participates in #4784 deferral:
+       * disjoint image barrier & compute pass stay deferred, RAW on bloom_a
+       * flushes, and a pre-existing pending flush still runs before FS2CS. */
+      if (chips[i].defer_bloom_flush) {
+         const VkPipelineStageFlags2 comp =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+         const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_WRITE_BIT;
+         const VkAccessFlags2 sr = VK_ACCESS_2_SHADER_READ_BIT;
+
+         const VkImageMemoryBarrier2 ib_c = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = comp,
+            .srcAccessMask = sw,
+            .dstStageMask = comp,
+            .dstAccessMask = sr,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = hk_image_to_handle(&img_c),
+         };
+         const VkDependencyInfo dep_c = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib_c,
+         };
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&pf.base.cmd), &dep_c);
+         assert(pf.base.cs.stats.flushes == 0);
+         assert(!pf.base.cs.pending_image_write_flush);
+         assert(pf.base.cs.pending_img_flush_bloom == 0);
+
+         record_memory_barrier(&pf.base, comp, sw, comp, sr);
+         assert(pf.base.cs.stats.flushes == 0);
+         assert(pf.base.cs.pending_image_write_flush);
+         assert(pf.base.cs.pending_img_flush_bloom == bloom_a);
+
+         /* Disjoint compute dispatch stays deferred. */
+         hk_agx3_prepare_cdm_launch_bloom(&pf.base.cmd, &pf.base.cs, false,
+                                          true, false, false, bloom_c, bloom_c);
+         emit_native_launch(&pf.base);
+         assert(pf.base.cs.stats.flushes == 0);
+         assert(pf.base.cmd.state.cs.cdm_dirty_img_bloom ==
+                (bloom_a | bloom_c));
+
+         /* RAW compute dispatch reading bloom_a flushes immediately. */
+         hk_agx3_prepare_cdm_launch_bloom(&pf.base.cmd, &pf.base.cs, false,
+                                          false, false, false, bloom_a, 0);
+         emit_native_launch(&pf.base);
+         assert(pf.base.cs.stats.flushes == 1);
+         assert(!pf.base.cs.pending_image_write_flush);
+         assert(pf.base.cmd.state.cs.cdm_dirty_img_bloom == 0);
+
+         /* Pre-existing armed pending_image_write_flush for disjoint bloom_c
+          * MUST flush before FS2CS runs (access_bloom == UINT64_MAX because
+          * FS2CS reads graphics descriptors). */
+         hk_agx3_prepare_cdm_launch_bloom(&pf.base.cmd, &pf.base.cs, false,
+                                          true, false, false, bloom_c, bloom_c);
+         emit_native_launch(&pf.base);
+         record_memory_barrier(&pf.base, comp, sw, comp, sr);
+         assert(pf.base.cs.stats.flushes == 1);
+         assert(pf.base.cs.pending_image_write_flush);
+         assert(pf.base.cs.pending_img_flush_bloom == bloom_c);
+
+         ok = chips[i].is_m5
+            ? hk_fs2cs_dispatch_m5(&pf.base.cmd, &pf.base.cs, &shader,
+                                   &root_copy, root_alloc.gpu, 2, 2, 8, NULL)
+            : hk_fs2cs_dispatch_g17p(&pf.base.cmd, &pf.base.cs, &shader,
+                                     &root_copy, root_alloc.gpu, 2, 2, 8, NULL);
+         assert(ok);
+         assert(pf.base.cs.stats.flushes == 2);
+         assert(!pf.base.cs.pending_image_write_flush);
+         assert(pf.base.cmd.state.cs.cdm_dirty_img_bloom == bloom_a);
+      }
+
+      /* (c) Negative fail-closed hazards widen cdm_dirty_img_bloom to
+       * UINT64_MAX across every chip path. */
+      for (unsigned neg = 0; neg < 5; ++neg) {
+         pf.base.cmd.state.cs.cdm_stream_has_images = false;
+         pf.base.cmd.state.cs.cdm_stream_optimal_images_only = false;
+         pf.base.cmd.state.cs.cdm_dirty_img_bloom = 0;
+         pf.base.cs.g18_dispatch_sealed = false;
+         pf.base.cs.stats.cmds = 0;
+         pf.base.cs.current = pf.base.stream;
+         pf.base.cs.strong_flush_end = NULL;
+         pf.base.cs.weak_barrier_end = NULL;
+         pf.base.cs.app_dispatch_end = NULL;
+
+         if (neg == 0)
+            shader.info.writes_texel_buffers = true;
+         else if (neg == 1)
+            att_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+         else if (neg == 2)
+            __atomic_store_n(&att_img.has_va_alias, 1, __ATOMIC_SEQ_CST);
+         else if (neg == 3)
+            att_img.planes[0].addr = 0;
+         else
+            att_img.vk.tiling = VK_IMAGE_TILING_LINEAR;
+
+         ok = chips[i].is_agx2
+            ? hk_fs2cs_dispatch_agx2(&pf.base.cmd, &pf.base.cs, &shader,
+                                     root_alloc.gpu, 2, 2, 8, NULL)
+            : (chips[i].is_m5
+                  ? hk_fs2cs_dispatch_m5(&pf.base.cmd, &pf.base.cs, &shader,
+                                         &root_copy, root_alloc.gpu, 2, 2, 8,
+                                         NULL)
+                  : hk_fs2cs_dispatch_g17p(&pf.base.cmd, &pf.base.cs, &shader,
+                                           &root_copy, root_alloc.gpu, 2, 2, 8,
+                                           NULL));
+         assert(ok);
+         assert(pf.base.cmd.state.cs.cdm_dirty_img_bloom == UINT64_MAX);
+
+         shader.info.writes_texel_buffers = false;
+         att_img.vk.create_flags = 0;
+         __atomic_store_n(&att_img.has_va_alias, 0, __ATOMIC_SEQ_CST);
+         att_img.planes[0].addr = va_a;
+         att_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      }
+
+      util_dynarray_fini(&pf.base.cmd.alias_sites);
+      precomp_barrier_fixture_fini(&pf);
+   }
+}
+
 int
 main(void)
 {
@@ -17042,6 +17378,7 @@ main(void)
    test_agx3_pure_buffer_xfer_optimal_image_coexistence();
    test_agx3_per_image_cdm_bloom_deferral();
    test_agx3_non_cdm_src_only_and_batched_att_xfer_mem_write();
+   test_fs2cs_color_att_write_bloom_scoping();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

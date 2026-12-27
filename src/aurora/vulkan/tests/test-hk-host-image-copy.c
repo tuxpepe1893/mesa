@@ -891,11 +891,12 @@ main(void)
       mmap(NULL, SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
    assert(placed != MAP_FAILED);
    data = map(device, memory, placed);
-   assert(bo._map == placed);
+   assert(mem.map == placed && mem.map_owned && !bo._map);
    const unsigned placed_mmaps = mmaps;
    fill(in, 2);
    to_image(device, &a, in);
-   assert(bo._map == placed && mem.map == placed && mmaps == placed_mmaps);
+   assert(!bo._map && mem.map == placed && mem.map_owned &&
+          mmaps == placed_mmaps);
    assert(mem.copy_map == copy_map && mapped_rw(copy_map, SIZE));
    const uint32_t stride_B = ail_get_linear_stride_B(&a.planes[0].layout, 0);
    for (unsigned y = 0; y < H; ++y)
@@ -907,19 +908,21 @@ main(void)
    /* Unmapped with the range kept reserved: the copies leave the reservation
     * inaccessible and the application's mapping unmapped. */
    unmap(device, memory, true);
-   assert(!bo._map && reserved(placed, SIZE));
+   assert(!mem.map && !mem.map_owned && !bo._map && reserved(placed, SIZE));
    fill(in, 3);
    to_image(device, &a, in);
-   assert(!bo._map && reserved(placed, SIZE) && mem.copy_map == copy_map);
+   assert(!mem.map && !bo._map && reserved(placed, SIZE) &&
+          mem.copy_map == copy_map);
    backing_texels(&a, 0, out);
    assert(!memcmp(in, out, sizeof(in)));
 
    /* Placed again, then unmapped: neither moves nor removes the copies'
     * mapping, which a copy on another thread could be using meanwhile. */
    data = map(device, memory, placed);
-   assert(bo._map == placed && mapped_rw(copy_map, SIZE));
+   assert(mem.map == placed && mem.map_owned && !bo._map &&
+          mapped_rw(copy_map, SIZE));
    unmap(device, memory, false);
-   assert(!bo._map && mapped_rw(copy_map, SIZE));
+   assert(!mem.map && !mem.map_owned && !bo._map && mapped_rw(copy_map, SIZE));
    fill(in, 4);
    to_image(device, &a, in);
    backing_texels(&a, 0, out);

@@ -2,8 +2,10 @@
  * Sparse mapping changes must follow completion, not merely submission, of
  * their input semaphores. Exercise the real bind path with an in-memory device.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <xf86drm.h>
 #include "c11/threads.h"
 #include "util/simple_mtx.h"
 #include "hk_buffer.h"
@@ -23,6 +25,39 @@
 
 static int entered, complete, expire, binds;
 static bool wait_error;
+
+static int timeline_wait_calls;
+static uint32_t timeline_wait_last_handle;
+static uint64_t timeline_wait_last_point;
+static int64_t timeline_wait_last_timeout;
+static int timeline_wait_results[4];
+static unsigned timeline_wait_result_count;
+static struct vk_device *timeline_wait_lose_after_first;
+
+__typeof__(drmSyncobjTimelineWait) __wrap_drmSyncobjTimelineWait;
+int
+__wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
+                              unsigned num_handles, int64_t timeout_nsec,
+                              unsigned flags, uint32_t *first_signaled)
+{
+   CHECK(num_handles == 1);
+   CHECK(flags == DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT);
+   const unsigned idx = (unsigned)p_atomic_inc_return(&timeline_wait_calls) - 1;
+   timeline_wait_last_handle = handles[0];
+   timeline_wait_last_point = points[0];
+   timeline_wait_last_timeout = timeout_nsec;
+
+   if (idx == 0 && timeline_wait_lose_after_first)
+      p_atomic_set(&timeline_wait_lose_after_first->_lost.lost, 1);
+
+   CHECK(idx < timeline_wait_result_count);
+   const int r = timeline_wait_results[idx];
+   if (r < 0) {
+      errno = -r;
+      return -1;
+   }
+   return r;
+}
 
 /* Flags change under `lock` and are broadcast on `cond`. */
 static mtx_t lock;
@@ -339,6 +374,92 @@ run_shared_lock_case(enum agx_chip chip, unsigned case_id)
    free(hk_dev);
 }
 
+static void
+test_wait_sparse_bind_inputs(void)
+{
+   struct hk_device *hdev = calloc(1, sizeof(struct hk_device));
+   CHECK(hdev);
+   struct vk_device *dev = &hdev->vk;
+   vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
+   dev->_lost.reported = true;
+   CHECK(vk_device_queue_list_init(dev) == VK_SUCCESS);
+
+   const VkDeviceQueueCreateInfo qinfo = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueCount = 2,
+   };
+   struct hk_queue *real = calloc(1, sizeof(struct hk_queue));
+   struct hk_queue *alias = calloc(1, sizeof(struct hk_queue));
+   CHECK(real && alias);
+   CHECK(vk_queue_init(&real->vk, dev, &qinfo, 0) == VK_SUCCESS);
+   CHECK(vk_queue_init(&alias->vk, dev, &qinfo, 1) == VK_SUCCESS);
+   vk_queue_set_emulated(&alias->vk, &real->vk);
+
+   /* 1. No pending sparse_wait_point -> fast success without any ioctl. */
+   p_atomic_set(&timeline_wait_calls, 0);
+   timeline_wait_result_count = 0;
+   timeline_wait_lose_after_first = NULL;
+   CHECK(hk_queue_wait_sparse_bind_inputs(&real->vk, 0) == VK_SUCCESS);
+   CHECK(hk_queue_wait_sparse_bind_inputs(&alias->vk, 0) == VK_SUCCESS);
+   CHECK(p_atomic_read(&timeline_wait_calls) == 0);
+
+   /* 2. Pending sparse_wait_point on backing queue: zero-timeout probe sees
+    * ETIME -> VK_TIMEOUT and 0 -> VK_SUCCESS on both real and emulated queues. */
+   real->drm.sparse_wait_syncobj = 99;
+   real->drm.sparse_wait_point = 12;
+
+   p_atomic_set(&timeline_wait_calls, 0);
+   timeline_wait_results[0] = -ETIME;
+   timeline_wait_result_count = 1;
+   CHECK(hk_queue_wait_sparse_bind_inputs(&alias->vk, 0) == VK_TIMEOUT);
+   CHECK(p_atomic_read(&timeline_wait_calls) == 1);
+   CHECK(timeline_wait_last_handle == 99 && timeline_wait_last_point == 12);
+   CHECK(timeline_wait_last_timeout == 0);
+
+   p_atomic_set(&timeline_wait_calls, 0);
+   timeline_wait_results[0] = 0;
+   timeline_wait_result_count = 1;
+   CHECK(hk_queue_wait_sparse_bind_inputs(&alias->vk, 0) == VK_SUCCESS);
+   CHECK(p_atomic_read(&timeline_wait_calls) == 1);
+
+   /* 3. Blocking wait (UINT64_MAX) retries EINTR and bounded ETIME slices. */
+   p_atomic_set(&timeline_wait_calls, 0);
+   timeline_wait_results[0] = -EINTR;
+   timeline_wait_results[1] = -ETIME;
+   timeline_wait_results[2] = 0;
+   timeline_wait_result_count = 3;
+   CHECK(hk_queue_wait_sparse_bind_inputs(&real->vk, UINT64_MAX) == VK_SUCCESS);
+   CHECK(p_atomic_read(&timeline_wait_calls) == 3);
+   CHECK(timeline_wait_last_timeout > 0 && timeline_wait_last_timeout < INT64_MAX);
+
+   /* 4. Blocking wait notices device loss between bounded slices. */
+   p_atomic_set(&timeline_wait_calls, 0);
+   timeline_wait_results[0] = -ETIME;
+   timeline_wait_result_count = 1;
+   timeline_wait_lose_after_first = dev;
+   CHECK(hk_queue_wait_sparse_bind_inputs(&alias->vk, UINT64_MAX) ==
+         VK_ERROR_DEVICE_LOST);
+   CHECK(p_atomic_read(&timeline_wait_calls) == 1);
+   timeline_wait_lose_after_first = NULL;
+
+   /* 5. Unexpected ioctl error marks queue lost. */
+   p_atomic_set(&dev->_lost.lost, 0);
+   p_atomic_set(&timeline_wait_calls, 0);
+   timeline_wait_results[0] = -EIO;
+   timeline_wait_result_count = 1;
+   CHECK(hk_queue_wait_sparse_bind_inputs(&real->vk, 0) == VK_ERROR_DEVICE_LOST);
+   CHECK(vk_device_is_lost_no_report(dev));
+
+   vk_queue_finish(&alias->vk);
+   vk_queue_finish(&real->vk);
+   vk_device_queue_list_finish(dev);
+   vk_object_base_finish(&dev->base);
+   free(alias);
+   free(real);
+   free(hdev);
+   printf("wait_sparse_bind_inputs: PASS\n");
+}
+
 int
 main(void)
 {
@@ -355,6 +476,7 @@ main(void)
          run_shared_lock_case(lock_chips[i], case_id);
    }
    puts("shared-queue sparse wait lock release: PASS");
+   test_wait_sparse_bind_inputs();
    cnd_destroy(&cond);
    mtx_destroy(&lock);
    return 0;

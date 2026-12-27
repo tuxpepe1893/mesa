@@ -950,6 +950,9 @@ VkResult hk_queue_wait_sparse_bind_inputs_for_submit(
    struct hk_device *device, struct hk_queue *queue,
    struct vk_queue_submit *submission);
 
+VkResult hk_queue_wait_sparse_bind_inputs(struct vk_queue *vk_queue,
+                                          uint64_t abs_timeout_ns);
+
 VkResult hk_queue_try_host_reset_submit(struct hk_device *dev,
                                         struct hk_queue *queue,
                                         struct vk_queue_submit *submit,

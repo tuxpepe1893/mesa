@@ -13132,8 +13132,7 @@ hk_agx3_dgc_classify_ranges(
       in->in_buffer + (uint64_t)in->seq_offset * in->in_stride_B;
    const bool root_ptr_sees_push =
       in->push_dwords != 0 &&
-      (linked->g17p_unrecorded_reads ||
-       (s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS) ||
+      ((s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS) ||
        ((s->info.agx3_root_reads & HK_ROOT_READS_PUSH) &&
         (!s->info.agx3_push_read_dwords ||
          (s->info.agx3_push_read_dwords & in->push_dwords))));
@@ -13237,8 +13236,15 @@ hk_agx3_dgc_classify_ranges(
              linked->g17p_prolog_uses_root || linked->g17p_unrecorded_reads);
          const bool overlaps_push =
             in->push_dwords != 0 && off < push_end && end > push_off;
+         const bool vb_affects_root =
+            in->has_vb &&
+            (s->info.stage != MESA_SHADER_FRAGMENT ||
+             (hk_root_reads_of(off, end) & HK_ROOT_READS_VERTEX_INPUT) != 0 ||
+             (reads_root_ptr &&
+              (s->info.agx3_root_reads &
+               (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT)) != 0));
          const bool root_affected =
-            in->has_vb || overlaps_push ||
+            vb_affects_root || overlaps_push ||
             (reads_root_ptr && root_ptr_sees_push);
          if (!root_affected)
             break;

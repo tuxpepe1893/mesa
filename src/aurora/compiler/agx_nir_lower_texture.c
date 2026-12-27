@@ -4281,7 +4281,7 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
             b, sw_address, width_address, ms_coord,
             nir_u2u32(b, intr->src[2].ssa), blocksize_B);
          if (return_index)
-            return nir_u2u64(b, index);
+            return index;
 
          /* The linear Gen9 PBE stores address>>4 in the low 40 bits of
           * native words 2..3; the remaining bits are its row pitch. */
@@ -4289,8 +4289,8 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *base = nir_ishl_imm(
             b, nir_iand_imm(b, native23, UINT64_C(0xffffffffff)), 4);
          return nir_iadd(
-            b, base, nir_imul_imm(b, nir_u2u64(b, index),
-                                  util_format_get_blocksize(format)));
+            b, base,
+            nir_imul_imm(b, index, util_format_get_blocksize(format)));
       }
       return libagx_image_texel_address_gen9(
          b, desc_address, sw_address, coord, nir_u2u32(b, intr->src[2].ssa),
@@ -6109,9 +6109,11 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
          layered && format != PIPE_FORMAT_NONE
             ? coord
             : nir_vector_insert_imm(b, coord, nir_imm_int(b, 0), 2);
-      index_px = libagx_emrt_ms_index_gen9(
-         b, nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE), width_ptr,
-         ms_coord, nir_u2u32(b, intr->src[2].ssa), nir_imm_int(b, blocksize_B));
+      index_px = nir_u2u32(
+         b, libagx_emrt_ms_index_gen9(
+               b, nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE),
+               width_ptr, ms_coord, nir_u2u32(b, intr->src[2].ssa),
+               nir_imm_int(b, blocksize_B)));
       if (layered && format == PIPE_FORMAT_NONE) {
          nir_def *layer_stride_sa =
             load_buffer_metadata(b, width_ptr, sizeof(uint32_t), 32);

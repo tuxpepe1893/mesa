@@ -1956,14 +1956,14 @@ render_pack_chain(
       if (left[k][sq].cut)
          chain.cut = left[k][sq].cut;
    }
-   if (req->prior & HK_SYNC_XFER_MEM) {
+   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_XFER_MEM)) {
       const struct hk_sync_dep *copies = &left[util_logbase2(HK_SYNC_XFER)][sq];
       if (copies->prior & (HK_SYNC_GFX | HK_SYNC_COMPUTE))
          chain.prior |= HK_SYNC_GFX_MEM;
       if (copies->cut && (copies->cut->sync.kind & HK_SYNC_GFX_MEM))
          chain.cut = copies->cut;
    }
-   if (req->prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
+   if (sq == HK_SYNC_VDM && (req->prior & HK_SYNC_CHAIN_COMPUTE_MEM)) {
       u_foreach_bit(k, HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) {
          const struct hk_sync_dep *compute = &left[k][sq];
          chain.prior |= hk_sync_vertex_prior(compute->prior);
@@ -2008,15 +2008,20 @@ render_pack_add_vertex_images(struct hk_cs *cs, unsigned sq, uint16_t prior,
 }
 
 static void
-render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                             const struct hk_cmd_buffer *source,
-                             const uint16_t *preceding_kinds)
+render_pack_fold_bridge_reqs(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, const uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix)
 {
-   const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
+   const uint16_t carry =
+      suffix ? suffix->carry : hk_sync_full_kinds(cs->sync.kind);
    const uint16_t ta_carry =
-      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
-      (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
-      hk_sync_stream_vtx_gates(&cs->sync);
+      suffix ? suffix->ta_carry
+             : (cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+                (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
+                hk_sync_stream_vtx_gates(&cs->sync));
+   const bool vtx_indirect =
+      suffix ? suffix->vtx_indirect : cs->sync.vtx_indirect;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
       hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
@@ -2056,7 +2061,7 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          if (ireq->cut || (sq == HK_SYNC_VDM &&
                            (ichain.cut || (ireq->prior & *preceding_kinds))))
             packet->sync.req_vtx_indirect[HK_SYNC_VDM].cut = cs;
-         if (cs->sync.vtx_indirect) {
+         if (vtx_indirect) {
             hk_sync_dep_merge_prior(&cs->sync.dep[sq], ichain.prior,
                                     ichain.rpack_vdm_img_bloom);
             hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ichain.prior,
@@ -2128,9 +2133,10 @@ render_pack_fold_bridge_clear_state(struct hk_cmd_buffer *packet,
 }
 
 void
-hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                                const struct hk_cmd_buffer *source,
-                                uint16_t *preceding_kinds)
+hk_render_pack_add_empty_bridge_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix)
 {
    if (!packet || !cs || !source || !preceding_kinds)
       return;
@@ -2141,13 +2147,23 @@ hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    if (source->qcopy_xfer_exec_barrier_gen)
       packet->qcopy_xfer_exec_barrier_gen++;
    render_pack_fold_bridge_clear_state(packet, cs, source);
-   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
+   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds, suffix);
 }
 
 void
-hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                         const struct hk_cmd_buffer *source,
-                         uint16_t *preceding_kinds)
+hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                                const struct hk_cmd_buffer *source,
+                                uint16_t *preceding_kinds)
+{
+   hk_render_pack_add_empty_bridge_suffix(packet, cs, source, preceding_kinds,
+                                          NULL);
+}
+
+void
+hk_render_pack_add_ts_cb_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix)
 {
    if (!packet || !cs || !source || !preceding_kinds)
       return;
@@ -2174,12 +2190,20 @@ hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    }
 
    render_pack_fold_bridge_clear_state(packet, cs, source);
-   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
+   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds, suffix);
    if (source->qcopy_xfer_mem_barrier_gen)
       packet->qcopy_xfer_mem_barrier_gen++;
    if (source->qcopy_xfer_exec_barrier_gen)
       packet->qcopy_xfer_exec_barrier_gen++;
    *preceding_kinds |= HK_SYNC_STAMP;
+}
+
+void
+hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                         const struct hk_cmd_buffer *source,
+                         uint16_t *preceding_kinds)
+{
+   hk_render_pack_add_ts_cb_suffix(packet, cs, source, preceding_kinds, NULL);
 }
 
 bool
@@ -2582,10 +2606,11 @@ add_anatomy(struct hk_cs *cs, const struct hk_cs *item)
 }
 
 bool
-hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                      const struct hk_cmd_buffer *source,
-                      const struct hk_cs *item, bool first, bool last,
-                      uint16_t *preceding_kinds, bool drop_lead_ts)
+hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                             const struct hk_cmd_buffer *source,
+                             const struct hk_cs *item, bool first, bool last,
+                             uint16_t *preceding_kinds, bool drop_lead_ts,
+                             const struct hk_render_pack_suffix_sync *suffix)
 {
    if (!packet || !cs || !source || !item || !preceding_kinds)
       return false;
@@ -2868,11 +2893,15 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       first && !single_vdm_cb && item->node.prev != &source->control_streams;
    const bool has_suffix =
       last && !single_vdm_cb && item->node.next != &source->control_streams;
-   const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
+   const uint16_t carry =
+      suffix ? suffix->carry : hk_sync_full_kinds(cs->sync.kind);
    const uint16_t ta_carry =
-      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
-      (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
-      hk_sync_stream_vtx_gates(&cs->sync);
+      suffix ? suffix->ta_carry
+             : (cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+                (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
+                hk_sync_stream_vtx_gates(&cs->sync));
+   const bool vtx_indirect =
+      suffix ? suffix->vtx_indirect : cs->sync.vtx_indirect;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
@@ -2991,7 +3020,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
              (ireq->cut == item || ichain.cut ||
               (ireq->prior & *preceding_kinds)))
             packet->sync.req_vtx_indirect[sq].cut = cs;
-         if (!last && cs->sync.vtx_indirect) {
+         if (!last && vtx_indirect) {
             uint16_t ireq_prior = ichain.prior;
             uint64_t ireq_bloom = ichain.rpack_vdm_img_bloom;
             if (first && has_prefix && ireq->cut) {
@@ -3040,6 +3069,16 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          (rec_count - out_i) * sizeof(struct hk_sync_pass_record);
    }
    return true;
+}
+
+bool
+hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                      const struct hk_cmd_buffer *source,
+                      const struct hk_cs *item, bool first, bool last,
+                      uint16_t *preceding_kinds, bool drop_lead_ts)
+{
+   return hk_render_pack_add_ex_suffix(packet, cs, source, item, first, last,
+                                       preceding_kinds, drop_lead_ts, NULL);
 }
 
 bool

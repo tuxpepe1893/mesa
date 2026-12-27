@@ -980,6 +980,7 @@ verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
    CHECK(orig.in_stride_B == sizeof(struct sequence));
    CHECK(orig.max_count == SEQUENCES);
    CHECK(orig.vdm_template != 0 && orig.sub_vdm != 0 &&
+         orig.sub_vdm_compact != 0 && orig.chunk_vdm_stride_B > 0 &&
          orig.vdm_record_dwords > 0);
    CHECK(orig.return_link_compact != 0);
 
@@ -1057,8 +1058,7 @@ verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
 
    const uint64_t descs_host[1] = {(uint64_t)(uintptr_t)&sim};
    const struct libagx_dgc_vdm_wg wg = {.job_idx = 0, .seq_base = 0};
-   for (uint32_t lid = 0; lid < LIBAGX_DGC_VDM_WG_SIZE; ++lid)
-      libagx_build_dgc_vdm_lane(descs_host, &wg, 1, 0, lid);
+   libagx_build_dgc_vdm_wg_host(descs_host, &wg, 1, 0);
 
    const uint32_t expected_action_off =
       t->kind == DRAW_INDEXED ? (uint32_t)offsetof(struct sequence, draw_indexed)

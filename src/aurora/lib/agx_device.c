@@ -171,32 +171,17 @@ agx_bo_finish_free(struct agx_device *dev, struct agx_bo *bo,
                    bool recycle_va, bool recycle_alias)
 {
    const uint32_t handle = bo->handle;
+   struct agx_va *va = bo->va;
+   const uint64_t g17p_vdm_alias = bo->g17p_vdm_alias;
+   const size_t size = bo->size;
 
    agx_bo_trace(dev, "D handle=%u va=%#" PRIx64 " size=%#zx label=%s",
-                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size,
+                bo->uapi_handle, va ? va->addr : 0, size,
                 bo->label ? bo->label : "-");
 
    /* The application owns the mapping of a host-pointer BO. */
    if (bo->_map && !(bo->flags & AGX_BO_HOST_PTR))
       dev->ops.bo_munmap(dev, bo);
-
-   if (bo->g17p_vdm_alias && recycle_alias) {
-      simple_mtx_lock(&dev->vma_lock);
-      util_vma_heap_free(&dev->g17p_vdm_alias_heap, bo->g17p_vdm_alias,
-                         bo->size);
-      simple_mtx_unlock(&dev->vma_lock);
-   }
-
-   if (bo->va) {
-      if (recycle_va) {
-         agx_va_free(dev, bo->va, false);
-      } else {
-         /* Quarantine the GPU VA in its VMA heap so a still-mapped range is
-          * never recycled, while still releasing the host bookkeeping struct
-          * (matching agx_va_free()'s quarantine contract). */
-         free(bo->va);
-      }
-   }
 
    if (bo->prime_fd != -1)
       close(bo->prime_fd);
@@ -204,15 +189,35 @@ agx_bo_finish_free(struct agx_device *dev, struct agx_bo *bo,
    if (bo->live_counted) {
       bo->live_counted = false;
       if (dev->live_bo_size_counter)
-         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)size);
    }
 
-   /* Reset the handle. This has to happen before the GEM close to avoid a race.
+   /* Reset the handle before GEM_CLOSE to avoid a race on handle reuse, and
+    * close the GEM handle before recycling the GPU VA: on stock drm/asahi,
+    * GEM_CLOSE is what unbinds the BO in the kernel VM, so releasing the VA
+    * first lets another thread bind a new BO over the still-live mapping.
     */
    memset(bo, 0, sizeof(*bo));
    __sync_synchronize();
 
    dev->ops.bo_free(dev, handle);
+
+   if (g17p_vdm_alias && recycle_alias) {
+      simple_mtx_lock(&dev->vma_lock);
+      util_vma_heap_free(&dev->g17p_vdm_alias_heap, g17p_vdm_alias, size);
+      simple_mtx_unlock(&dev->vma_lock);
+   }
+
+   if (va) {
+      if (recycle_va) {
+         agx_va_free(dev, va, false);
+      } else {
+         /* Quarantine the GPU VA in its VMA heap so a still-mapped range is
+          * never recycled, while still releasing the host bookkeeping struct
+          * (matching agx_va_free()'s quarantine contract). */
+         free(va);
+      }
+   }
 }
 
 void

@@ -43533,8 +43533,13 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
 
    bool fs_dynamic = false;
    bool fs_needs_roots = false;
+   /* Inline-blend programs on the API layout can carry g17p_unrecorded_reads
+    * (meaning they may load root_desc_addr directly instead of preloaded
+    * uniform-DMA spans), but their NIR is identical to eff_fs plus a
+    * uniform-free epilog; eff_fs->info.agx3_root_reads / agx3_push_read_dwords
+    * still bound which root fields they can read. */
    if (!hk_fs_ignores_generated_tokens(cmd, eff_fs) ||
-       (linked_fs->g17p_unrecorded_reads && (push_dwords || has_vb))) {
+       (linked_fs->host_unif.n_out && push_dwords)) {
       if (!(g17p || hal300) || (gfx->fs_root && gfx->fs_root != gfx->root) ||
           gfx->fs_root_slice.launched)
          goto fallback;
@@ -43851,13 +43856,20 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    }
 
    const uint32_t fs_ppp_stride_B = fs_dynamic ? 64u : 0u;
-   const uint32_t bytes_per_seq = vdm_pos + fs_ppp_stride_B;
-   const size_t slice_overhead_B =
-      AGX_VDM_STREAM_LINK_CORE_LENGTH + HK_CS_SPACE_PADDING + 64u;
-   const uint32_t max_seqs_per_slice =
-      (uint32_t)((HK_CMD_SLAB_MAX_SIZE - slice_overhead_B) / bytes_per_seq);
-   if (max_seqs_per_slice == 0)
+   const uint32_t full_chunk_vdm_stride_B = (uint32_t)ALIGN_POT(
+      (size_t)LIBAGX_DGC_VDM_SEQS_PER_WG * vdm_pos +
+         AGX_VDM_STREAM_LINK_CORE_LENGTH,
+      16u);
+   const size_t bytes_per_wg =
+      (size_t)full_chunk_vdm_stride_B +
+      (size_t)LIBAGX_DGC_VDM_SEQS_PER_WG * fs_ppp_stride_B;
+   const size_t slice_overhead_B = HK_CS_SPACE_PADDING + 64u;
+   const uint32_t max_wgs_per_slice =
+      (uint32_t)((HK_CMD_SLAB_MAX_SIZE - slice_overhead_B) / bytes_per_wg);
+   if (max_wgs_per_slice == 0)
       goto fallback;
+   const uint32_t max_seqs_per_slice =
+      max_wgs_per_slice * LIBAGX_DGC_VDM_SEQS_PER_WG;
 
    const uint32_t num_slices = DIV_ROUND_UP(count, max_seqs_per_slice);
    if (num_slices > HK_INDIRECT_VDM_MAX_SLICES)
@@ -43866,6 +43878,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    struct {
       uint32_t seq_base;
       uint32_t seqs;
+      uint32_t chunk_vdm_stride_B;
       uint64_t sub_vdm_gpu;
       uint64_t sub_vdm_compact;
       uint64_t fs_ppp_gpu;
@@ -43878,9 +43891,15 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
    for (uint32_t s = 0; s < num_slices; ++s) {
       const uint32_t seq_base = s * max_seqs_per_slice;
       const uint32_t slice_seqs = MIN2(count - seq_base, max_seqs_per_slice);
-      const size_t slice_vdm_bytes = (size_t)slice_seqs * vdm_pos +
-                                     AGX_VDM_STREAM_LINK_CORE_LENGTH +
-                                     HK_CS_SPACE_PADDING;
+      const uint32_t slice_wgs =
+         DIV_ROUND_UP(slice_seqs, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      const uint32_t slice_chunk_seqs =
+         MIN2(slice_seqs, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      const uint32_t slice_chunk_vdm_stride_B = (uint32_t)ALIGN_POT(
+         (size_t)slice_chunk_seqs * vdm_pos + AGX_VDM_STREAM_LINK_CORE_LENGTH,
+         16u);
+      const size_t slice_vdm_bytes =
+         (size_t)slice_wgs * slice_chunk_vdm_stride_B + HK_CS_SPACE_PADDING;
       const size_t fs_ppp_off = ALIGN_POT(slice_vdm_bytes, 64u);
       const size_t slice_total_bytes =
          fs_dynamic ? (fs_ppp_off + (size_t)slice_seqs * fs_ppp_stride_B)
@@ -43928,6 +43947,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
 
       slices[s].seq_base = seq_base;
       slices[s].seqs = slice_seqs;
+      slices[s].chunk_vdm_stride_B = slice_chunk_vdm_stride_B;
       slices[s].sub_vdm_gpu = slice_vdm_gpu;
       slices[s].sub_vdm_compact = slice_vdm_compact;
       slices[s].fs_ppp_gpu = fs_dynamic ? (slice_vdm_gpu + fs_ppp_off) : 0;
@@ -43989,6 +44009,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
          goto fallback;
       struct libagx_dgc_vdm_desc desc = {
          .sub_vdm = slices[s].sub_vdm_gpu,
+         .sub_vdm_compact = slices[s].sub_vdm_compact,
          .vdm_template = vdm_template_gpu,
          .in_buffer = in,
          .count_buffer = info->sequenceCountAddress,
@@ -44024,6 +44045,7 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
          .vdm_fs_ppp_word_off = vdm_fs_ppp_word_off,
          .vdm_indirect_word_off = vdm_indirect_word_off,
          .fs_ppp_stride_B = fs_ppp_stride_B,
+         .chunk_vdm_stride_B = slices[s].chunk_vdm_stride_B,
       };
       if (vs_dynamic && vs_out.reloc_count) {
          memcpy(desc.vs_relocs, vs_relocs,

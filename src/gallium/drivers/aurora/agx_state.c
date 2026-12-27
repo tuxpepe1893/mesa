@@ -771,6 +771,10 @@ agx_create_sampler_state(struct pipe_context *pctx,
    if (!so)
       return NULL;
 
+   const struct agx_device *dev = agx_device(pctx->screen);
+   const bool native_sampler =
+      agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip);
+
    so->base = *state;
 
    so->border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
@@ -802,7 +806,8 @@ agx_create_sampler_state(struct pipe_context *pctx,
              border.ui, integer, &so->border_colour)) {
          so->uses_custom_border = true;
          so->border_colour = AGX_BORDER_COLOUR_CUSTOM;
-         agx_pack_border(&so->border, border.ui, format);
+         if (!native_sampler)
+            agx_pack_border(&so->border, border.ui, format);
          memcpy(so->custom_border, border.ui, sizeof(so->custom_border));
       }
    }
@@ -836,8 +841,7 @@ agx_create_sampler_state(struct pipe_context *pctx,
       so->desc_without_custom_border.opaque[1] &= ~(1u << 23);
    }
 
-   const struct agx_device *dev = agx_device(pctx->screen);
-   if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip))
+   if (native_sampler)
       agx_pack_native_sampler_entries(dev->chip, !agx_context(pctx)->support_lod_bias, so);
 
    return so;

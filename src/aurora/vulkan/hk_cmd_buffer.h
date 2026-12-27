@@ -10152,14 +10152,15 @@ hk_fs_ignores_generated_push(const struct hk_cmd_buffer *cmd,
 }
 
 /* Whether an AGX3+ fragment shader cannot observe any root bytes modified by
- * the currently active graphics generated commands. */
+ * the currently active graphics generated commands. Vertex-buffer tokens only
+ * write root fields in HK_ROOT_READS_VERTEX_INPUT (and root_desc_addr in
+ * HK_ROOT_READS_ADDRESS), both already guarded by hk_fs_ignores_generated_push. */
 static inline bool
 hk_fs_ignores_generated_tokens(const struct hk_cmd_buffer *cmd,
                                const struct hk_shader *fs)
 {
    const struct hk_generated_commands_state *gen = &cmd->state.generated;
-   return !gen->vertex_bindings &&
-          hk_fs_ignores_generated_push(cmd, fs, gen->push_dwords);
+   return hk_fs_ignores_generated_push(cmd, fs, gen->push_dwords);
 }
 
 /* Have the tokens of the current sequence written to a root table. False, with

@@ -19,9 +19,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#undef NDEBUG
 
-#include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -370,8 +368,9 @@ static struct {
 static void
 m23_checked_bo_free(struct agx_device *dev, uint32_t handle)
 {
+   /* simple_mtx_assert_locked() checks nothing in NDEBUG builds. */
    if (m23_free_state.assert_bo_map_locked)
-      simple_mtx_assert_locked(&dev->bo_map_lock);
+      CHECK(p_atomic_read(&dev->bo_map_lock.val) != 0);
    m23_free_state.free_calls++;
    m23_free_state.last_freed_handle = handle;
    agx_drm_bo_close(dev, handle);

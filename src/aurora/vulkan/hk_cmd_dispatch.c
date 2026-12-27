@@ -31,6 +31,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_gen1_rt_indirect_contract.h"
 #include "hk_entrypoints.h"
@@ -5271,6 +5272,49 @@ hk_fs2cs_writes_aliasing_color_att(const struct hk_cmd_buffer *cmd)
    return false;
 }
 
+uint64_t
+hk_fs2cs_color_att_write_bloom(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd || cmd->in_meta)
+      return UINT64_MAX;
+
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (!render->color_att_count ||
+       render->color_att_count > ARRAY_SIZE(render->color_att))
+      return UINT64_MAX;
+
+   uint64_t bloom = 0;
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      const struct hk_image_view *iv = render->color_att[i].iview;
+      if (!iv)
+         continue;
+      if (!iv->vk.image)
+         return UINT64_MAX;
+
+      const struct hk_image *img =
+         container_of(iv->vk.image, struct hk_image, vk);
+      if ((img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                                   VK_IMAGE_CREATE_ALIAS_BIT)) ||
+          img->vk.external_handle_types != 0 ||
+          img->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+          img->swapchain_memory || img->ax03 || img->alias_fd ||
+          img->plane_count == 0 ||
+          img->plane_count > ARRAY_SIZE(img->planes) ||
+          __atomic_load_n(&img->has_va_alias, __ATOMIC_SEQ_CST) != 0)
+         return UINT64_MAX;
+
+      for (unsigned p = 0; p < img->plane_count; ++p) {
+         if (!img->planes[p].addr)
+            return UINT64_MAX;
+         bloom |= hk_sync_image_bloom(img->planes[p].addr);
+      }
+   }
+
+   return bloom ? bloom : UINT64_MAX;
+}
+
 bool
 hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                           const struct hk_shader *s,
@@ -5656,10 +5700,16 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
       cs->stats.cmds++;
-      if (cs == cmd->current_cs.cs)
-         hk_cdm_note_image_write(cmd, cs,
-                                 s->info.writes_texel_buffers ||
-                                    hk_fs2cs_writes_aliasing_color_att(cmd));
+      if (cs == cmd->current_cs.cs) {
+         const bool writes_texel_or_alias =
+            s->info.writes_texel_buffers ||
+            hk_fs2cs_writes_aliasing_color_att(cmd);
+         const uint64_t write_bloom =
+            writes_texel_or_alias ? UINT64_MAX
+                                  : hk_fs2cs_color_att_write_bloom(cmd);
+         hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
+                                       write_bloom);
+      }
       return true;
    }
 
@@ -5702,9 +5752,11 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const bool writes_texel_or_alias =
       s->info.writes_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
-   hk_agx3_prepare_cdm_launch_ex(
+   const uint64_t write_bloom =
+      writes_texel_or_alias ? UINT64_MAX : hk_fs2cs_color_att_write_bloom(cmd);
+   hk_agx3_prepare_cdm_launch_bloom(
       cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true,
-      writes_texel_or_alias, false);
+      writes_texel_or_alias, false, UINT64_MAX, write_bloom);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    const bool can_overlap =
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
@@ -5746,7 +5798,8 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->fs2cs_flushed = false;
    if (cs == cmd->current_cs.cs)
-      hk_cdm_note_image_write(cmd, cs, writes_texel_or_alias);
+      hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
+                                    write_bloom);
    return true;
 }
 
@@ -5855,9 +5908,11 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const bool writes_texel_or_alias =
       s->info.writes_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
-   hk_agx3_prepare_cdm_launch_ex(
+   const uint64_t write_bloom =
+      writes_texel_or_alias ? UINT64_MAX : hk_fs2cs_color_att_write_bloom(cmd);
+   hk_agx3_prepare_cdm_launch_bloom(
       cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true,
-      writes_texel_or_alias, false);
+      writes_texel_or_alias, false, UINT64_MAX, write_bloom);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    const bool can_overlap =
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
@@ -5901,7 +5956,8 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->fs2cs_flushed = false;
    if (cs == cmd->current_cs.cs)
-      hk_cdm_note_image_write(cmd, cs, writes_texel_or_alias);
+      hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
+                                    write_bloom);
    return true;
 }
 
@@ -5967,8 +6023,14 @@ hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (record_out)
       *record_out = cs->last_agx2_cdm_launch;
 
-   if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end)
-      hk_cdm_note_image_write(cmd, cs, true);
+   if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end) {
+      const bool writes_texel_or_alias =
+         s->info.writes_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
+      const uint64_t write_bloom =
+         writes_texel_or_alias ? UINT64_MAX : hk_fs2cs_color_att_write_bloom(cmd);
+      hk_cdm_note_image_write_bloom(cmd, cs, writes_texel_or_alias,
+                                    write_bloom);
+   }
    cs->app_dispatch_end = cs->current;
    cs->fs2cs_flushed = false;
    return true;
