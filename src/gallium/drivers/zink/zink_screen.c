@@ -4693,11 +4693,8 @@ zink_drm_create_screen(int fd, const struct pipe_screen_config *config, struct r
       return NULL;
 
    ret->drm_fd = os_dupfd_cloexec(fd);
-#ifdef HAVE_LIBDRM
-   ret->ro = ro;
-#else
-   assert(!ro);
-#endif
+   if (ro && ret->drm_fd < 0)
+      goto fail;
 
    if (!ret->info.have_KHR_external_memory_fd) {
       debug_printf("ZINK: KHR_external_memory_fd required!\n");
@@ -4713,6 +4710,12 @@ zink_drm_create_screen(int fd, const struct pipe_screen_config *config, struct r
       goto fail;
    }
 
+   /* KMSRO keeps renderonly until this screen is ready to return. */
+#ifdef HAVE_LIBDRM
+   ret->ro = ro;
+#else
+   assert(!ro);
+#endif
    return &ret->base;
 
 fail:

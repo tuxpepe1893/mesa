@@ -144,6 +144,8 @@ kmsro_screen_create(int kms_fd, const struct pipe_screen_config *config,
          else
             ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
          screen = zink_drm_create_screen_renderonly(ro->gpu_fd, ro, config);
+         if (!screen)
+            ro->destroy(ro);
       }
 #endif
 
