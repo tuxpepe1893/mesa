@@ -23530,8 +23530,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                subgroup_stage;
             /* msaa163: Apple's G18 4x fragment reads the covered-sample word
              * the same way, rld 210a42000000 = W16 SR39 into a half, and
-             * passes it straight to lstcol. Of the agx3c-encoded compiles,
-             * only a G18G two- or four-sample fragment reads it. */
+             * passes it straight to lstcol. Centroid interpolation also reads
+             * W16 SR39 (AGX_SR_INPUT_SAMPLE_MASK) at 1x, 2x, and 4x; keep
+             * AGX_SR_COVERAGE_MASK restricted to G18 2x/4x tile shaders. */
+            const bool g18_sr39_coverage =
+               enc == AGX_ISA_ENCODING_AGX3C &&
+               ctx->stage == MESA_SHADER_FRAGMENT &&
+               I->sr == AGX_SR_INPUT_SAMPLE_MASK;
             const bool g18_msaa4_coverage =
                enc == AGX_ISA_ENCODING_AGX3C && sample_coverage &&
                agx3_g18_msaa4_tile_shader(ctx);
@@ -23542,21 +23547,24 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if ((enc != AGX_ISA_ENCODING_AGX3B &&
                  !(enc == AGX_ISA_ENCODING_AGX3C &&
                    (active_index || active_thread ||
-                    (ctx->key->dev.emit_agx3d ? g18_msaa4_coverage
-                                              : sample_coverage)))) ||
+                    (ctx->key->dev.emit_agx3d
+                        ? (g18_sr39_coverage || g18_msaa4_coverage)
+                        : sample_coverage)))) ||
                 !(active_thread || sample_coverage || active_index || active_count) ||
                 I->nr_dests != 1 ||
                 I->nr_srcs != 0 || !agx3_src_is_register(I->dest[0]) ||
                 I->dest[0].memory || I->dest[0].size != AGX_SIZE_16 ||
                 agx_channels(I->dest[0]) != 1)
                AGX3_REFUSE(I);
+            const bool coverage_entry =
+               sample_coverage && !ctx->key->fs.ignore_tib_dependencies &&
+               (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C);
             const struct agx3_sr_desc d = {
                .dest = I->dest[0].value, .width = AGX3_SR_W16,
                .sr = sample_coverage ? 39 : active_index ? 34 : active_count ? 36 : 2,
                .slot = slot,
                .wait_mask = wait,
-               .first = enc == AGX_ISA_ENCODING_AGX3C && sample_coverage &&
-                  !ctx->key->fs.ignore_tib_dependencies &&
+               .first = coverage_entry && !ctx->key->secondary &&
                   emission->size == initial_size && !fragment_input_started &&
                   !g17p_fragment_helper_protocol,
             };
@@ -23564,8 +23572,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (!agx3_sr_encode(enc, &d, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
-            fragment_input_started |= enc == AGX_ISA_ENCODING_AGX3C &&
-               sample_coverage && !ctx->key->fs.ignore_tib_dependencies;
+            fragment_input_started |= coverage_entry;
             continue;
          }
 

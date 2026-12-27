@@ -11706,6 +11706,7 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
                      !I->agx3_tex_coord_start;
             switch (I->op) {
             case AGX_OPCODE_GET_SR:
+            case AGX_OPCODE_GET_SR_COVERAGE:
                valid &= I->sr == AGX_SR_INPUT_SAMPLE_MASK;
                break;
             /* Derivatives read the current quad. This straight-line region

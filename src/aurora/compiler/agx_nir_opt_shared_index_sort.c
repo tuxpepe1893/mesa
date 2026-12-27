@@ -1826,6 +1826,10 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
    nir_store_var(&b, ik_var, nir_imm_int(&b, 0), 0x1);
    nir_push_if(&b, nir_ige_imm(&b, n_def, 2));
    {
+      if ((int32_t)sentinel >= 0) {
+         nir_store_var(&b, ik_var, nir_imm_int(&b, def_a), 0x1);
+         nir_push_if(&b, nir_ine_imm(&b, &init_iv->def, sentinel));
+      }
       nir_def *init_addr =
          clone_expr_subst_idx(&b, load_a->src[0].ssa, a_def, &init_iv->def,
                               init_body);
@@ -1842,11 +1846,9 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
             .align_mul = nir_intrinsic_align_mul(load_a),
             .align_offset = nir_intrinsic_align_offset(load_a));
       }
-      if ((int32_t)sentinel >= 0) {
-         init_key = nir_bcsel(&b, nir_ieq_imm(&b, &init_iv->def, sentinel),
-                              nir_imm_int(&b, def_a), init_key);
-      }
       nir_store_var(&b, ik_var, init_key, 0x1);
+      if ((int32_t)sentinel >= 0)
+         nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
    nir_def *init_pair = nir_vec2(&b, &init_iv->def, nir_load_var(&b, ik_var));

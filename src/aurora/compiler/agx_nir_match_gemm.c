@@ -659,8 +659,10 @@ is_lane_y_linear(nir_scalar s)
    return false;
 }
 
+#define AGX_GEMM_LOCAL_Y8_MAX_DEPTH 4u
+
 static bool
-match_add_local_y8(nir_scalar s, nir_def **row_base_out)
+match_add_local_y8_depth(nir_scalar s, nir_def **row_base_out, unsigned depth)
 {
    s = nir_scalar_chase_movs(s);
    if (s.comp != 0 || s.def->bit_size != 32 || !s.def->divergent)
@@ -669,7 +671,7 @@ match_add_local_y8(nir_scalar s, nir_def **row_base_out)
       *row_base_out = s.def;
       return true;
    }
-   if (!nir_scalar_is_alu(s))
+   if (!depth || !nir_scalar_is_alu(s))
       return false;
    nir_op op = nir_scalar_alu_op(s);
    if (op == nir_op_ishl) {
@@ -697,13 +699,19 @@ match_add_local_y8(nir_scalar s, nir_def **row_base_out)
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
       nir_def *dummy = NULL;
-      if ((match_add_local_y8(a, &dummy) && !b.def->divergent) ||
-          (match_add_local_y8(b, &dummy) && !a.def->divergent)) {
+      if ((match_add_local_y8_depth(a, &dummy, depth - 1) && !b.def->divergent) ||
+          (match_add_local_y8_depth(b, &dummy, depth - 1) && !a.def->divergent)) {
          *row_base_out = s.def;
          return true;
       }
    }
    return false;
+}
+
+static bool
+match_add_local_y8(nir_scalar s, nir_def **row_base_out)
+{
+   return match_add_local_y8_depth(s, row_base_out, AGX_GEMM_LOCAL_Y8_MAX_DEPTH);
 }
 
 static bool
@@ -2515,10 +2523,10 @@ emit_tile_base_y_scalar(nir_builder *b, nir_scalar s, unsigned depth)
          if (is_ly_shl3(c) && !a.def->divergent)
             return nir_channel(b, a.def, a.comp);
          nir_def *dummy = NULL;
-         if (match_add_local_y8(a, &dummy) && !c.def->divergent)
+         if (match_add_local_y8_depth(a, &dummy, depth - 1) && !c.def->divergent)
             return nir_iadd(b, emit_tile_base_y_scalar(b, a, depth - 1),
                             nir_channel(b, c.def, c.comp));
-         if (match_add_local_y8(c, &dummy) && !a.def->divergent)
+         if (match_add_local_y8_depth(c, &dummy, depth - 1) && !a.def->divergent)
             return nir_iadd(b, emit_tile_base_y_scalar(b, c, depth - 1),
                             nir_channel(b, a.def, a.comp));
       }
@@ -2725,8 +2733,8 @@ agx_nir_lower_gemm(nir_shader *shader, const struct agx_gemm_match *m)
          nir_def *bias_base = cg->bias_kind != AGX_GEMM_BIAS_NONE
             ? materialize_uniform_def(&b, cg->bias_base, cg->insert_block)
             : NULL;
-         nir_def *tile_row_base =
-            emit_tile_base_y_scalar(&b, nir_scalar_resolved(cg->row_base, 0), 4);
+         nir_def *tile_row_base = emit_tile_base_y_scalar(
+            &b, nir_scalar_resolved(cg->row_base, 0), AGX_GEMM_LOCAL_Y8_MAX_DEPTH);
          nir_def *tile_col_base = emit_tile_base_x(&b, cg->col_orig);
          nir_def *c_row = nir_iadd(&b, tile_row_base, output.row);
          nir_def *c_col = nir_iadd(&b, tile_col_base, output.col);
@@ -2749,17 +2757,44 @@ agx_nir_lower_gemm(nir_shader *shader, const struct agx_gemm_match *m)
             nir_push_else(&b, nif);
             {
                nir_if *row_if = nir_push_if(&b, nir_ilt(&b, c_row, m_lim));
-               nir_def *rb = cg->bias_kind == AGX_GEMM_BIAS_ROW
-                  ? emit_bias_load(&b, cg, 1, bias_base, c_row, 0)
-                  : NULL;
+               const bool guard_row_bias =
+                  cg->bias_kind == AGX_GEMM_BIAS_ROW &&
+                  !(cg->bias_access & ACCESS_CAN_SPECULATE);
+               nir_def *col_ok[AGX_GEMM_ROWS_PER_LANE] = {NULL};
+               nir_def *rb = NULL;
+               if (cg->bias_kind == AGX_GEMM_BIAS_ROW) {
+                  if (guard_row_bias) {
+                     nir_def *any_col = NULL;
+                     for (unsigned tile = 0; tile < AGX_GEMM_ROWS_PER_LANE / 2; ++tile) {
+                        for (unsigned lc = 0; lc < 2; ++lc) {
+                           unsigned idx = 2 * tile + lc;
+                           unsigned off = 8 * tile + lc;
+                           col_ok[idx] =
+                              nir_ilt(&b, nir_iadd_imm(&b, c_col, off), n_lim);
+                           any_col = any_col ? nir_ior(&b, any_col, col_ok[idx])
+                                             : col_ok[idx];
+                        }
+                     }
+                     nir_if *rb_if = nir_push_if(&b, any_col);
+                     nir_def *rb_val = emit_bias_load(&b, cg, 1, bias_base, c_row, 0);
+                     nir_pop_if(&b, rb_if);
+                     rb = nir_if_phi(&b, rb_val, nir_undef(&b, 1, 32));
+                  } else {
+                     rb = emit_bias_load(&b, cg, 1, bias_base, c_row, 0);
+                  }
+               }
                nir_def *c_idx0 =
                   nir_imadshl_agx(&b, c_row, c_stride, c_col, nir_imm_int(&b, 0));
                for (unsigned tile = 0; tile < AGX_GEMM_ROWS_PER_LANE / 2; ++tile) {
                   for (unsigned lc = 0; lc < 2; ++lc) {
+                     unsigned idx = 2 * tile + lc;
                      unsigned off = 8 * tile + lc;
-                     nir_def *col_k = nir_iadd_imm(&b, c_col, off);
-                     nir_if *col_if = nir_push_if(&b, nir_ilt(&b, col_k, n_lim));
-                     nir_def *v = &m->exit[2 * tile + lc]->def;
+                     nir_def *col_k =
+                        guard_row_bias ? NULL : nir_iadd_imm(&b, c_col, off);
+                     nir_if *col_if = nir_push_if(
+                        &b, guard_row_bias ? col_ok[idx]
+                                           : nir_ilt(&b, col_k, n_lim));
+                     nir_def *v = &m->exit[idx]->def;
                      if (cg->bias_kind == AGX_GEMM_BIAS_ROW) {
                         v = nir_fadd(&b, v, rb);
                      } else if (cg->bias_kind == AGX_GEMM_BIAS_COL) {

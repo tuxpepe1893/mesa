@@ -2415,7 +2415,8 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
                                enum shared_sort_key_guard_mode key_guard =
                                   SHARED_SORT_KEY_GUARD_NONE,
                                enum shared_sort_break_mode break_mode =
-                                  SHARED_SORT_BREAK_PRETEST_STANDARD)
+                                  SHARED_SORT_BREAK_PRETEST_STANDARD,
+                               uint32_t sentinel = 0xffffffffu)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "shared_sort");
@@ -2475,7 +2476,7 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
          nir_push_if(&b, nir_uge(&b, iv, p_def));
          nir_jump(&b, nir_jump_break);
          nir_pop_if(&b, NULL);
-         nir_store_shared(&b, nir_imm_int(&b, 0xffffffffu),
+         nir_store_shared(&b, nir_imm_int(&b, sentinel),
                           nir_ishl_imm(&b, iv, 2), .base = 0,
                           .write_mask = 0x1, .align_mul = 4);
          nir_store_var(&b, pad_var, nir_iadd_imm(&b, iv, 32), 0x1);
@@ -2581,7 +2582,7 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
                   nir_def *def_key = nir_imm_int(&b, 0x7f800000u);
                   nir_def *ka = NULL;
                   if (key_guard == SHARED_SORT_KEY_GUARD_NONE) {
-                     nir_push_if(&b, nir_ine_imm(&b, a, 0xffffffffu));
+                     nir_push_if(&b, nir_ine_imm(&b, a, sentinel));
                      nir_def *ka_ld = nir_load_global(
                         &b, 1, 32,
                         nir_iadd(&b, key_base,
@@ -2595,18 +2596,18 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
                      switch (key_guard) {
                      case SHARED_SORT_KEY_GUARD_VALID_OR:
                         outer_cond = nir_ior(
-                           &b, nir_ine_imm(&b, a, 0xffffffffu),
-                           nir_ine_imm(&b, bv, 0xffffffffu));
+                           &b, nir_ine_imm(&b, a, sentinel),
+                           nir_ine_imm(&b, bv, sentinel));
                         break;
                      case SHARED_SORT_KEY_GUARD_VALID_AND_EQ_ELSE:
                         outer_cond = nir_iand(
-                           &b, nir_ieq_imm(&b, a, 0xffffffffu),
-                           nir_ieq_imm(&b, bv, 0xffffffffu));
+                           &b, nir_ieq_imm(&b, a, sentinel),
+                           nir_ieq_imm(&b, bv, sentinel));
                         else_active = true;
                         break;
                      case SHARED_SORT_KEY_GUARD_VALID_BIT_AND:
                         outer_cond =
-                           nir_ine_imm(&b, nir_iand(&b, a, bv), 0xffffffffu);
+                           nir_ine_imm(&b, nir_iand(&b, a, bv), sentinel);
                         break;
                      case SHARED_SORT_KEY_GUARD_BAD_FLAG:
                         outer_cond = nir_ine_imm(&b, guard_flag, 0);
@@ -2616,13 +2617,13 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
                         break;
                      case SHARED_SORT_KEY_GUARD_BAD_AND:
                         outer_cond = nir_iand(
-                           &b, nir_ine_imm(&b, a, 0xffffffffu),
-                           nir_ine_imm(&b, bv, 0xffffffffu));
+                           &b, nir_ine_imm(&b, a, sentinel),
+                           nir_ine_imm(&b, bv, sentinel));
                         break;
                      case SHARED_SORT_KEY_GUARD_BAD_OR_EQ_ELSE:
                         outer_cond = nir_ior(
-                           &b, nir_ieq_imm(&b, a, 0xffffffffu),
-                           nir_ieq_imm(&b, bv, 0xffffffffu));
+                           &b, nir_ieq_imm(&b, a, sentinel),
+                           nir_ieq_imm(&b, bv, sentinel));
                         else_active = true;
                         break;
                      default:
@@ -2631,7 +2632,7 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
                      nir_push_if(&b, outer_cond);
                      if (else_active)
                         nir_push_else(&b, NULL);
-                     nir_push_if(&b, nir_ine_imm(&b, a, 0xffffffffu));
+                     nir_push_if(&b, nir_ine_imm(&b, a, sentinel));
                      nir_def *ka_ld = nir_load_global(
                         &b, 1, 32,
                         nir_iadd(&b, key_base,
@@ -2644,7 +2645,7 @@ build_shared_index_sort_shader(bool escape_k_phi, bool jump_before_sort,
                                       : nir_if_phi(&b, ka_inner, def_key);
                   }
 
-                  nir_push_if(&b, nir_ine_imm(&b, bv, 0xffffffffu));
+                  nir_push_if(&b, nir_ine_imm(&b, bv, sentinel));
                   nir_def *kb_ld = nir_load_global(
                      &b, 1, 32,
                      nir_iadd(&b, key_base, nir_ishl_imm(&b, nir_u2u64(&b, bv), 2)),
@@ -3430,6 +3431,54 @@ TEST(AGX3VisionOpts, SharedIndexSortLoopBreakPlacement)
          SHARED_SORT_KEY_GUARD_NONE, mode);
       EXPECT_FALSE(agx_nir_opt_shared_index_sort(s));
       nir_validate_shader(s, "shared_index_sort_bad_break_placement");
+      ralloc_free(s);
+   }
+}
+
+TEST(AGX3VisionOpts, SharedIndexSortNonNegSentinelGuardsInitLoad)
+{
+   /* When 0 <= sentinel < N, init_loop must guard load_global(keys[init_iv])
+    * inside `if (init_iv != sentinel)` so keys[sentinel] is never speculated.
+    * When sentinel < 0 (e.g. 0xffffffffu), no inner sentinel branch is needed. */
+   for (uint32_t sentinel : {0u, 7u, 0xffffffffu}) {
+      SCOPED_TRACE(sentinel);
+      nir_shader *s = build_shared_index_sort_shader(
+         false, false, false, false, SHARED_SORT_J_GUARD_NONE,
+         SHARED_SORT_KEY_GUARD_NONE, SHARED_SORT_BREAK_PRETEST_STANDARD,
+         sentinel);
+      ASSERT_TRUE(agx_nir_opt_shared_index_sort(s));
+      nir_validate_shader(s, "shared_index_sort_sentinel_guard");
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      unsigned global_loads = 0;
+      unsigned guarded_by_sentinel_ne = 0;
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_global)
+               continue;
+            global_loads++;
+            nir_cf_node *parent = blk->cf_node.parent;
+            if (parent && parent->type == nir_cf_node_if) {
+               nir_if *nif = nir_cf_node_as_if(parent);
+               nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
+               if (nir_scalar_is_alu(cond) &&
+                   nir_scalar_alu_op(cond) == nir_op_ine) {
+                  nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+                  nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+                  if ((nir_scalar_is_const(s0) &&
+                       nir_scalar_as_uint(s0) == sentinel) ||
+                      (nir_scalar_is_const(s1) &&
+                       nir_scalar_as_uint(s1) == sentinel))
+                     guarded_by_sentinel_ne++;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(global_loads, 1u);
+      EXPECT_EQ(guarded_by_sentinel_ne, (int32_t)sentinel >= 0 ? 1u : 0u);
       ralloc_free(s);
    }
 }

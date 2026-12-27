@@ -454,6 +454,8 @@ instrs_equal(const void *_i1, const void *_i2)
       return false;
    if (i1->no_contraction != i2->no_contraction)
       return false;
+   if (i1->no_reassoc != i2->no_reassoc)
+      return false;
    /* Narrowing toward zero and to nearest even are different values. */
    if (i1->round_toward_zero != i2->round_toward_zero)
       return false;
@@ -493,12 +495,41 @@ src_must_die(const agx_context *ctx, const agx_instr *I)
    return -1;
 }
 
+static inline bool
+is_cse_sr_coverage(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_GET_SR_COVERAGE &&
+          I->sr == AGX_SR_INPUT_SAMPLE_MASK &&
+          I->nr_dests == 1 && I->nr_srcs == 0 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32);
+}
+
+static inline bool
+instr_invalidates_sr_coverage(const agx_instr *I)
+{
+   const enum agx_schedule_class cls = agx_opcodes_info[I->op].schedule_class;
+   if (cls != AGX_SCHEDULE_CLASS_COVERAGE &&
+       cls != AGX_SCHEDULE_CLASS_BARRIER &&
+       cls != AGX_SCHEDULE_CLASS_INVALID)
+      return false;
+
+   switch (I->op) {
+   case AGX_OPCODE_GET_SR_COVERAGE:
+   case AGX_OPCODE_GET_COVERAGE_1X_AGX3:
+   case AGX_OPCODE_DFDX:
+   case AGX_OPCODE_DFDY:
+      return false;
+   default:
+      return true;
+   }
+}
+
 /* Determines what instructions the above routines have to handle */
 static bool
 instr_can_cse(const agx_context *ctx, const agx_instr *I)
 {
    if (!agx_opcodes_info[I->op].can_eliminate ||
-       !agx_opcodes_info[I->op].can_reorder)
+       (!agx_opcodes_info[I->op].can_reorder && !is_cse_sr_coverage(I)))
       return false;
 
    if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
@@ -915,6 +946,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       }
 
       unsigned position = 0;
+      agx_instr *cached_sr_cov[2] = {NULL, NULL};
       agx_foreach_instr_in_block(block, instr) {
          ++position;
          agx_foreach_ssa_src(instr, s) {
@@ -926,6 +958,14 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                if (flip_neg)
                   instr->src[s].neg = !instr->src[s].neg;
                changed = true;
+            }
+         }
+         if (instr_invalidates_sr_coverage(instr)) {
+            for (unsigned w = 0; w < ARRAY_SIZE(cached_sr_cov); ++w) {
+               if (cached_sr_cov[w]) {
+                  _mesa_set_remove_key(instr_set, cached_sr_cov[w]);
+                  cached_sr_cov[w] = NULL;
+               }
             }
          }
          if (!instr_can_cse(ctx, instr))
@@ -947,6 +987,9 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
 
          if (!found) {
             _mesa_set_add(instr_set, instr);
+            if (is_cse_sr_coverage(instr))
+               cached_sr_cov[instr->dest[0].size == AGX_SIZE_32 ? 1 : 0] =
+                  instr;
             continue;
          }
 
@@ -1014,6 +1057,10 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                         instr->shift_amount_zero_or_16 |=
                            match->shift_amount_zero_or_16;
                         entry->key = instr;
+                        if (is_cse_sr_coverage(instr))
+                           cached_sr_cov[instr->dest[0].size == AGX_SIZE_32 ? 1
+                                                                            : 0] =
+                              instr;
                      }
                   } else if (!b_pinned) {
                      _mesa_set_add(instr_set, instr);

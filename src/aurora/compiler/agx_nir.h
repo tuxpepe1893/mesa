@@ -239,6 +239,7 @@ bool agx_nir_opt_const_loop_unroll(struct nir_shader *shader,
                                    unsigned max_factor, unsigned *widest);
 bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
+bool agx_nir_lower_g18_ftz_early(struct nir_shader *s);
 bool agx_nir_lower_g18_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp16_rtz(struct nir_shader *s);
 /* As agx_nir_lower_fp16_rtz(); with native_f2f16_rtz, narrow an exact f32

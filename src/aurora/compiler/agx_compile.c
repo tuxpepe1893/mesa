@@ -884,9 +884,11 @@ agx_emit_load_vary_agx3(agx_builder *b, agx_index dest, agx_index cf,
        * alike, pass native W16 SR39 -- the covered samples -- straight to
        * ITRCOORDS. With one sample that is the pixel centre. G17G witnesses:
        * lane-mesh/cwit-interp iac/iac_np, cwit-interp2 cp/cnp at 1 and 4
-       * samples ([[centroid_{,no_}perspective]], interpolate_at_centroid()). */
+       * samples ([[centroid_{,no_}perspective]], interpolate_at_centroid()).
+       * Read via GET_SR_COVERAGE because SR39's live coverage nibble is
+       * mutated by SAMPLE_MASK_AGX3 and ZS_EMIT_AGX3. */
       agx_index coverage = agx_temp(b->shader, AGX_SIZE_16);
-      agx_get_sr_to(b, coverage, AGX_SR_INPUT_SAMPLE_MASK);
+      agx_get_sr_coverage_to(b, coverage, AGX_SR_INPUT_SAMPLE_MASK);
 
       interp_coords = agx_temp(b->shader, AGX_SIZE_32);
       agx_itrcoords_agx3_to(b, interp_coords, coverage, interp);
@@ -11359,6 +11361,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          add->no_signed_zero = !nir_alu_instr_is_signed_zero_preserve(instr);
          add->no_contraction = nir_alu_instr_no_contract(instr) ||
                                nir_alu_instr_is_exact(instr);
+         add->no_reassoc = (instr->fp_math_ctrl &
+                            (nir_fp_no_reassoc | nir_fp_no_transform |
+                             nir_fp_preserve_inf | nir_fp_preserve_nan)) != 0;
          return add;
       }
 
@@ -11399,13 +11404,19 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    }
 
    case nir_op_feq:
-      return agx_fcmp_to(b, dst, s0, s1, AGX_FCOND_EQ, false);
    case nir_op_flt:
-      return agx_fcmp_to(b, dst, s0, s1, AGX_FCOND_LT, false);
    case nir_op_fge:
-      return agx_fcmp_to(b, dst, s0, s1, AGX_FCOND_GE, false);
-   case nir_op_fneu:
-      return agx_fcmp_to(b, dst, s0, s1, AGX_FCOND_EQ, true);
+   case nir_op_fneu: {
+      enum agx_fcond cond =
+         instr->op == nir_op_flt ? AGX_FCOND_LT :
+         instr->op == nir_op_fge ? AGX_FCOND_GE : AGX_FCOND_EQ;
+      agx_instr *cmp =
+         agx_fcmp_to(b, dst, s0, s1, cond, instr->op == nir_op_fneu);
+      cmp->no_reassoc = (instr->fp_math_ctrl &
+                         (nir_fp_exact | nir_fp_preserve_inf |
+                          nir_fp_preserve_nan)) != 0;
+      return cmp;
+   }
 
    case nir_op_ieq:
       return agx_icmp_to(b, dst, s0, s1, AGX_ICOND_UEQ, false);
@@ -27814,6 +27825,9 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       if (nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode,
                                       16))
          NIR_PASS(_, nir, agx_nir_lower_fp16_ftz_early);
+      if (g18g && nir_is_denorm_flush_to_zero(
+                     nir->info.float_controls_execution_mode, 32))
+         NIR_PASS(_, nir, agx_nir_lower_g18_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
       /* On the AGX3 paths (agx_chip_agx3_path()), defer
        * agx_nir_lower_fminmax_signed_zero to agx_run_nir_prelude() (after I/O

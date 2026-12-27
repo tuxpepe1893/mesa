@@ -638,6 +638,11 @@ typedef struct {
     * step instead of fusing into a direct-to-bf16 instruction. */
    bool no_contraction : 1;
 
+   /* NIR forbids algebraic reassociation or Inf/NaN-changing rewrites on this
+    * floating add or comparison (nir_fp_no_reassoc, nir_fp_no_transform,
+    * nir_fp_preserve_inf, or nir_fp_preserve_nan). */
+   bool no_reassoc : 1;
+
    /* An f32-to-f16 narrowing (FADD of exact -0.0 into a 16-bit destination,
     * from nir_op_f2f16_rtz) that rounds toward zero instead of to nearest
     * even. The packer sets field 15 of the f32add for it, and no pass may
