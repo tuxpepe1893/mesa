@@ -378,6 +378,7 @@ struct test_fixture {
    struct hk_queue other;
 };
 
+static enum agx_chip fixture_chip = AGX_CHIP_G17C;
 static struct test_fixture *submitting;
 static unsigned submit_count;
 static int submit_errno;
@@ -467,7 +468,7 @@ fixture_init(struct test_fixture *f)
    vk_object_base_init(NULL, &f->pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    f->pdev.vk.base.client_visible = true;
    f->pdev.vk.instance = &f->inst.vk;
-   f->pdev.dev.chip = AGX_CHIP_G17C;
+   f->pdev.dev.chip = fixture_chip;
    f->pdev.dev.fd = -1;
    f->pdev.queue_family_count = 1;
 
@@ -477,7 +478,7 @@ fixture_init(struct test_fixture *f)
    f->dev.vk.alloc = test_allocator;
    f->dev.vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
    list_inithead(&f->dev.vk.queues);
-   f->dev.dev.chip = AGX_CHIP_G17C;
+   f->dev.dev.chip = fixture_chip;
    f->dev.dev.fd = -1;
    f->dev.dev.shader_base = UINT64_C(0x10000000);
    f->oq_va = (struct agx_va){.addr = UINT64_C(0x40000000), .size_B = 4096};
@@ -1201,8 +1202,13 @@ test_agx2_sparse_sites_unmaterialized_wait(void)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+   if (argc == 2 && strcmp(argv[1], "g16g") == 0)
+      fixture_chip = AGX_CHIP_G16G;
+   else if (argc != 1)
+      return EXIT_FAILURE;
+
    static const struct {
       const char *name;
       void (*run)(void);

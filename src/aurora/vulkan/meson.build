@@ -4724,7 +4724,7 @@ if with_tests
       '-Wl,--wrap=drmSyncobjQuery2',
       '-Wl,--wrap=drmSyncobjWait']),
     timeout : 30, suite : ['asahi'])
-  test('hk_lazy_twin_ext_wait', executable('hk_lazy_twin_ext_wait_test',
+  hk_lazy_twin_ext_wait_test = executable('hk_lazy_twin_ext_wait_test',
     files('tests/test-hk-lazy-twin-ext-wait.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -4741,7 +4741,11 @@ if with_tests
       '-Wl,--wrap=drmSyncobjQuery',
       '-Wl,--wrap=drmSyncobjQuery2',
       '-Wl,--wrap=drmSyncobjWait',
-      '-Wl,--wrap=hk_submit_patch_lazy_twin_sites']),
+      '-Wl,--wrap=hk_submit_patch_lazy_twin_sites'])
+  test('hk_lazy_twin_ext_wait', hk_lazy_twin_ext_wait_test,
+    timeout : 30, suite : ['asahi'])
+  test('hk_lazy_twin_ext_wait_g16g', hk_lazy_twin_ext_wait_test,
+    args : ['g16g'],
     timeout : 30, suite : ['asahi'])
   test('hk_draw_ppp_dedup', executable('hk_draw_ppp_dedup_test',
     files('tests/test-hk-draw-ppp-dedup.c'),
