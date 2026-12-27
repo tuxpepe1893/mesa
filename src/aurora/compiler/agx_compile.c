@@ -15513,7 +15513,7 @@ agx3_inline_cheap_vertex_preamble(nir_shader *nir)
  * a branch but sunk into it is computed only by the lanes that branch, and a
  * derivative inside that branch then reads garbage from the others. Explicit
  * derivatives in control flow are rare, so keep sinking everywhere else. */
-static bool
+bool
 agx_has_derivative_in_control_flow(nir_shader *nir)
 {
    if (nir->info.stage != MESA_SHADER_FRAGMENT)
@@ -39171,6 +39171,22 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+
+      /* Replace remaining multi-field buffer bounds check clusters
+       * (bounds_agx, bounds_lt_agx, and robust-per-element ult+bcsel)
+       * sharing a common `(base_offset, buffer_size)` or remainder with one
+       * coarse guard and an exact fallback slow path. Run after
+       * agx_nir_opt_ubo_zero_page_clusters so single-block zero-page pointer
+       * clusters are collapsed first without double-versioning. */
+      bool coarse_dyn = false;
+      NIR_PASS(coarse_dyn, nir, agx_nir_opt_coarse_dynamic_bounds,
+               agx_encoding_is_agx3(key->dev.encoding));
+      if (coarse_dyn) {
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }

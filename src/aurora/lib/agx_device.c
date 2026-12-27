@@ -1749,6 +1749,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * but retaining the same floor keeps the robustness carveout unchanged.
     */
    assert(reservation == LIBAGX_PRINTF_BUFFER_ADDRESS);
+   static_assert(AGX_NULL_BUFFER_ADDRESS >=
+                    AGX_SCRATCH_PAGE_ADDRESS + AIL_PAGESIZE +
+                       (UINT64_C(1) << 31) + UINT64_C(32768),
+                 "null-buffer VA clears scratch page for signed 32-bit offsets and +-32 KiB displacements");
+   static_assert(AGX_NULL_BUFFER_ADDRESS + (UINT64_C(2) << 32) +
+                       UINT64_C(32768) <=
+                    LIBAGX_PRINTF_BUFFER_ADDRESS,
+                 "null-buffer VA clears 64 GiB reservation for arbitrary base_lo + unsigned 32-bit offsets + 32 KiB displacements");
    reservation += LIBAGX_PRINTF_BUFFER_SIZE;
 
    dev->guard_size = AIL_PAGESIZE;

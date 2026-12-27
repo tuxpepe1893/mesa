@@ -378,9 +378,16 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
       agx_get_nir_options(agx_chip_isa_encoding(pdev->dev.chip), stage);
 
    /* robustBufferAccess storage loads are clamped as a whole
-    * (lower_load_global_clamped), so their vectors need not be split. */
+    * (lower_load_global_clamped), so their vectors need not be split.
+    * Likewise, when storage buffer robustness is disabled and only
+    * nullDescriptor forces bounded SSBO addresses, loads only distinguish
+    * null (bound == 0) from non-null descriptors, so vectors need not be
+    * split into per-component bounded loads. */
    if (rs->storage_buffers ==
-       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT) {
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT ||
+       (rs->storage_buffers ==
+           VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+        rs->null_storage_buffer_descriptor)) {
       static util_once_flag once = UTIL_ONCE_FLAG_INIT;
       util_call_once(&once, hk_init_nir_options_whole_ssbo_loads);
       return &hk_nir_options_whole_ssbo_loads[base == &agx_nir_options ? 0 : 1];
@@ -3294,6 +3301,170 @@ static bool
 bounded_descriptor_always_valid(nir_def *base, nir_def *bound);
 
 static bool
+hk_def_defined_inside_cf(const nir_def *def, const nir_cf_node *target)
+{
+   if (!def)
+      return false;
+   const nir_instr *instr = nir_def_instr((nir_def *)def);
+   if (!instr || !instr->block)
+      return false;
+   for (const nir_cf_node *n = instr->block->cf_node.parent; n; n = n->parent) {
+      if (n == target)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_def_loop_invariant(const nir_def *def, const nir_cf_node *loop,
+                      unsigned depth)
+{
+   if (!hk_def_defined_inside_cf(def, loop))
+      return true;
+   if (depth == 0)
+      return false;
+
+   const nir_instr *instr = nir_def_instr((nir_def *)def);
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < nsrc; ++i) {
+         if (!hk_def_loop_invariant(alu->src[i].src.ssa, loop, depth - 1))
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+      if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr) ||
+          !info->has_dest)
+         return false;
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+         return false;
+      const bool safe =
+         intr->intrinsic == nir_intrinsic_load_push_constant ||
+         intr->intrinsic == nir_intrinsic_load_preamble ||
+         info->num_srcs == 0 ||
+         (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
+      if (!safe)
+         return false;
+      for (unsigned i = 0; i < info->num_srcs; ++i) {
+         if (!hk_def_loop_invariant(intr->src[i].ssa, loop, depth - 1))
+            return false;
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/* Return true when a read-only bounded SSBO load on a !soft_fault target
+ * qualifies for ACCESS_CAN_SPECULATE (via bounded_descriptor_always_valid)
+ * AND sits inside control flow where speculation enables optimization
+ * (if-flattening or preamble hoisting out of an if, or loop-invariant
+ * hoisting out of a loop). Keeping the full offset check for these loads
+ * preserves both safety (no GPU fault if hoisted) and speculation wins. */
+static bool
+hk_load_benefits_from_speculate_bounds(const nir_block *block,
+                                       const nir_def *offset,
+                                       nir_def *base, nir_def *bound,
+                                       enum gl_access_qualifier access)
+{
+   if ((access & ACCESS_CAN_SPECULATE) ||
+       (access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) !=
+          (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
+       (access & (ACCESS_COHERENT | ACCESS_VOLATILE)) ||
+       !bounded_descriptor_always_valid(base, bound))
+      return false;
+
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_if)
+         return true;
+      if (n->type == nir_cf_node_loop &&
+          hk_def_loop_invariant(offset, n, 8))
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_u64_in_null_buffer_window(uint64_t v)
+{
+   const uint64_t lo = AGX_SCRATCH_PAGE_ADDRESS + AIL_PAGESIZE;
+   const uint64_t hi = UINT64_C(16) << 32; /* 64 GiB */
+   return v >= lo && v < hi;
+}
+
+static bool
+hk_src_const_u32_arm(nir_src src, unsigned swiz, unsigned arm, uint32_t *out)
+{
+   if (nir_src_is_const(src)) {
+      *out = (uint32_t)nir_src_comp_as_uint(src, swiz);
+      return true;
+   }
+   nir_instr *instr = nir_def_instr(src.ssa);
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_bcsel && nir_src_is_const(alu->src[arm].src)) {
+         *out = (uint32_t)nir_src_comp_as_uint(alu->src[arm].src,
+                                               alu->src[arm].swizzle[swiz]);
+         return true;
+      }
+   }
+   return false;
+}
+
+bool
+hk_nir_has_null_buffer_redirect(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_load_const) {
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               if (lc->def.bit_size == 64) {
+                  for (unsigned c = 0; c < lc->def.num_components; ++c) {
+                     if (hk_u64_in_null_buffer_window(lc->value[c].u64))
+                        return true;
+                  }
+               }
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_pack_64_2x32_split) {
+                  for (unsigned arm = 1; arm <= 2; ++arm) {
+                     uint32_t hi32 = 0;
+                     if (!hk_src_const_u32_arm(alu->src[1].src,
+                                               alu->src[1].swizzle[0], arm,
+                                               &hi32))
+                        continue;
+                     if (hi32 == (uint32_t)(AGX_NULL_BUFFER_ADDRESS >> 32))
+                        return true;
+                     uint32_t lo32 = 0;
+                     if (hk_src_const_u32_arm(alu->src[0].src,
+                                              alu->src[0].swizzle[0], arm,
+                                              &lo32)) {
+                        uint64_t v = (uint64_t)lo32 | ((uint64_t)hi32 << 32);
+                        if (hk_u64_in_null_buffer_window(v))
+                           return true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static bool
 m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                                    struct hash_table *ranges,
                                    bool allow_guard_page)
@@ -4973,13 +5144,6 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                low->intrinsic == nir_intrinsic_load_global_constant_bounded;
             if (r[i].w.bound && constant)
                access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
-            if (r[i].w.bound &&
-                (access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
-                   (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) &&
-                !(access & (ACCESS_COHERENT | ACCESS_VOLATILE)) &&
-                bounded_descriptor_always_valid(r[i].w.base, r[i].w.bound)) {
-               access |= ACCESS_CAN_SPECULATE;
-            }
 
             unsigned load_bits = bit_size, load_comps = count;
             g16_choose_load_shape(bit_size, align, &count, &load_bits,
@@ -5002,6 +5166,31 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                x = adj ? nir_iadd_imm(&b, r[u->first].raw_offset_def, adj)
                        : r[u->first].raw_offset_def;
             }
+
+            const VkPipelineRobustnessBufferBehaviorEXT rob =
+               constant ? ubo_robust : ssbo_robust;
+            const bool needs_per_component =
+               rob != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+            /* When storage-buffer robustness is disabled, bounded SSBO loads
+             * exist only for nullDescriptor. Replace usub_sat + ult with
+             * bound != 0 unless keeping the offset check is needed to make a
+             * control-flow-guarded read-only load safely speculatable. */
+            const bool null_only_ssbo_merge =
+               r[i].w.bound && !constant && !needs_per_component &&
+               !(access & (ACCESS_ROBUST_PER_ELEMENT |
+                           ACCESS_ROBUST_PER_COMPONENT)) &&
+               !hk_load_benefits_from_speculate_bounds(
+                  r[u->first].w.load->instr.block, x, r[i].w.base, r[i].w.bound,
+                  access);
+
+            if (r[i].w.bound && !null_only_ssbo_merge &&
+                (access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                   (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) &&
+                !(access & (ACCESS_COHERENT | ACCESS_VOLATILE)) &&
+                bounded_descriptor_always_valid(r[i].w.base, r[i].w.bound)) {
+               access |= ACCESS_CAN_SPECULATE;
+            }
+
             nir_def *elems[16];
 
             if (!r[i].w.bound) {
@@ -5011,18 +5200,20 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                                                  align_offset, access);
                g16_unpack_elements(&b, v, load_bits, bit_size, count, elems);
             } else {
-               const VkPipelineRobustnessBufferBehaviorEXT rob =
-                  constant ? ubo_robust : ssbo_robust;
-               const bool needs_per_component =
-                  rob != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
                const bool aligned_guard_size =
                   total_B == 4 || total_B == 8 || total_B == 12 || total_B == 16;
                const bool page_safe = aligned_guard_size && u->page_safe;
 
                if (!needs_per_component) {
-                  nir_def *adj_bound =
-                     nir_usub_sat(&b, r[i].w.bound, nir_imm_int(&b, total_B - 1));
-                  nir_def *whole_valid = nir_ult(&b, x, adj_bound);
+                  nir_def *whole_valid;
+                  if (null_only_ssbo_merge) {
+                     whole_valid = nir_ine_imm(&b, r[i].w.bound, 0);
+                  } else {
+                     nir_def *adj_bound =
+                        nir_usub_sat(&b, r[i].w.bound,
+                                     nir_imm_int(&b, total_B - 1));
+                     whole_valid = nir_ult(&b, x, adj_bound);
+                  }
                   nir_def *vbase = nir_bcsel(
                      &b, whole_valid, r[i].w.base,
                      nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
@@ -10259,6 +10450,262 @@ lower_load_global_clamped(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def_replace(&intr->def, val);
 }
 
+/* When storage_buffers robustness is disabled and only nullDescriptor forced
+ * 64bit_bounded_global[_map] SSBO addresses, any non-null descriptor
+ * (bound != 0) is guaranteed in-bounds by the Vulkan spec, so only the null
+ * descriptor case (bound == 0) must return zero.
+ *
+ * - On soft-fault targets, redirect null descriptors to AGX_NULL_BUFFER_ADDRESS
+ *   (32 GiB inside the unmapped [4 GiB + 80 KiB, 64 GiB) reservation, paired
+ *   with checked_offsets so 32-bit offsets and ±32 KiB displacements cannot
+ *   escape) so every 32-bit offset returns 0 via hardware soft fault. The base
+ *   select depends only on the descriptor and hoists to the preamble, leaving
+ *   zero per-load bounds checks in the shader body.
+ * - Without soft faults, redirect null descriptors to AGX_ZERO_PAGE_ADDRESS
+ *   and select an in-page aligned offset on null descriptors so null reads
+ *   stay mapped and return 0.
+ */
+static bool
+hk_cond_implies_bound_nonzero(nir_scalar cond, nir_scalar bound,
+                              bool expect_true, unsigned depth)
+{
+   if (depth == 0 || !nir_scalar_is_alu(cond))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(cond);
+   if (expect_true) {
+      if (op == nir_op_iand) {
+         return hk_cond_implies_bound_nonzero(
+                   nir_scalar_chase_alu_src(cond, 0), bound, true, depth - 1) ||
+                hk_cond_implies_bound_nonzero(
+                   nir_scalar_chase_alu_src(cond, 1), bound, true, depth - 1);
+      }
+      if (op == nir_op_bcsel) {
+         nir_scalar s2 = nir_scalar_chase_alu_src(cond, 2);
+         if (nir_scalar_is_const(s2) && nir_scalar_as_uint(s2) == 0) {
+            return hk_cond_implies_bound_nonzero(
+                      nir_scalar_chase_alu_src(cond, 0), bound, true,
+                      depth - 1) ||
+                   hk_cond_implies_bound_nonzero(
+                      nir_scalar_chase_alu_src(cond, 1), bound, true,
+                      depth - 1);
+         }
+         return false;
+      }
+      if (op == nir_op_inot && cond.def->bit_size == 1) {
+         return hk_cond_implies_bound_nonzero(
+            nir_scalar_chase_alu_src(cond, 0), bound, false, depth - 1);
+      }
+      if (op == nir_op_ine) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+         return (nir_scalar_equal(s0, bound) && nir_scalar_is_const(s1) &&
+                 nir_scalar_as_uint(s1) == 0) ||
+                (nir_scalar_equal(s1, bound) && nir_scalar_is_const(s0) &&
+                 nir_scalar_as_uint(s0) == 0);
+      }
+      if (op == nir_op_ult) {
+         nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+         if (nir_scalar_equal(s1, bound))
+            return true;
+         if (nir_scalar_is_alu(s1) &&
+             nir_scalar_alu_op(s1) == nir_op_usub_sat &&
+             nir_scalar_equal(nir_scalar_chase_alu_src(s1, 0), bound))
+            return true;
+      }
+      if (op == nir_op_uge) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+         if (nir_scalar_equal(s0, bound) && nir_scalar_is_const(s1) &&
+             nir_scalar_as_uint(s1) > 0)
+            return true;
+      }
+   } else {
+      if (op == nir_op_ior) {
+         return hk_cond_implies_bound_nonzero(
+                   nir_scalar_chase_alu_src(cond, 0), bound, false,
+                   depth - 1) ||
+                hk_cond_implies_bound_nonzero(
+                   nir_scalar_chase_alu_src(cond, 1), bound, false, depth - 1);
+      }
+      if (op == nir_op_inot && cond.def->bit_size == 1) {
+         return hk_cond_implies_bound_nonzero(
+            nir_scalar_chase_alu_src(cond, 0), bound, true, depth - 1);
+      }
+      if (op == nir_op_ieq) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
+         return (nir_scalar_equal(s0, bound) && nir_scalar_is_const(s1) &&
+                 nir_scalar_as_uint(s1) == 0) ||
+                (nir_scalar_equal(s1, bound) && nir_scalar_is_const(s0) &&
+                 nir_scalar_as_uint(s0) == 0);
+      }
+   }
+   return false;
+}
+
+static bool
+hk_bound_known_nonzero_at_block(const nir_block *block, nir_scalar bound)
+{
+   const nir_cf_node *child = &block->cf_node;
+   for (const nir_cf_node *n = child->parent; n; child = n, n = n->parent) {
+      if (n->type != nir_cf_node_if)
+         continue;
+      const nir_if *nif = nir_cf_node_as_if(n);
+      bool in_then = false, in_else = false;
+      foreach_list_typed(const nir_cf_node, cur, node, &nif->then_list) {
+         if (cur == child) {
+            in_then = true;
+            break;
+         }
+      }
+      if (!in_then) {
+         foreach_list_typed(const nir_cf_node, cur, node, &nif->else_list) {
+            if (cur == child) {
+               in_else = true;
+               break;
+            }
+         }
+      }
+      if ((in_then || in_else) &&
+          hk_cond_implies_bound_nonzero(
+             nir_scalar_resolved(nif->condition.ssa, 0), bound, in_then, 6))
+         return true;
+   }
+   return false;
+}
+
+static bool
+lower_null_only_ssbo_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_bounded)
+      return false;
+
+   const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+   if (acc & (ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT))
+      return false;
+
+   const bool soft_fault = *(const bool *)data;
+   nir_def *base = intr->src[0].ssa;
+   nir_def *offset = intr->src[1].ssa;
+   nir_def *bound = intr->src[2].ssa;
+   assert(offset->bit_size == 32 && bound->bit_size == 32);
+
+   if (!soft_fault &&
+       hk_load_benefits_from_speculate_bounds(intr->instr.block, offset, base,
+                                              bound, acc))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_scalar bs = nir_scalar_resolved(bound, 0);
+   const bool bound_is_const = nir_scalar_is_const(bs);
+   const bool const_non_null = bound_is_const && nir_scalar_as_uint(bs) != 0;
+   const bool guarded_non_null =
+      !bound_is_const && hk_bound_known_nonzero_at_block(intr->instr.block, bs);
+   nir_def *non_null =
+      (bound_is_const || guarded_non_null) ? NULL : nir_ine_imm(b, bound, 0);
+   uint32_t align_mul = nir_intrinsic_align_mul(intr);
+   uint32_t align_offset = nir_intrinsic_align_offset(intr);
+   nir_def *addr;
+
+   if ((bound_is_const && const_non_null) || guarded_non_null) {
+      addr = nir_iadd(b, base, nir_u2u64(b, offset));
+   } else if (soft_fault) {
+      nir_def *eff_base;
+      if (bound_is_const) {
+         eff_base = nir_imm_int64(b, AGX_NULL_BUFFER_ADDRESS);
+      } else {
+         /* Redirecting only the high 32 bits to AGX_NULL_BUFFER_ADDRESS >> 32
+          * keeps any null descriptor in [32 GiB, 36 GiB) regardless of
+          * base_lo, so with checked_offsets every 32-bit offset and +-32 KiB
+          * displacement stays in [4 GiB + 80 KiB, 64 GiB) while halving the
+          * select ALU and preamble uniform cost. */
+         nir_def *base_lo = nir_unpack_64_2x32_split_x(b, base);
+         nir_def *base_hi = nir_unpack_64_2x32_split_y(b, base);
+         nir_def *eff_hi = nir_bcsel(
+            b, non_null, base_hi,
+            nir_imm_int(b, (uint32_t)(AGX_NULL_BUFFER_ADDRESS >> 32)));
+         eff_base = nir_pack_64_2x32_split(b, base_lo, eff_hi);
+      }
+      addr = nir_iadd(b, eff_base, nir_u2u64(b, offset));
+   } else {
+      const unsigned load_size =
+         (intr->def.bit_size / 8) * intr->def.num_components;
+      nir_def *eff_base =
+         bound_is_const
+            ? nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS)
+            : nir_bcsel(b, non_null, base,
+                        nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+      nir_def *eff_off = offset;
+      nir_scalar offs = nir_scalar_resolved(offset, 0);
+      if (!nir_scalar_is_const(offs) ||
+          nir_scalar_as_uint(offs) + load_size > AGX_ZERO_PAGE_SIZE) {
+         const uint32_t capped_mul = MAX2(MIN2(align_mul, 256u), 1u);
+         const uint32_t zero_off = align_offset % capped_mul;
+         if (zero_off + load_size <= AGX_ZERO_PAGE_SIZE) {
+            eff_off = bound_is_const
+                         ? nir_imm_int(b, zero_off)
+                         : nir_bcsel(b, non_null, offset,
+                                     nir_imm_int(b, zero_off));
+            align_mul = capped_mul;
+            align_offset = zero_off;
+         } else {
+            eff_off = bound_is_const
+                         ? nir_imm_int(b, 0)
+                         : nir_bcsel(b, non_null, offset, nir_imm_int(b, 0));
+            align_mul = nir_combined_align(align_mul, align_offset);
+            align_offset = 0;
+         }
+      }
+      addr = nir_iadd(b, eff_base, nir_u2u64(b, eff_off));
+   }
+
+   /* Clear ACCESS_IN_BOUNDS for dynamic or null bounds. For guarded non-null
+    * loads, also clear ACCESS_CAN_SPECULATE so hard-fault targets cannot hoist
+    * the unredirected load above its `bound != 0` guard; on soft-fault targets,
+    * the backend's set_speculate() may harmlessly restore it since speculative
+    * reads cannot fault and the result is only used under the guard. */
+   const enum gl_access_qualifier load_acc =
+      (bound_is_const && const_non_null)
+         ? acc
+         : (acc & ~(ACCESS_IN_BOUNDS |
+                    (guarded_non_null ? ACCESS_CAN_SPECULATE : 0)));
+   nir_def *val = nir_load_global(b, intr->def.num_components,
+                                  intr->def.bit_size, addr,
+                                  .align_mul = align_mul,
+                                  .align_offset = align_offset,
+                                  .access = load_acc);
+   nir_def_replace(&intr->def, val);
+   return true;
+}
+
+static bool
+hk_nir_has_eligible_null_only_ssbo_load(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded &&
+                !(nir_intrinsic_access(intr) &
+                  (ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT)))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+bool
+hk_nir_lower_null_only_ssbo_loads(nir_shader *nir, bool soft_fault)
+{
+   return nir_shader_intrinsics_pass(nir, lower_null_only_ssbo_load,
+                                     nir_metadata_control_flow, &soft_fault);
+}
+
 struct global_load_lowering {
    /* Share the record address where the unfolded check pays a 64-bit add
     * per load anyway. On AGX3B the compiler gives device loads an unscaled
@@ -14055,6 +14502,10 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
     */
    const bool soft_fault = agx_has_soft_fault(&dev->dev);
    const enum agx_isa_encoding isa_enc = agx_chip_isa_encoding(dev->dev.chip);
+   const bool null_only_ssbo =
+      rs->storage_buffers ==
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
+      rs->null_storage_buffer_descriptor;
    struct global_load_lowering global_loads = {
       /* On soft-fault targets, takes_bounded_check() rejects both bounded load
        * forms, so keep fold_field off to skip pre-bounds CSE and scanning. */
@@ -14098,6 +14549,23 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
 
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
       NIR_PASS(_, nir, nir_opt_move, opts);
+
+      if (null_only_ssbo && soft_fault &&
+          hk_nir_has_eligible_null_only_ssbo_load(nir)) {
+         if (agx_chip_native_agx3(dev->dev.chip) ||
+             agx_chip_g17_m5(dev->dev.chip)) {
+            if (!agx_has_derivative_in_control_flow(nir))
+               NIR_PASS(_, nir, nir_opt_sink, nir_move_alu);
+            NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
+         }
+         bool lowered_null_ssbo = false;
+         NIR_PASS(lowered_null_ssbo, nir, hk_nir_lower_null_only_ssbo_loads,
+                  true);
+         if (lowered_null_ssbo) {
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_cse);
+         }
+      }
 
       const bool soft_fault_select =
          global_loads.storage_result_select && global_loads.soft_fault;
@@ -14175,14 +14643,34 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
          }
          NIR_PASS(_, nir, hk_nir_g16_merge_bounded_loads, rs->storage_buffers,
                   rs->uniform_buffers);
+         if (null_only_ssbo) {
+            bool lowered_null_ssbo = false;
+            NIR_PASS(lowered_null_ssbo, nir, hk_nir_lower_null_only_ssbo_loads,
+                     false);
+            if (lowered_null_ssbo) {
+               NIR_PASS(_, nir, nir_opt_constant_folding);
+               NIR_PASS(_, nir, nir_opt_cse);
+            }
+         }
       } else if (rs->storage_buffers !=
                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
          NIR_PASS(_, nir, hk_nir_merge_bounded_scalar_stores);
       }
-   } else if (lowered_push_const) {
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, nir_opt_dce);
+   } else {
+      if (lowered_push_const) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      if (null_only_ssbo) {
+         bool lowered_null_ssbo = false;
+         NIR_PASS(lowered_null_ssbo, nir, hk_nir_lower_null_only_ssbo_loads,
+                  soft_fault);
+         if (lowered_null_ssbo) {
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_cse);
+         }
+      }
    }
 
    if (global_loads.fold_field) {
@@ -15324,7 +15812,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * in-bounds component that robustBufferAccess must return. The vectorizer
     * only merges the parts of one composite load for them. */
    const nir_variable_mode widen_ssbo =
-      nir->options->bounded_ssbo_loads_whole_access ? 0 : nir_var_mem_ssbo;
+      (nir->options->bounded_ssbo_loads_whole_access &&
+       rs->storage_buffers !=
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+         ? 0
+         : nir_var_mem_ssbo;
    bool lowered_pre_vec = false;
    NIR_PASS(lowered_pre_vec, nir, nir_lower_array_deref_of_vec,
             nir_var_mem_ubo | widen_ssbo, NULL,
@@ -20553,15 +21045,19 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       .promote_textures = true,
       /* hk_buffer_addr_format() and hk_ubo_addr_format() bound robust
        * buffers, and nir_lower_explicit_io then checks each access's 32-bit
-       * offset. Null-descriptor bounds need no exact offset: their size is
-       * zero, so every access fails the check. */
+       * offset. For null-only SSBO loads on soft-fault targets, exact 32-bit
+       * offset arithmetic is also required whenever the NIR actually carries
+       * an AGX_NULL_BUFFER_ADDRESS redirect (covering fs2cs, twins, and RT
+       * megakernels while avoiding overhead on store/atomic-only shaders). */
       .checked_offsets =
          nir->info.shader_64bit_indexing ||
          (rs && (rs->shader_64bit_indexing ||
                  rs->storage_buffers !=
                     VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
                  rs->uniform_buffers !=
-                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)),
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)) ||
+         (agx_has_soft_fault(&dev->dev) &&
+          hk_nir_has_null_buffer_redirect(nir)),
       .g17p_sparse_vertex_outputs =
          agx_chip_native_agx3(dev->dev.chip) && hw &&
          hk_g17p_sparse_vertex_outputs(&nir->info, sw_stage,
@@ -22154,7 +22650,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
                  rs->storage_buffers !=
                     VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
                  rs->uniform_buffers !=
-                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)),
+                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)) ||
+         (agx_has_soft_fault(&dev->dev) &&
+          hk_nir_has_null_buffer_redirect(nir)),
       .no_preamble =
          agx_chip_is_agx3d(dev->dev.chip) ||
          (agx_chip_g17_m5(dev->dev.chip) && !m5_fs_cprog) ||
@@ -37069,6 +37567,8 @@ hk_shader_get_preamble_cs(struct hk_device *dev, struct hk_shader *vs)
          struct agx_shader_key cs_key = {
             .dev = agx_gather_device_key(&dev->dev),
             .reserved_preamble = AGX_ABI_AGX3_PRECOMP_ARG_HALFS + 8,
+            .checked_offsets = agx_has_soft_fault(&dev->dev) &&
+                               hk_nir_has_null_buffer_redirect(nir),
             .no_preamble = true,
          };
          if (agx_compile_shader_nir(nir, &cs_key, &cs->b)) {

@@ -116,6 +116,7 @@ bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
                                unsigned max_loads);
 bool agx_nir_opt_sink_branch_alu(struct nir_shader *shader,
                                  bool keep_light_phi);
+bool agx_has_derivative_in_control_flow(struct nir_shader *nir);
 bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_load_diamonds(struct nir_shader *shader);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
@@ -707,6 +708,8 @@ bool agx_nir_opt_workgroup_tex_tile(struct nir_shader *shader);
 bool agx_nir_clamp_unorm16_unit_z(struct nir_shader *shader);
 bool agx_nir_opt_log_sqrt(struct nir_shader *shader);
 bool agx_nir_opt_sink_varyings(struct nir_shader *shader, bool is_agx3);
+bool agx_nir_opt_coarse_dynamic_bounds(struct nir_shader *shader,
+                                       bool fold_byte_offsets);
 bool agx_nir_opt_sqrt_threshold_guards(struct nir_shader *shader,
                                        bool allow_preamble,
                                        unsigned max_preamble_halves,

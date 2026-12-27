@@ -2685,6 +2685,14 @@ bool hk_nir_lower_bounded_ssbo_vector_stores(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    nir_address_format addr_format);
 
+/* Lower non-robust nullDescriptor-only load_global_bounded SSBO reads without
+ * per-access bounds checks. */
+bool hk_nir_lower_null_only_ssbo_loads(nir_shader *nir, bool soft_fault);
+
+/* Return true if NIR contains a soft-fault null-descriptor redirect into the
+ * unmapped [AGX_SCRATCH_PAGE_ADDRESS + AIL_PAGESIZE, 64 GiB) reservation. */
+bool hk_nir_has_null_buffer_redirect(const nir_shader *nir);
+
 /* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
  * the command stream orders image writes between dispatches and passes. */
 bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
