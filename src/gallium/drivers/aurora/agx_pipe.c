@@ -5224,9 +5224,19 @@ struct pipe_screen *
 agx_screen_create(int fd, struct renderonly *ro,
                   const struct pipe_screen_config *config)
 {
+   bool fd_taken;
+   return agx_screen_create_with_fd_status(fd, ro, config, &fd_taken);
+}
+
+struct pipe_screen *
+agx_screen_create_with_fd_status(int fd, struct renderonly *ro,
+                                 const struct pipe_screen_config *config,
+                                 bool *fd_taken)
+{
    struct agx_screen *agx_screen;
    struct pipe_screen *screen;
 
+   *fd_taken = false;
    agx_screen = rzalloc(NULL, struct agx_screen);
    if (!agx_screen)
       return NULL;
@@ -5249,6 +5259,9 @@ agx_screen_create(int fd, struct renderonly *ro,
       ralloc_free(agx_screen);
       return NULL;
    }
+
+   /* From here either the screen or its failure cleanup owns fd. */
+   *fd_taken = true;
 
    /* Forward no16 flag from driconf. This must happen after opening the device,
     * since agx_open_device sets debug.
