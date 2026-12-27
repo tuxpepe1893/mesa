@@ -15,5 +15,6 @@ zink_drm_create_screen_renderonly(int fd,
                                   const struct pipe_screen_config *config)
 {
    /* The fd is dup'ed in zink_drm_create_screen() */
-   return u_pipe_screen_lookup_or_create(fd, config, ro, zink_drm_create_screen);
+   return u_pipe_screen_lookup_or_create_renderonly(
+      fd, config, ro, zink_drm_create_screen);
 }

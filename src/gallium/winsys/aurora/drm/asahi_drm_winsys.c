@@ -57,8 +57,8 @@ asahi_drm_screen_create_renderonly(int fd, struct renderonly *ro,
       .fd_taken = &fd_taken,
    };
    struct pipe_screen *screen =
-      u_pipe_screen_lookup_or_create(gpu_fd, &lookup.base, ro,
-                                     asahi_screen_create);
+      u_pipe_screen_lookup_or_create_renderonly(
+         gpu_fd, &lookup.base, ro, asahi_screen_create);
 
    /* Keep the cached screen's own key live. A hit, cache allocation failure
     * or early device-open failure leaves our duplicate unclaimed.

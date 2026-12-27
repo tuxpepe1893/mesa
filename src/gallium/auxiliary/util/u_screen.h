@@ -39,6 +39,15 @@ uint64_t u_default_get_timestamp(struct pipe_screen *screen);
 typedef struct pipe_screen * (*pipe_screen_create_function)
    (int fd, const struct pipe_screen_config *config, struct renderonly *ro);
 
+/* Pass a fresh renderonly object. Success transfers ownership, including
+ * cache hits. On failure the caller retains ownership for fallback.
+ */
+struct pipe_screen *
+u_pipe_screen_lookup_or_create_renderonly(int gpu_fd,
+                                          const struct pipe_screen_config *config,
+                                          struct renderonly *ro,
+                                          pipe_screen_create_function screen_create);
+
 struct pipe_screen *
 u_pipe_screen_lookup_or_create(int fd,
                                const struct pipe_screen_config *config,

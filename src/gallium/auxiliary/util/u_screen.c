@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 
 #include "pipe/p_screen.h"
+#include "renderonly/renderonly.h"
 #include "util/u_screen.h"
 #include "util/u_debug.h"
 #include "util/os_file.h"
@@ -332,13 +333,15 @@ drm_screen_destroy(struct pipe_screen *pscreen)
    }
 }
 
-struct pipe_screen *
-u_pipe_screen_lookup_or_create(int gpu_fd,
-                               const struct pipe_screen_config *config,
-                               struct renderonly *ro,
-                               pipe_screen_create_function screen_create)
+static struct pipe_screen *
+lookup_or_create(int gpu_fd,
+                 const struct pipe_screen_config *config,
+                 struct renderonly *ro,
+                 pipe_screen_create_function screen_create,
+                 bool release_unused_ro)
 {
    struct pipe_screen *pscreen = NULL;
+   bool hit = false;
 
    simple_mtx_lock(&screen_mutex);
    if (!fd_tab) {
@@ -349,6 +352,7 @@ u_pipe_screen_lookup_or_create(int gpu_fd,
 
    pscreen = util_hash_table_get(fd_tab, intptr_to_pointer(gpu_fd));
    if (pscreen) {
+      hit = true;
       pscreen->refcnt++;
    } else {
       pscreen = screen_create(gpu_fd, config, ro);
@@ -366,5 +370,26 @@ u_pipe_screen_lookup_or_create(int gpu_fd,
 
 unlock:
    simple_mtx_unlock(&screen_mutex);
+   /* A cached screen already owns its original renderonly object. */
+   if (hit && release_unused_ro && ro)
+      ro->destroy(ro);
    return pscreen;
+}
+
+struct pipe_screen *
+u_pipe_screen_lookup_or_create(int gpu_fd,
+                               const struct pipe_screen_config *config,
+                               struct renderonly *ro,
+                               pipe_screen_create_function screen_create)
+{
+   return lookup_or_create(gpu_fd, config, ro, screen_create, false);
+}
+
+struct pipe_screen *
+u_pipe_screen_lookup_or_create_renderonly(int gpu_fd,
+                                          const struct pipe_screen_config *config,
+                                          struct renderonly *ro,
+                                          pipe_screen_create_function screen_create)
+{
+   return lookup_or_create(gpu_fd, config, ro, screen_create, true);
 }
