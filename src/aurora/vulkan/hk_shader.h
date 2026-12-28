@@ -1456,7 +1456,7 @@ hk_reopt_release(uint32_t *pending_jobs, uint64_t *pending_bytes,
 #define HK_REOPT_USE_WEIGHT_DIRECT   4u
 #define HK_REOPT_USE_WEIGHT_CAPTURE  1u
 #define HK_REOPT_HOT_USES            8u
-#define HK_REOPT_RECENT_WINDOW       32768u
+#define HK_REOPT_RECENT_WINDOW       262144u
 #define HK_REOPT_MAX_PREEMPTS        4u
 #define HK_REOPT_ACTIVE_RENDER_WINDOW_NS (UINT64_C(500) * 1000 * 1000)
 

@@ -19052,21 +19052,30 @@ hk_deferred_clear_vdm_keep_at_end(const struct hk_cmd_buffer *cmd,
  * kept clear-only VDM renders back into deferred fills: a clear that compute,
  * a transfer, or a barrier flushes is cheaper as a compute fill than as a
  * render of its own. Every entry of a dropped render is filled. A render that
- * no fill can stand in for stays where it was recorded. */
+ * no fill can stand in for stays where it was recorded.
+ *
+ * Must run while all entries (both flushed and retained) still live in
+ * cmd->state.deferred_clear[] so hk_sync_forget_stream() rewrites every
+ * entry's gfx_dep[].cut before the dropped VDM is recycled into pool->free_cs.
+ * When flush != NULL, every sibling sharing a VDM with a flushed entry must
+ * already have flush[j] == true. */
 static void
-hk_unkeep_deferred_clear_vdms_entries(struct hk_cmd_buffer *cmd,
-                                      struct hk_deferred_clear *entries,
-                                      unsigned count)
+hk_unkeep_deferred_clear_vdms_masked(struct hk_cmd_buffer *cmd,
+                                     const bool *flush)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const unsigned count = cmd->state.deferred_clear_count;
    struct hk_cs *vdm[HK_MAX_DEFERRED_CLEARS];
    unsigned vdm_count = 0;
    for (unsigned i = 0; i < count; ++i) {
-      struct hk_deferred_clear *e = &entries[i];
+      if (flush && !flush[i])
+         continue;
+      struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
       if (!e->vdm_cs ||
-          hk_deferred_clear_vdm_must_stay_entries(dev, entries, count,
-                                                  e->vdm_cs) ||
-          hk_deferred_clear_vdm_keep_at_end(cmd, entries, count, e->vdm_cs))
+          hk_deferred_clear_vdm_must_stay_entries(
+             dev, cmd->state.deferred_clear, count, e->vdm_cs) ||
+          hk_deferred_clear_vdm_keep_at_end(cmd, cmd->state.deferred_clear,
+                                            count, e->vdm_cs))
          continue;
       bool seen = false;
       for (unsigned k = 0; k < vdm_count; ++k)
@@ -20025,13 +20034,13 @@ hk_flush_deferred_clears_impl(struct hk_cmd_buffer *cmd, const char *why,
    if (cmd->sync.in_pass)
       render_follows = true;
 
+   if (!render_follows)
+      hk_unkeep_deferred_clear_vdms_masked(cmd, NULL);
+
    struct hk_deferred_clear entries[HK_MAX_DEFERRED_CLEARS];
    const unsigned count = cmd->state.deferred_clear_count;
    memcpy(entries, cmd->state.deferred_clear, count * sizeof(entries[0]));
    cmd->state.deferred_clear_count = 0;
-
-   if (!render_follows)
-      hk_unkeep_deferred_clear_vdms_entries(cmd, entries, count);
 
    hk_flush_deferred_clear_entries(cmd, why, entries, count);
 }
@@ -20078,6 +20087,9 @@ hk_flush_deferred_clears_masked(struct hk_cmd_buffer *cmd, const char *why,
    if (cmd->sync.in_pass)
       render_follows = true;
 
+   if (!render_follows)
+      hk_unkeep_deferred_clear_vdms_masked(cmd, flush);
+
    struct hk_deferred_clear to_flush[HK_MAX_DEFERRED_CLEARS];
    unsigned flush_count = 0, kept = 0;
    for (unsigned i = 0; i < count; ++i) {
@@ -20087,9 +20099,6 @@ hk_flush_deferred_clears_masked(struct hk_cmd_buffer *cmd, const char *why,
          cmd->state.deferred_clear[kept++] = cmd->state.deferred_clear[i];
    }
    cmd->state.deferred_clear_count = kept;
-
-   if (!render_follows)
-      hk_unkeep_deferred_clear_vdms_entries(cmd, to_flush, flush_count);
 
    bool any_cdm_fill = false;
    for (unsigned i = 0; i < flush_count; ++i)
@@ -20136,6 +20145,9 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (!cmd->sync.in_pass)
+      hk_unkeep_deferred_clear_vdms_masked(cmd, flush);
+
    struct hk_deferred_clear to_flush[HK_MAX_DEFERRED_CLEARS];
    unsigned flush_count = 0, kept = 0;
    for (unsigned i = 0; i < count; ++i) {
@@ -20145,9 +20157,6 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
          cmd->state.deferred_clear[kept++] = cmd->state.deferred_clear[i];
    }
    cmd->state.deferred_clear_count = kept;
-
-   if (flush_count && !cmd->sync.in_pass)
-      hk_unkeep_deferred_clear_vdms_entries(cmd, to_flush, flush_count);
 
    bool any_cdm_fill = false;
    for (unsigned i = 0; i < flush_count; ++i)
@@ -21043,8 +21052,10 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
       }
    }
 
-   /* Collect unique lazy VDM streams and lazy non-VDM fills; demote any VDM
-    * that would overflow the fixed-size lazy list back to DC_KEEP. */
+   /* Collect unique lazy VDM streams; demote any VDM that would overflow the
+    * fixed-size lazy list back to DC_KEEP. Non-VDM lazy fills are copied out
+    * below after dropped VDMs are forgotten so hk_sync_forget_stream() rewrites
+    * their gfx_dep[].cut first. */
    if (pass_lazy_ok) {
       lazy_out->alias_gen = alias_gen;
       for (unsigned i = 0; i < count; ++i) {
@@ -21068,8 +21079,6 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
             }
          } else {
             assert(allow_lazy_fill);
-            lazy_fills_out[(*lazy_fill_count_out)++] =
-               cmd->state.deferred_clear[i];
          }
          lazy_out->bloom |= entry_bloom[i];
          lazy_out->zls_store_aspects |= entry_zls_store[i];
@@ -21091,18 +21100,15 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
       }
    }
 
-   /* Drop the taken clears that need no fill; remove DC_LAZY entries from
-    * deferred_clear[] while keeping their VDM streams alive (or returning
-    * non-VDM entries in lazy_fills_out[] to be flushed into isolated CDM
-    * streams) until hk_CmdEndRendering2KHR(). */
+   /* Drop the taken clears that need no fill while all entries (including
+    * DC_LAZY non-VDM fills) are still in cmd->state.deferred_clear[] so
+    * hk_sync_forget_stream() rewrites every gfx_dep[].cut cleanly before the
+    * dropped VDMs are recycled. */
    struct hk_cs *dropped_vdm[HK_MAX_DEFERRED_CLEARS];
    unsigned dropped_vdm_count = 0;
-   unsigned kept = 0;
    for (unsigned i = 0; i < count; ++i) {
       struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
-      if (action[i] == DC_KEEP) {
-         cmd->state.deferred_clear[kept++] = *e;
-      } else if (action[i] == DC_DROP_NOW && e->vdm_cs) {
+      if (action[i] == DC_DROP_NOW && e->vdm_cs) {
          bool in_lazy = false;
          if (lazy_out) {
             for (unsigned k = 0; k < lazy_out->count; ++k)
@@ -21114,12 +21120,24 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
                seen |= dropped_vdm[k] == e->vdm_cs;
             if (!seen)
                dropped_vdm[dropped_vdm_count++] = e->vdm_cs;
+            e->vdm_cs = NULL;
          }
       }
    }
-   cmd->state.deferred_clear_count = kept;
    for (unsigned i = 0; i < dropped_vdm_count; ++i)
       hk_drop_deferred_clear_vdm(cmd, dropped_vdm[i]);
+
+   unsigned kept = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (action[i] == DC_KEEP) {
+         cmd->state.deferred_clear[kept++] = *e;
+      } else if (action[i] == DC_LAZY && !e->vdm_cs) {
+         assert(pass_lazy_ok && allow_lazy_fill);
+         lazy_fills_out[(*lazy_fill_count_out)++] = *e;
+      }
+   }
+   cmd->state.deferred_clear_count = kept;
    /* The pass does the clear now, so what waits for it comes after the pass. */
    if (kept != count && cmd->marker_pending.after_clear)
       cmd->marker_pending.before_render = false;

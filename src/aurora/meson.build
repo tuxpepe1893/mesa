@@ -2594,4 +2594,24 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       suite : ['asahi'],
     )
   endforeach
+
+  # Every device command of the core version and of each advertised extension
+  # resolves to a function (an AGX2 and an AGX3 chip: their extensions differ).
+  foreach chip : ['g13g', 'g17p']
+    test(
+      'hk-' + chip + '-device-entrypoints',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        prog_python.full_path(),
+        files('vulkan/tests/check-device-entrypoints.py'),
+        vk_api_xml,
+        libvulkan_aurora,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      depends : [libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
 endif

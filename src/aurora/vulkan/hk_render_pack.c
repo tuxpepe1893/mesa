@@ -3429,6 +3429,19 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
       slice->sync.cdm_img_bloom = source->sync.cdm_img_bloom;
    list_inithead(&slice->control_streams);
 
+   const struct hk_device *source_dev =
+      source->vk.base.device ? hk_cmd_buffer_device(source) : NULL;
+   const bool alias_mem_stale =
+      source->sync.has_alias_image_render &&
+      (!source_dev ||
+       source->sync.buffer_alias_mem_gen !=
+          p_atomic_read(&source_dev->buffer_alias_mem_gen));
+   const bool alias_att_bloom_stale =
+      source->sync.used_alias_att_bloom &&
+      (!source_dev ||
+       source->sync.alias_att_bloom_gen !=
+          __atomic_load_n(&source_dev->image_va_alias_gen, __ATOMIC_ACQUIRE));
+
    unsigned count = 0;
    for (const struct list_head *pos = &first_orig->node;; pos = pos->next) {
       const struct hk_cs *orig = list_entry(pos, const struct hk_cs, node);
@@ -3438,6 +3451,8 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
       dst->cmd = slice;
       dst->stream_owner = orig->stream_owner ? orig->stream_owner : orig->cmd;
       dst->sync.seq = count + 1;
+      dst->sync.submit_slot = count;
+      dst->sync.pre_seq = 0;
       if (dst->rt_stack_replay)
          slice->has_rt_stack_replay = true;
       if (dst->stamp_redirects.size)
@@ -3446,6 +3461,45 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
          slice->has_fused_copy = true;
       if (dst->sync.heap_slot || dst->sync.packed_heap_slots)
          slice->uses_heap = true;
+
+      dst->sync.prev_mem =
+         find_slice_copy(orig->sync.prev_mem, first_orig, last_orig, cs_storage);
+      dst->sync.frag_cdm_covered = find_slice_copy(
+         orig->sync.frag_cdm_covered, first_orig, last_orig, cs_storage);
+      dst->sync.ta_cdm_covered = find_slice_copy(
+         orig->sync.ta_cdm_covered, first_orig, last_orig, cs_storage);
+      dst->sync.frag_vdm_mem_covered = find_slice_copy(
+         orig->sync.frag_vdm_mem_covered, first_orig, last_orig, cs_storage);
+      dst->sync.usc_inval_anchor = find_slice_copy(
+         orig->sync.usc_inval_anchor, first_orig, last_orig, cs_storage);
+      if (orig->sync.vtx_dim_vdm_fallback) {
+         struct hk_cs *mapped = find_slice_copy(
+            orig->sync.vtx_dim_vdm_fallback, first_orig, last_orig, cs_storage);
+         if (mapped) {
+            dst->sync.vtx_dim_vdm_fallback = mapped;
+         } else {
+            dst->sync.vtx_dim_vdm_fallback = NULL;
+            dst->sync.dep_ta_img_prior |=
+               orig->sync.vtx_dim_vdm_fallback->sync.kind;
+         }
+      }
+      if (orig->sync.att_barrier_fallback) {
+         struct hk_cs *mapped = find_slice_copy(
+            orig->sync.att_barrier_fallback, first_orig, last_orig, cs_storage);
+         if (mapped) {
+            dst->sync.att_barrier_fallback = mapped;
+         } else {
+            dst->sync.att_barrier_fallback = NULL;
+            if (alias_mem_stale || alias_att_bloom_stale) {
+               hk_sync_dep_merge_prior(
+                  &dst->sync.dep[HK_SYNC_VDM],
+                  orig->sync.att_barrier_fallback->sync.kind, UINT64_MAX);
+               hk_sync_dep_merge_prior(
+                  &dst->sync.dep_ta[HK_SYNC_VDM],
+                  orig->sync.att_barrier_fallback->sync.kind, UINT64_MAX);
+            }
+         }
+      }
 
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          if (dst->sync.dep[sq].cut) {
@@ -3470,6 +3524,31 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
                                        dst->sync.dep_ta[sq].cut->sync.kind,
                                        UINT64_MAX);
                dst->sync.dep_ta[sq].cut = NULL;
+            }
+         }
+         if (orig->sync.skip_fallback[sq]) {
+            struct hk_cs *mapped = find_slice_copy(
+               orig->sync.skip_fallback[sq], first_orig, last_orig, cs_storage);
+            if (mapped) {
+               dst->sync.skip_fallback[sq] = mapped;
+            } else {
+               dst->sync.skip_fallback[sq] = NULL;
+               if (alias_att_bloom_stale) {
+                  hk_sync_dep_merge_prior(&dst->sync.dep[sq],
+                                          HK_SYNC_STREAM_KINDS, UINT64_MAX);
+                  if (slice->sync.last_any[sq]) {
+                     dst->sync.dep[sq].cut = hk_sync_later(
+                        dst->sync.dep[sq].cut, slice->sync.last_any[sq]);
+                  }
+                  if (dst->sync.vtx_images) {
+                     hk_sync_dep_merge_prior(&dst->sync.dep_ta[sq],
+                                             HK_SYNC_STREAM_KINDS, UINT64_MAX);
+                     if (slice->sync.last_any[sq]) {
+                        dst->sync.dep_ta[sq].cut = hk_sync_later(
+                           dst->sync.dep_ta[sq].cut, slice->sync.last_any[sq]);
+                     }
+                  }
+               }
             }
          }
       }

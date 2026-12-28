@@ -16295,6 +16295,21 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    cmd->state.deferred_clear_hold = false;
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
+                             const VkMemoryMarkerInfoAMD *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   uint64_t offset_B;
+   VkBuffer dst = hk_address_range_buffer(cmd, pInfo->dstRange.address,
+                                          sizeof(uint32_t), pInfo->dstFlags,
+                                          &offset_B, true);
+   if (dst != VK_NULL_HANDLE)
+      hk_CmdWriteBufferMarker2AMD(commandBuffer, pInfo->stage, dst, offset_B,
+                                  pInfo->marker);
+}
+
 VkBuffer
 hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
                         uint64_t size_B, VkAddressCommandFlagsKHR flags,

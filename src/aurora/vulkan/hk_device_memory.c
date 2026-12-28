@@ -488,6 +488,13 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
                          hk_host_map_extents_equal(before_pin, &after_pin);
    const bool ro_file_ok =
       !gpu_writes && before_pin->ro_file_safe && after_pin.ro_file_safe;
+   /* Private anonymous pages are exclusive to this process's page tables and
+    * cannot back a dma-buf (udmabuf only accepts memfd/shmem, and DRM/dma_heap
+    * exports are file-backed). A read-only regular file import (ro_file_ok) is
+    * backed by regular filesystem pages (never /memfd:, /dmabuf, or /dev/) and
+    * never writes through its GPU VA. Only other host imports (memfd, shared,
+    * unknown) can alias a live scoped fd/dma-buf import. */
+   const bool fd_aliasable = !(cls == HK_HOST_MAP_PRIVATE_ANON || ro_file_ok);
    const struct hk_host_import import = {
       .start = start,
       .end = end,
@@ -510,7 +517,12 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
       uint32_t alias_add = (uint32_t)began;
       if (began > 0)
          p_atomic_add(&dev->va_alias_resources, (int32_t)began);
+      if (fd_aliasable) {
+         dev->host_alias.fd_aliasable_host_imports++;
+         mem->host_fd_aliasable = true;
+      }
       if (p_atomic_read(&dev->host_alias.scoped_fd_live) > 0 &&
+          dev->host_alias.fd_aliasable_host_imports > 0 &&
           !dev->host_alias.fd_host_promoted) {
          dev->host_alias.fd_host_promoted = true;
          alias_add++;
@@ -530,8 +542,9 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
 
    if (dev->host_alias.trace)
       fprintf(stderr, "M5_HOST_ALIAS import %p+%#" PRIx64 " writes=%u maps=%u "
-              "ext=%u began=%d live=%u\n", pointer, size, gpu_writes,
-              (unsigned)cls, ext_count, began, p_atomic_read(&dev->alias_live));
+              "fd_alias=%u ext=%u began=%d live=%u\n", pointer, size, gpu_writes,
+              (unsigned)cls, (unsigned)fd_aliasable, ext_count, began,
+              p_atomic_read(&dev->alias_live));
    return VK_SUCCESS;
 }
 
@@ -547,7 +560,13 @@ hk_host_import_untrack(struct hk_device *dev, struct hk_device_memory *mem)
    uint32_t alias_put = stopped;
    if (stopped > 0)
       p_atomic_add(&dev->va_alias_resources, -(int32_t)stopped);
-   if (dev->host_alias.imports.count == 0 && dev->host_alias.fd_host_promoted) {
+   if (mem->host_fd_aliasable) {
+      assert(dev->host_alias.fd_aliasable_host_imports > 0);
+      dev->host_alias.fd_aliasable_host_imports--;
+      mem->host_fd_aliasable = false;
+   }
+   if (dev->host_alias.fd_aliasable_host_imports == 0 &&
+       dev->host_alias.fd_host_promoted) {
       dev->host_alias.fd_host_promoted = false;
       alias_put++;
    }
@@ -909,7 +928,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          bool first = false;
          simple_mtx_lock(&dev->host_alias.lock);
          p_atomic_inc(&dev->host_alias.scoped_fd_live);
-         if (dev->host_alias.imports.count > 0 &&
+         if (dev->host_alias.fd_aliasable_host_imports > 0 &&
              !dev->host_alias.fd_host_promoted) {
             dev->host_alias.fd_host_promoted = true;
             first = hk_device_alias_add(dev, 1);

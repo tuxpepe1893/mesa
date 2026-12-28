@@ -8078,6 +8078,307 @@ test_render_pack_end_cmd_deferred_barrier_folds(void)
    }
 }
 
+/* Regression test for deferred-clear VDM unkeeping leaving dangling
+ * gfx_dep[VDM].cut pointers on stack-copied entries. When a recycled hk_cs
+ * address was later reused by a VDM that depended on the flushed CDM fill,
+ * forgetting that VDM caused dep_forget_stream() to write a self-cut
+ * (fill->sync.dep[CDM].cut == fill), which resolved to cdm_barrier == index
+ * (> nr_cdm) and EINVAL in the kernel. */
+static void
+test_unkeep_deferred_clear_vdms_rewrites_gfx_dep(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17P;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+   hk_render_pack_reset(&cmd.render_pack);
+
+   struct hk_device_memory local_mem = {0};
+   struct hk_image img_a = make_clear_test_image(
+      &local_mem, 0x10000000ULL, 0x1000000ULL, 1920, 1080,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, 1,
+      1);
+   struct hk_image img_b = make_clear_test_image(
+      &local_mem, 0x20000000ULL, 0x1000000ULL, 1920, 1080,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, 1,
+      1);
+   struct hk_image img_c = make_clear_test_image(
+      &local_mem, 0x30000000ULL, 0x1000000ULL, 1920, 1080,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, 1,
+      1);
+   img_a.va_bind_tracked = true;
+   img_b.va_bind_tracked = true;
+   img_c.va_bind_tracked = true;
+   struct hk_image_view view_a = make_clear_test_view(
+      &img_a, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+   struct hk_image_view view_b = make_clear_test_view(
+      &img_b, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   /* 1. Full flush (hk_flush_deferred_clears): v0 waits on c0, v1 waits on v0.
+    * Unkeeping v1 and v0 must rewrite v1's gfx_dep before recycling v0 so the
+    * flushed CDM fill never retains a dangling cut to recycled v0 and preserves
+    * the transitive c0 dependency. */
+   struct hk_cs *c0 = hk_cmd_buffer_get_cs(&cmd, true);
+   assert(c0 != NULL);
+   c0->stats.cmds = 1;
+   hk_cmd_buffer_end_compute(&cmd);
+
+   struct hk_cs *v0 = record_render(&cmd);
+   v0->sync.dep[HK_SYNC_CDM].cut = c0;
+   struct hk_cs *v1 = record_render(&cmd);
+   v1->sync.dep[HK_SYNC_VDM].cut = v0;
+
+   cmd.state.deferred_clear_count = 2;
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &img_a,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = v0,
+      .from_gfx = true,
+      .gfx_dep = {{0}, {.cut = c0}},
+   };
+   cmd.state.deferred_clear[1] = (struct hk_deferred_clear){
+      .image = &img_b,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = v1,
+      .from_gfx = true,
+      .gfx_dep = {{.cut = v0}, {0}},
+   };
+
+   last_fill_cs = NULL;
+   hk_flush_deferred_clears(&cmd);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(last_fill_cs != NULL);
+   struct hk_cs *fill = last_fill_cs;
+   assert(fill->sync.dep[HK_SYNC_VDM].cut == NULL);
+   assert(fill->sync.dep[HK_SYNC_CDM].cut == c0);
+
+   /* Reuse recycled hk_cs slots from pool.free_cs for subsequent VDMs that
+    * wait on `fill`, then drop them. Before the fix, `fill->sync.dep[VDM].cut`
+    * pointed at recycled `v0` (now `v_later`), so dropping `v_later` wrote
+    * `fill->sync.dep[CDM].cut = fill` (self-cut). */
+   struct hk_cs *v_reuse0 = record_render(&cmd);
+   v_reuse0->sync.dep[HK_SYNC_CDM].cut = fill;
+   struct hk_cs *v_reuse1 = record_render(&cmd);
+   v_reuse1->sync.dep[HK_SYNC_CDM].cut = fill;
+   hk_drop_deferred_clear_vdm(&cmd, v_reuse1);
+   hk_drop_deferred_clear_vdm(&cmd, v_reuse0);
+   assert(fill->sync.dep[HK_SYNC_VDM].cut == NULL);
+   assert(fill->sync.dep[HK_SYNC_CDM].cut == c0);
+   assert(fill->sync.dep[HK_SYNC_CDM].cut != fill);
+
+   /* Resolve in a 2-CB submission and verify cdm_barrier < index. */
+   struct hk_queue queue = {0};
+   queue.sync.exact_prior = true;
+   struct hk_cmd_buffer cb0 = {0};
+   cb0.vk.base.device = &dev.vk;
+   cb0.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cb0.vk.pool = &pool.vk;
+   cb0.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cb0.control_streams);
+   static uint8_t cb0_main[4096], cb0_stream[16384];
+   cb0.uploader.main.map = cb0_main;
+   cb0.uploader.main.capacity = sizeof(cb0_main);
+   cb0.uploader.streams.map = cb0_stream;
+   cb0.uploader.streams.capacity = sizeof(cb0_stream);
+   struct hk_cs *cb0_cdm = hk_cmd_buffer_get_cs(&cb0, true);
+   cb0_cdm->stats.cmds = 1;
+   hk_cmd_buffer_end_compute(&cb0);
+
+   struct hk_cmd_buffer *cbs[2] = {&cb0, &cmd};
+   assert(hk_sync_resolve_submit(&queue, cbs, 2, false, false, 0, NULL));
+   assert(fill->sync.resolved.index == 3);
+   assert(fill->sync.resolved.barrier[HK_SYNC_CDM] == 2);
+   assert(fill->sync.resolved.barrier[HK_SYNC_CDM] < fill->sync.resolved.index);
+
+   /* 2. Selective flush (hk_flush_deferred_clears_for_compute): retain v_keep
+    * while flushing v_f0 and v_f1 (with v_f1 waiting on v_f0 and v_keep
+    * waiting on v_f1). Both the flushed fill and retained v_keep must have
+    * their gfx_dep rewritten with zero dangling cuts. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_recycle_for_cmd(&cmd, cs);
+   }
+   hk_sync_reset(&cmd);
+
+   struct hk_cs *v_f0 = record_render(&cmd);
+   struct hk_cs *v_f1 = record_render(&cmd);
+   v_f1->sync.dep[HK_SYNC_VDM].cut = v_f0;
+   struct hk_cs *v_keep = record_render(&cmd);
+   v_keep->sync.dep[HK_SYNC_VDM].cut = v_f1;
+
+   cmd.state.deferred_clear_count = 3;
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &img_a,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = v_f0,
+      .from_gfx = true,
+      .att_layout_only = false, /* flushed for compute */
+   };
+   cmd.state.deferred_clear[1] = (struct hk_deferred_clear){
+      .image = &img_b,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = v_f1,
+      .from_gfx = true,
+      .att_layout_only = false, /* flushed for compute */
+      .gfx_dep = {{.cut = v_f0}, {0}},
+   };
+   cmd.state.deferred_clear[2] = (struct hk_deferred_clear){
+      .image = &img_c,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = v_keep,
+      .from_gfx = true,
+      .att_layout_only = true, /* retained across compute */
+      .gfx_dep = {{.cut = v_f1}, {0}},
+   };
+
+   last_fill_cs = NULL;
+   hk_flush_deferred_clears_for_compute(&cmd);
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].vdm_cs == v_keep);
+   assert(cmd.state.deferred_clear[0].gfx_dep[HK_SYNC_VDM].cut == NULL);
+   assert(last_fill_cs != NULL);
+   assert(last_fill_cs->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+   /* 3. hk_take_deferred_clears_full(): a DC_LAZY non-VDM entry whose
+    * gfx_dep[VDM].cut points at a DC_DROP_NOW VDM dropped in the same call
+    * must have its gfx_dep rewritten before being copied to lazy_fills_out. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_recycle_for_cmd(&cmd, cs);
+   }
+   hk_sync_reset(&cmd);
+   cmd.state.deferred_clear_count = 0;
+
+   struct hk_cs *v_drop = record_render(&cmd);
+   cmd.state.deferred_clear_count = 2;
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &img_a,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = v_drop,
+      .from_gfx = true,
+      .att_layout_only = true,
+   };
+   cmd.state.deferred_clear[1] = (struct hk_deferred_clear){
+      .image = &img_b,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = NULL,
+      .from_gfx = true,
+      .gfx_dep = {{.cut = v_drop}, {0}},
+   };
+
+   VkRenderingAttachmentInfo take_atts[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_a),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_b),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   };
+   VkRenderingInfo take_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.offset = {0, 0}, .extent = {1920, 1080}},
+      .layerCount = 1,
+      .colorAttachmentCount = 2,
+      .pColorAttachments = take_atts,
+   };
+   VkRenderingInfo take_copy;
+   VkRenderingAttachmentInfo take_col[HK_MAX_RTS], take_z, take_s;
+   struct hk_lazy_clear_vdm_list lazy_list = {0};
+   struct hk_deferred_clear lazy_fills[HK_MAX_DEFERRED_CLEARS];
+   unsigned lazy_fill_count = 0;
+   const VkRenderingInfo *taken = hk_take_deferred_clears_full(
+      &cmd, &take_rp, &take_copy, take_col, &take_z, &take_s, &lazy_list,
+      lazy_fills, &lazy_fill_count);
+   assert(taken == &take_copy);
+   assert(lazy_fill_count == 1);
+   assert(lazy_fills[0].image == &img_b);
+   assert(lazy_fills[0].gfx_dep[HK_SYNC_VDM].cut == NULL);
+
+   /* 4. Belt-and-suspenders: resolve_submit_general() and
+    * resolve_submit_single_stream() must clamp a self-cut (d.cut == cs) so
+    * resolved cdm_barrier never equals or exceeds the stream's own index. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_recycle_for_cmd(&cmd, cs);
+   }
+   hk_sync_reset(&cmd);
+   struct hk_cs *self_cdm = hk_cmd_buffer_get_cs(&cmd, true);
+   self_cdm->stats.cmds = 1;
+   hk_cmd_buffer_end_compute(&cmd);
+   self_cdm->sync.dep[HK_SYNC_CDM].cut = self_cdm;
+
+   struct hk_queue q_single = {0};
+   q_single.sync.exact_prior = true;
+   struct hk_cmd_buffer *single_cbs[1] = {&cmd};
+   assert(hk_sync_resolve_submit(&q_single, single_cbs, 1, false, false, 0,
+                                 NULL));
+   assert(self_cdm->sync.resolved.index == 1);
+   assert(self_cdm->sync.resolved.barrier[HK_SYNC_CDM] ==
+          DRM_ASAHI_BARRIER_NONE);
+
+   struct hk_queue q_multi = {0};
+   q_multi.sync.exact_prior = true;
+   assert(hk_sync_resolve_submit(&q_multi, cbs, 2, false, false, 0, NULL));
+   assert(self_cdm->sync.resolved.index == 2);
+   assert(self_cdm->sync.resolved.barrier[HK_SYNC_CDM] ==
+          DRM_ASAHI_BARRIER_NONE);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cb0.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+}
+
 int
 main(void)
 {
@@ -8116,5 +8417,6 @@ main(void)
    test_deferred_clear_retain_across_compute_and_non_aliased_barriers();
    test_deferred_clear_retain_non_att_visible_across_disjoint_compute();
    test_render_pack_end_cmd_deferred_barrier_folds();
+   test_unkeep_deferred_clear_vdms_rewrites_gfx_dep();
    return 0;
 }

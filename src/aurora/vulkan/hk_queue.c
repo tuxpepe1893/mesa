@@ -8278,6 +8278,7 @@ hk_queue_materialize_ts_aliases(
             src_cs->stream_owner ? src_cs->stream_owner : src_cs->cmd;
          dst_cs->sync.seq = ++seq;
          dst_cs->sync.submit_slot = submit_slot++;
+         dst_cs->sync.pre_seq = 0;
          if (*uts_cs_io == src_cs)
             *uts_cs_io = dst_cs;
 
@@ -8342,6 +8343,20 @@ hk_queue_materialize_ts_aliases(
        * stream they depend on. */
       for (unsigned i = 0; i < cb_streams; ++i) {
          struct hk_cs *dst_cs = new_map[i];
+         dst_cs->sync.prev_mem = hk_ts_mat_remap_cs(
+            dst_cs->sync.prev_mem, old_map, new_map, cb_streams);
+         dst_cs->sync.frag_cdm_covered = hk_ts_mat_remap_cs(
+            dst_cs->sync.frag_cdm_covered, old_map, new_map, cb_streams);
+         dst_cs->sync.ta_cdm_covered = hk_ts_mat_remap_cs(
+            dst_cs->sync.ta_cdm_covered, old_map, new_map, cb_streams);
+         dst_cs->sync.frag_vdm_mem_covered = hk_ts_mat_remap_cs(
+            dst_cs->sync.frag_vdm_mem_covered, old_map, new_map, cb_streams);
+         dst_cs->sync.vtx_dim_vdm_fallback = hk_ts_mat_remap_cs(
+            dst_cs->sync.vtx_dim_vdm_fallback, old_map, new_map, cb_streams);
+         dst_cs->sync.att_barrier_fallback = hk_ts_mat_remap_cs(
+            dst_cs->sync.att_barrier_fallback, old_map, new_map, cb_streams);
+         dst_cs->sync.usc_inval_anchor = hk_ts_mat_remap_cs(
+            dst_cs->sync.usc_inval_anchor, old_map, new_map, cb_streams);
          const bool needs_stamp_order =
             (dst_cs->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) != 0 ||
             dst_cs->timestamp.start.handle != 0 ||
@@ -8370,6 +8385,19 @@ hk_queue_materialize_ts_aliases(
                dst_cs->sync.dep_ta[sq].cut = hk_ts_mat_remap_cs(
                   dst_cs->sync.dep_ta[sq].cut, old_map, new_map, cb_streams);
             }
+            if (dst_cs->sync.skip_fallback[sq]) {
+               dst_cs->sync.skip_fallback[sq] = hk_ts_mat_remap_cs(
+                  dst_cs->sync.skip_fallback[sq], old_map, new_map, cb_streams);
+            }
+         }
+         if (dst_cs->sync.dep_cdm_vdm_ta.cut) {
+            struct hk_cs *car = hk_ts_mat_last_carrier_up_to(
+               dst_cs->sync.dep_cdm_vdm_ta.cut, old_map, car_prefix,
+               cb_streams);
+            if (car && needs_stamp_order)
+               extra_cdm = hk_sync_later(extra_cdm, car);
+            dst_cs->sync.dep_cdm_vdm_ta.cut = hk_ts_mat_remap_cs(
+               dst_cs->sync.dep_cdm_vdm_ta.cut, old_map, new_map, cb_streams);
          }
          if (extra_cdm) {
             dst_cs->sync.dep[HK_SYNC_CDM].cut =
@@ -8410,6 +8438,36 @@ hk_queue_materialize_ts_aliases(
                mat_cb->sync.last_heap_slot[hs][sq], old_map, new_map,
                cb_streams);
          }
+      }
+      {
+         struct hk_cs *extra_cdm = NULL;
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+            if (mat_cb->sync.req_vtx_indirect[sq].cut) {
+               struct hk_cs *car = hk_ts_mat_last_carrier_up_to(
+                  mat_cb->sync.req_vtx_indirect[sq].cut, old_map, car_prefix,
+                  cb_streams);
+               if (car)
+                  extra_cdm = hk_sync_later(extra_cdm, car);
+               mat_cb->sync.req_vtx_indirect[sq].cut = hk_ts_mat_remap_cs(
+                  mat_cb->sync.req_vtx_indirect[sq].cut, old_map, new_map,
+                  cb_streams);
+            }
+         }
+         if (extra_cdm) {
+            mat_cb->sync.req_vtx_indirect[HK_SYNC_CDM].cut = hk_sync_later(
+               mat_cb->sync.req_vtx_indirect[HK_SYNC_CDM].cut, extra_cdm);
+         }
+      }
+      if (mat_cb->sync.req_cdm_vdm_ta.cut) {
+         struct hk_cs *car = hk_ts_mat_last_carrier_up_to(
+            mat_cb->sync.req_cdm_vdm_ta.cut, old_map, car_prefix, cb_streams);
+         if (car) {
+            const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+            mat_cb->sync.req[comp_k][HK_SYNC_CDM].cut = hk_sync_later(
+               mat_cb->sync.req[comp_k][HK_SYNC_CDM].cut, car);
+         }
+         mat_cb->sync.req_cdm_vdm_ta.cut = hk_ts_mat_remap_cs(
+            mat_cb->sync.req_cdm_vdm_ta.cut, old_map, new_map, cb_streams);
       }
       if (cb_last_carrier) {
          mat_cb->sync.last[stamp_k][HK_SYNC_CDM] = hk_sync_later(
@@ -20474,8 +20532,10 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                vk_Result_to_str(errored->record_result));
    }
 
-   if (submit->command_buffer_count > 0)
+   if (submit->command_buffer_count > 0) {
       hk_device_reopt_note_submit(dev);
+      hk_device_bg_compile_note_submit(dev);
+   }
 
    /* While a resource may alias, the command buffers recorded before it get
     * memory scope at their patch sites (hk_cdm_alias_scope()), before

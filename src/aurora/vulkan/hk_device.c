@@ -1633,6 +1633,18 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_dispatch_table_from_entrypoints(
       &dev->cmd_dispatch, &vk_common_device_entrypoints, false);
 
+   /* A vk_cmd_enqueue trampoline calls cmd_dispatch on primaries: where that
+    * has no function, leave the entry point NULL, so vkGetDeviceProcAddr
+    * reports the hole instead of handing out a jump to address 0. Every
+    * other entry in dispatch_table is also in cmd_dispatch. */
+   PFN_vkVoidFunction *disp = (PFN_vkVoidFunction *)&dispatch_table;
+   const PFN_vkVoidFunction *cmd_disp =
+      (const PFN_vkVoidFunction *)&dev->cmd_dispatch;
+   for (unsigned i = 0; i < sizeof(dispatch_table) / sizeof(*disp); i++) {
+      if (!cmd_disp[i])
+         disp[i] = NULL;
+   }
+
    const uint64_t heap_capacity = pdev->mem_heaps[0].capacity;
    hk_code_heap_init(&dev->code_heap, heap_capacity);
    dev->dev.code_alloc = hk_code_alloc_linked;
@@ -2065,6 +2077,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    /* Opt-in profiler; never fails device creation. */
    hk_frame_anatomy_init(dev);
    hk_compute_kick_init(dev, instance->drirc.misc.compute_kick_ms);
+   hk_device_bg_compile_init(dev);
 
    /* A quarter of the cores at minimum priority: the application's own
     * threads keep the rest. */
@@ -2260,6 +2273,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    /* Stop and drain any background Tier 1 re-optimization jobs before tearing
     * down fs_mono_queue, pipeline caches, shader heaps, and device memory. */
+   hk_device_bg_compile_stop(dev);
    if (dev->reopt.initialized) {
       mtx_lock(&dev->reopt.pause_mtx);
       __atomic_store_n(&dev->reopt.stopping, 1, __ATOMIC_RELEASE);
@@ -2306,6 +2320,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       util_queue_destroy(&dev->fs_mono_queue);
       dev->fs_mono_queue_ok = false;
    }
+   hk_device_bg_compile_finish(dev);
 
    /* Shaders kept only by the cache's LRU go before what they use. */
    vk_pipeline_cache_trim(dev->vk.mem_cache);
@@ -2444,4 +2459,151 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->lazy_twin_patch_lock);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);
+}
+
+void
+hk_device_bg_compile_init(struct hk_device *dev)
+{
+   const unsigned nr_cpus = MAX2(util_get_cpu_caps()->nr_cpus, 1u);
+   const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
+   const unsigned recover_threads = MAX2(reopt_threads / 2u, 1u);
+   dev->bg_compile.idle_limit = reopt_threads + recover_threads;
+   dev->bg_compile.active_limit = 1u;
+   dev->bg_compile.active = 0;
+   dev->bg_compile.high_waiters = 0;
+   dev->bg_compile.stopping = 0;
+   dev->bg_compile.last_submit_ns = 0;
+   memset(dev->bg_compile.waiters, 0, sizeof(dev->bg_compile.waiters));
+   if (mtx_init(&dev->bg_compile.lock, mtx_plain) != thrd_success)
+      return;
+   if (u_cnd_monotonic_init(&dev->bg_compile.cnd) != thrd_success) {
+      mtx_destroy(&dev->bg_compile.lock);
+      return;
+   }
+   dev->bg_compile.initialized = true;
+}
+
+void
+hk_device_bg_compile_stop(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   mtx_lock(&dev->bg_compile.lock);
+   __atomic_store_n(&dev->bg_compile.stopping, 1, __ATOMIC_RELEASE);
+   u_cnd_monotonic_broadcast(&dev->bg_compile.cnd);
+   mtx_unlock(&dev->bg_compile.lock);
+}
+
+void
+hk_device_bg_compile_finish(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   u_cnd_monotonic_destroy(&dev->bg_compile.cnd);
+   mtx_destroy(&dev->bg_compile.lock);
+   dev->bg_compile.initialized = false;
+}
+
+void
+hk_device_bg_compile_wake(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   mtx_lock(&dev->bg_compile.lock);
+   u_cnd_monotonic_broadcast(&dev->bg_compile.cnd);
+   mtx_unlock(&dev->bg_compile.lock);
+}
+
+static uint32_t
+hk_bg_compile_budget_locked(const struct hk_device *dev, uint64_t now,
+                            uint64_t *next_idle_ns)
+{
+   const uint64_t last =
+      __atomic_load_n(&dev->bg_compile.last_submit_ns, __ATOMIC_RELAXED);
+   if (last != 0 && now >= last && now - last < HK_BG_COMPILE_ACTIVE_WINDOW_NS) {
+      if (next_idle_ns)
+         *next_idle_ns = last + HK_BG_COMPILE_ACTIVE_WINDOW_NS;
+      return MAX2(dev->bg_compile.active_limit, 1u);
+   }
+   if (next_idle_ns)
+      *next_idle_ns = 0;
+   return MAX2(dev->bg_compile.idle_limit, 1u);
+}
+
+bool
+hk_device_bg_compile_acquire(struct hk_device *dev,
+                             enum hk_bg_compile_prio prio,
+                             bool (*cancel_fn)(void *), void *cancel_data)
+{
+   if (!dev->bg_compile.initialized)
+      return !(cancel_fn && cancel_fn(cancel_data));
+
+   assert(prio < HK_BG_COMPILE_PRIO_COUNT);
+   mtx_lock(&dev->bg_compile.lock);
+   dev->bg_compile.waiters[prio]++;
+   if (prio == HK_BG_COMPILE_PRIO_HIGH)
+      __atomic_add_fetch(&dev->bg_compile.high_waiters, 1, __ATOMIC_RELAXED);
+
+   bool acquired = false;
+   for (;;) {
+      if (__atomic_load_n(&dev->bg_compile.stopping, __ATOMIC_ACQUIRE) ||
+          (cancel_fn && cancel_fn(cancel_data)))
+         break;
+
+      const uint64_t now = (uint64_t)os_time_get_nano();
+      uint64_t next_idle_ns = 0;
+      const uint32_t budget =
+         hk_bg_compile_budget_locked(dev, now, &next_idle_ns);
+      uint32_t higher_waiters = 0;
+      for (unsigned p = prio + 1; p < HK_BG_COMPILE_PRIO_COUNT; ++p)
+         higher_waiters += dev->bg_compile.waiters[p];
+
+      if (dev->bg_compile.active < budget &&
+          dev->bg_compile.active + higher_waiters < budget) {
+         __atomic_add_fetch(&dev->bg_compile.active, 1, __ATOMIC_RELAXED);
+         acquired = true;
+         break;
+      }
+
+      if (next_idle_ns != 0 &&
+          dev->bg_compile.active < MAX2(dev->bg_compile.idle_limit, 1u)) {
+         struct timespec ts = {
+            .tv_sec = (time_t)(next_idle_ns / 1000000000ull),
+            .tv_nsec = (long)(next_idle_ns % 1000000000ull),
+         };
+         u_cnd_monotonic_timedwait(&dev->bg_compile.cnd, &dev->bg_compile.lock,
+                                   &ts);
+      } else {
+         u_cnd_monotonic_wait(&dev->bg_compile.cnd, &dev->bg_compile.lock);
+      }
+   }
+
+   dev->bg_compile.waiters[prio]--;
+   if (prio == HK_BG_COMPILE_PRIO_HIGH)
+      __atomic_sub_fetch(&dev->bg_compile.high_waiters, 1, __ATOMIC_RELAXED);
+   if (!acquired && prio > HK_BG_COMPILE_PRIO_LOW) {
+      bool lower_waiting = false;
+      for (unsigned p = 0; p < (unsigned)prio; ++p) {
+         if (dev->bg_compile.waiters[p] > 0) {
+            lower_waiting = true;
+            break;
+         }
+      }
+      if (lower_waiting)
+         u_cnd_monotonic_broadcast(&dev->bg_compile.cnd);
+   }
+   mtx_unlock(&dev->bg_compile.lock);
+   return acquired;
+}
+
+void
+hk_device_bg_compile_release(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   mtx_lock(&dev->bg_compile.lock);
+   assert(dev->bg_compile.active > 0);
+   __atomic_sub_fetch(&dev->bg_compile.active, 1, __ATOMIC_RELAXED);
+   u_cnd_monotonic_broadcast(&dev->bg_compile.cnd);
+   mtx_unlock(&dev->bg_compile.lock);
 }

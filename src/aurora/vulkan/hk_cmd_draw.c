@@ -21832,8 +21832,17 @@ struct hk_fs_mono_job {
    struct hk_device *dev;
    struct hk_shader *shader;
    struct hk_linked_shader *split;
+   uint32_t cancelled;
    bool uniform_blend;
 };
+
+static bool
+hk_fs_mono_job_cancelled(void *data)
+{
+   const struct hk_fs_mono_job *job = data;
+   return __atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE) != 0 ||
+          __atomic_load_n(&job->shader->tier1_superseded, __ATOMIC_ACQUIRE);
+}
 
 static void
 hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
@@ -21842,7 +21851,7 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
    struct hk_device *dev = job->dev;
    struct hk_shader *shader = job->shader;
 
-   if (__atomic_load_n(&shader->tier1_superseded, __ATOMIC_ACQUIRE))
+   if (hk_fs_mono_job_cancelled(job))
       return;
    /* The key is immutable once published. */
    const struct hk_fast_link_key_fs *key = &job->split->fast_key.fs;
@@ -21850,14 +21859,30 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
    BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
    hk_fs_tile_partitions(dev, &key->epilog, partitions);
 
-   /* The compile reads only what the shader holds since its creation, so it
-    * runs without the shader's lock; draws of the shader keep linking. A
-    * refusal keeps the split variant (and is cached as before). */
+   /* Fast cache-only probe before taking a background compile slot so a disk
+    * cache hit (e.g. from another pipeline sharing this FS) links without
+    * throttling or competing with active compiles. */
    struct hk_host_unif_prog host;
+   bool needs_compile = false;
    struct agx_shader_part *mono = hk_fs_mono_part(
-      dev, shader, key, partitions, job->uniform_blend, &host, NULL);
-   if (!mono)
-      return;
+      dev, shader, key, partitions, job->uniform_blend, &host, &needs_compile);
+   if (!mono) {
+      if (!needs_compile)
+         return;
+      if (!hk_device_bg_compile_acquire(dev, HK_BG_COMPILE_PRIO_HIGH,
+                                        hk_fs_mono_job_cancelled, job))
+         return;
+      if (!hk_fs_mono_job_cancelled(job)) {
+         /* The compile reads only what the shader holds since its creation, so
+          * it runs without the shader's lock; draws of the shader keep linking.
+          * A refusal keeps the split variant (and is cached as before). */
+         mono = hk_fs_mono_part(dev, shader, key, partitions,
+                                job->uniform_blend, &host, NULL);
+      }
+      hk_device_bg_compile_release(dev);
+      if (!mono)
+         return;
+   }
 
    simple_mtx_lock(&shader->linked.lock);
    struct hk_linked_shader *mono_linked =
@@ -21922,6 +21947,12 @@ hk_fs_mono_drain(struct hk_device *dev, struct hk_shader *shader)
          util_dynarray_append(&jobs, (*l)->mono_job);
    }
    simple_mtx_unlock(&shader->linked.lock);
+
+   if (util_dynarray_num_elements(&jobs, struct hk_fs_mono_job *) > 0) {
+      util_dynarray_foreach(&jobs, struct hk_fs_mono_job *, job)
+         __atomic_store_n(&(*job)->cancelled, 1, __ATOMIC_RELEASE);
+      hk_device_bg_compile_wake(dev);
+   }
 
    util_dynarray_foreach(&jobs, struct hk_fs_mono_job *, job) {
       /* Once the device's queue is gone, every job is signalled. */

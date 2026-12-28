@@ -3222,6 +3222,15 @@ if with_tests
   )
 
   executable(
+    'aurora-marker-to-memory',
+    files('tests/aurora_marker_to_memory.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'aurora-texel-raw',
     files('tests/aurora_texel_raw.c'),
     include_directories : [inc_include, inc_src],

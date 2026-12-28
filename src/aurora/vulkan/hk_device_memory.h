@@ -164,6 +164,9 @@ struct hk_device_memory {
     * hk_device::va_alias_resources (and hk_device::alias_live with
     * host_alias.dynamic) only while it may alias. */
    bool host_alias_tracked;
+   /* True if this tracked host import's backing could alias an fd/dma-buf
+    * import (counted in hk_device::host_alias.fd_aliasable_host_imports). */
+   bool host_fd_aliasable;
    /* An fd or dma-buf import. Under host_alias.scoped_fd, non-BDA imports
     * stay scoped (alias_fd_scoped, counted in host_alias.scoped_fd_live) and
     * promote atomically to alias_fd_global (holding one ref in alias_live) if
