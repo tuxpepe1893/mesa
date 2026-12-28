@@ -5485,10 +5485,12 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
        * reserving the trailing 12 halves below 512 for the fragment epilog
        * tail; 504 halves for compute/vertex) while preserving any caller
        * cap (including the 476-half fog reserve) and reserving room below
-       * AGX_NUM_UNIFORMS (512) for hot promoted constants on compute/vertex. */
+       * each stage's uniform ceiling for hot promoted constants. */
       const bool agx3c_expanded_stage =
          nir->info.stage == MESA_SHADER_COMPUTE ||
          nir->info.stage == MESA_SHADER_VERTEX;
+      const bool agx3c_const_reserve_stage =
+         agx3c_expanded_stage || nir->info.stage == MESA_SHADER_FRAGMENT;
       if (agx3c_expanded_stage)
          options.preamble_storage_size[nir_preamble_class_general] = 504;
       else if (nir->info.stage == MESA_SHADER_FRAGMENT)
@@ -5498,12 +5500,16 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],
                  max_general_uniforms);
-      if (agx3c_expanded_stage) {
+      if (agx3c_const_reserve_stage) {
          const unsigned const_reserve = agx3b_promoted_constant_reserve(nir);
-         if (const_reserve && AGX_NUM_UNIFORMS > const_reserve) {
+         const unsigned promote_limit =
+            nir->info.stage == MESA_SHADER_FRAGMENT
+               ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
+               : AGX_NUM_UNIFORMS;
+         if (const_reserve && promote_limit > const_reserve) {
             options.preamble_storage_size[nir_preamble_class_general] =
                MIN2(options.preamble_storage_size[nir_preamble_class_general],
-                    AGX_NUM_UNIFORMS - const_reserve);
+                    promote_limit - const_reserve);
          }
       }
       nir_divergence_analysis(nir);
@@ -6236,7 +6242,8 @@ find_slot(struct preamble_slot *slots, unsigned n, unsigned half)
  * range [reserved, exports_end), keeping the others in order behind them.
  * Uniforms from exports_end to the allocated size, if any, are copied in by the
  * launch and stay where they are. Updates the allocated size when alignment
- * grows the layout.
+ * grows the layout, or shrinks a saturated layout (allocated >= file_limit) to
+ * reclaim holes when no launch-copied uniforms sit above exports_end.
  */
 bool
 agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
@@ -6346,36 +6353,166 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
    if (!any_high_handle && !any_high_flag)
       return false;
 
-   /* Handles first, those of the least conditional samples first, then
-    * flags, the most used first, then everything else in its current
-    * order. */
+   /* Sort slots by ascending original base so non-priority slots preserve
+    * nir_opt_preamble's descending benefit order (keeping the hottest 32-bit
+    * uniforms in the low <256 uniform file). */
+   for (unsigned i = 1; i < n; ++i) {
+      struct preamble_slot tmp = slots[i];
+      unsigned j = i;
+      while (j > 0 && slots[j - 1].base > tmp.base) {
+         slots[j] = slots[j - 1];
+         --j;
+      }
+      slots[j] = tmp;
+   }
+
+   /* Handles first (least conditional first), then flags (most used first),
+    * then 2-aligned non-priority slots in original benefit order (keeping hot
+    * 32-bit operands in the low uniform file), and finally 4-aligned
+    * non-priority slots (such as 64-bit load bases that read across u0..u508).
+    * Grouping 4-aligned slots together eliminates interleaved alignment padding
+    * that would otherwise grow saturated preambles past limit. */
    unsigned max_depth = 0;
    for (unsigned i = 0; i < n; ++i) {
       if (slots[i].handle)
          max_depth = MAX2(max_depth, slots[i].depth);
    }
-   uint16_t order[512];
-   unsigned placed = 0;
+
+   uint16_t handles[512], flags[512], rest4[512], rest2[512];
+   unsigned n_handles = 0, n_flags = 0, n_rest4 = 0, n_rest2 = 0;
    for (unsigned depth = 0; depth <= max_depth; ++depth) {
       for (unsigned i = 0; i < n; ++i) {
          if (slots[i].handle && slots[i].depth == depth)
-            order[placed++] = i;
+            handles[n_handles++] = i;
       }
    }
-   const unsigned first_flag = placed;
    for (unsigned i = 0; i < n; ++i) {
       if (slots[i].handle || !slots[i].flag)
          continue;
-      unsigned at = placed++;
-      while (at > first_flag && slots[order[at - 1]].flag < slots[i].flag) {
-         order[at] = order[at - 1];
+      unsigned at = n_flags++;
+      while (at > 0 && slots[flags[at - 1]].flag < slots[i].flag) {
+         flags[at] = flags[at - 1];
          --at;
       }
-      order[at] = i;
+      flags[at] = i;
    }
    for (unsigned i = 0; i < n; ++i) {
-      if (!slots[i].handle && !slots[i].flag)
-         order[placed++] = i;
+      if (slots[i].handle || slots[i].flag)
+         continue;
+      if (slots[i].align >= 4)
+         rest4[n_rest4++] = i;
+      else
+         rest2[n_rest2++] = i;
+   }
+
+   bool used[512] = {false};
+   uint16_t order[512];
+   unsigned placed = 0;
+   unsigned cur = ALIGN_POT(reserved, 2);
+
+   /* If reserved ends at 2 mod 4 and handles exist, pull one odd-pair slot
+    * ahead of handles to avoid a 2-half alignment gap. */
+   if ((cur & 2) && n_handles > 0) {
+      int pick = -1;
+      for (unsigned i = 0; i < n_flags; ++i) {
+         if (slots[flags[i]].align == 2 && (slots[flags[i]].pad_size & 2)) {
+            pick = flags[i];
+            break;
+         }
+      }
+      if (pick < 0) {
+         for (unsigned i = 0; i < n_rest2; ++i) {
+            if (slots[rest2[i]].pad_size & 2) {
+               pick = rest2[i];
+               break;
+            }
+         }
+      }
+      if (pick >= 0) {
+         used[pick] = true;
+         order[placed++] = pick;
+         cur += slots[pick].pad_size;
+      }
+   }
+
+   for (unsigned i = 0; i < n_handles; ++i) {
+      const uint16_t idx = handles[i];
+      used[idx] = true;
+      order[placed++] = idx;
+      cur = ALIGN_POT(cur, slots[idx].align) + slots[idx].pad_size;
+   }
+
+   int last_odd_flag_pos = -1;
+   for (unsigned i = 0; i < n_flags; ++i) {
+      const uint16_t idx = flags[i];
+      if (used[idx])
+         continue;
+      if (slots[idx].align >= 4 && (cur & 2)) {
+         for (unsigned j = 0; j < n_rest2; ++j) {
+            const uint16_t ridx = rest2[j];
+            if (!used[ridx] && (slots[ridx].pad_size & 2)) {
+               used[ridx] = true;
+               order[placed++] = ridx;
+               cur += slots[ridx].pad_size;
+               break;
+            }
+         }
+      }
+      if (slots[idx].align >= 4)
+         last_odd_flag_pos = -1;
+      else if (slots[idx].pad_size & 2)
+         last_odd_flag_pos = (int)placed;
+      used[idx] = true;
+      order[placed++] = idx;
+      cur = ALIGN_POT(cur, slots[idx].align) + slots[idx].pad_size;
+   }
+
+   int last_odd_rest2_pos = -1;
+   for (unsigned i = 0; i < n_rest2; ++i) {
+      const uint16_t idx = rest2[i];
+      if (used[idx])
+         continue;
+      if (slots[idx].pad_size & 2)
+         last_odd_rest2_pos = (int)placed;
+      used[idx] = true;
+      order[placed++] = idx;
+      cur += slots[idx].pad_size;
+   }
+
+   /* If rest4 would start at 2 mod 4, defer the single lowest-priority
+    * odd-pair rest2 slot (or flag, only if needed to avoid overflow) until
+    * after rest4 so rest4 starts 4-half aligned with zero padding. */
+   int deferred_slot = -1;
+   if (n_rest4 > 0 && (cur & 2)) {
+      if (last_odd_rest2_pos >= 0) {
+         deferred_slot = order[last_odd_rest2_pos];
+         for (unsigned p = (unsigned)last_odd_rest2_pos; p + 1 < placed; ++p)
+            order[p] = order[p + 1];
+         placed--;
+         cur -= slots[deferred_slot].pad_size;
+      } else if (last_odd_flag_pos >= 0) {
+         unsigned rest4_sum = 0;
+         for (unsigned i = 0; i < n_rest4; ++i)
+            rest4_sum += slots[rest4[i]].pad_size;
+         if (ALIGN_POT(cur, 4) + rest4_sum > limit) {
+            deferred_slot = order[last_odd_flag_pos];
+            for (unsigned p = (unsigned)last_odd_flag_pos; p + 1 < placed; ++p)
+               order[p] = order[p + 1];
+            placed--;
+            cur -= slots[deferred_slot].pad_size;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < n_rest4; ++i) {
+      const uint16_t idx = rest4[i];
+      used[idx] = true;
+      order[placed++] = idx;
+      cur = ALIGN_POT(cur, slots[idx].align) + slots[idx].pad_size;
+   }
+   if (deferred_slot >= 0) {
+      order[placed++] = (uint16_t)deferred_slot;
+      cur += slots[deferred_slot].pad_size;
    }
    assert(placed == n);
 
@@ -6386,11 +6523,69 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
       slot->new_base = next;
       next += slot->pad_size;
    }
-   /* Alignment can grow the layout by a few halves; stay below the launch's
-    * copies and in the hardware's uniform file. */
-   if (next > limit)
-      return false;
-   *allocated_inout = MAX2(allocated, next);
+   if (next > limit) {
+      /* Even zero-waste repacking exceeded limit (for example, uncoalesced
+       * 1-half slots whose rounded pad_size exceeds exports_end). Fall back
+       * to zero-growth in-place swaps of high handles/flags with low
+       * same-size non-priority slots. */
+      for (unsigned i = 0; i < n; ++i)
+         slots[i].new_base = slots[i].base;
+      bool swapped_any = false;
+      bool swapped[512] = {false};
+      for (unsigned i = 0; i < n_handles; ++i) {
+         const uint16_t hi = handles[i];
+         if (slots[hi].base <= AGX3_SMP_HANDLE_MAX_HALF)
+            continue;
+         for (unsigned j = 0; j < n; ++j) {
+            if (swapped[j] || slots[j].handle || slots[j].flag)
+               continue;
+            if (slots[j].base <= AGX3_SMP_HANDLE_MAX_HALF &&
+                slots[j].size == slots[hi].size &&
+                slots[j].pad_size == slots[hi].pad_size &&
+                (slots[j].base % slots[hi].align) == 0 &&
+                (slots[hi].base % slots[j].align) == 0) {
+               const uint16_t tmp = slots[hi].new_base;
+               slots[hi].new_base = slots[j].new_base;
+               slots[j].new_base = tmp;
+               swapped[j] = true;
+               swapped_any = true;
+               break;
+            }
+         }
+      }
+      for (unsigned i = 0; i < n_flags; ++i) {
+         const uint16_t fi = flags[i];
+         if (slots[fi].base + slots[fi].pad_size <= AGX3_FLAG_LOW_FILE_END)
+            continue;
+         for (unsigned j = 0; j < n; ++j) {
+            if (swapped[j] || slots[j].handle || slots[j].flag)
+               continue;
+            if (slots[j].base + slots[fi].pad_size <= AGX3_FLAG_LOW_FILE_END &&
+                slots[j].size == slots[fi].size &&
+                slots[j].pad_size == slots[fi].pad_size &&
+                (slots[j].base % slots[fi].align) == 0 &&
+                (slots[fi].base % slots[j].align) == 0) {
+               const uint16_t tmp = slots[fi].new_base;
+               slots[fi].new_base = slots[j].new_base;
+               slots[j].new_base = tmp;
+               swapped[j] = true;
+               swapped_any = true;
+               break;
+            }
+         }
+      }
+      if (!swapped_any)
+         return false;
+   } else if (exports_end == allocated && allocated >= file_limit) {
+      /* When the preamble saturated the uniform file (zero rodata headroom),
+       * reclaim any holes left by dead/coalesced exports so constant promotion
+       * is not starved. When allocated < file_limit, preserve the preamble
+       * allocator's rodata reserve instead of expanding high-uniform constant
+       * promotion past the budgeted tail. */
+      *allocated_inout = next;
+   } else {
+      *allocated_inout = MAX2(allocated, next);
+   }
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {

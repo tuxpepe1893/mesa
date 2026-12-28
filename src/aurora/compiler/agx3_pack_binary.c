@@ -560,6 +560,10 @@ agx3_fcmpsel_tied_minmax(const agx_instr *I)
 {
    return !I->invert_cond && !I->saturate &&
           (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
+          !I->src[0].abs && !I->src[0].neg &&
+          !I->src[1].abs && !I->src[1].neg &&
+          !I->src[2].abs && !I->src[2].neg &&
+          !I->src[3].abs && !I->src[3].neg &&
           agx_is_equiv(I->src[0], I->src[2]) &&
           agx_is_equiv(I->src[1], I->src[3]);
 }
@@ -1580,21 +1584,26 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
    const bool register_index = agx3_src_is_register(index) && plain_half;
    const bool uniform_index = index.type == AGX_INDEX_UNIFORM && plain_half;
    const bool fused = I->op != AGX_OPCODE_ST_VARY;
+   const bool inline_staged = !fused && I->agx3_inline_stage;
    if (I->nr_dests != 0 || (!fused && I->nr_srcs != 2) ||
        (index.type != AGX_INDEX_IMMEDIATE && !register_index &&
         !uniform_index) ||
        ((register_index || uniform_index) && defer_writeout) ||
-       (!fused && !agx3_vary_reg32(I->src[1]) &&
+       (!fused && !inline_staged && !agx3_vary_reg32(I->src[1]) &&
         !agx3_vary_uniform32(enc, I->src[1]) &&
-        !agx3_vary_imm32(enc, I->src[1])))
+        !agx3_vary_imm32(enc, I->src[1])) ||
+       (inline_staged && !agx_is_null(I->src[1])))
       return false;
 
    uint8_t bytes[MAX2(16, AGX3_VARY_MAX_LENGTH)];
    uint8_t len = 0;
    /* UVSW's f9=5/f5 operand is a staging-file address, not the GPR named
     * by ST_VARY IR. First transfer the source into that file and wait for
-    * its actual producer; UVSW then waits for this staging write's slot. */
-   if (fused) {
+    * its actual producer; UVSW then waits for this staging write's slot.
+    * When inline_staged is set, the immediately preceding ALU producer
+    * already wrote directly to (staging_half, slot). */
+   if (!inline_staged) {
+      if (fused) {
       const bool fma = I->op == AGX_OPCODE_ST_VARY_FMA_AGX3;
       if ((I->op != AGX_OPCODE_ST_VARY_MUL_AGX3 && !fma) ||
           I->nr_srcs != (fma ? 4 : 3))
@@ -1744,12 +1753,14 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
       if (!agx3_stage_copy_uniform(enc, staging_half, I->src[1].value, slot,
                                    wait_mask, bytes, &len))
          return false;
-   } else if (!agx3_stage_copy_source(enc, staging_half, I->src[1].value,
-                                      I->src[1].kill, slot, wait_mask, bytes, &len)) {
-      return false;
+      } else if (!agx3_stage_copy_source(enc, staging_half, I->src[1].value,
+                                         I->src[1].kill, slot, wait_mask, bytes,
+                                         &len)) {
+         return false;
+      }
+      if (!agx3_append(emission, bytes, len))
+         return false;
    }
-   if (!agx3_append(emission, bytes, len))
-      return false;
    if (defer_writeout)
       return true;
    const uint16_t staged = (uint16_t)(1u << (slot - 1));
@@ -3299,7 +3310,8 @@ agx3_image_write_operands_ok(const agx_instr *I, unsigned coords,
        agx_channels(I->src[0]) != (I->agx3_split_write_data ? 1u : 4u) ||
        agx_channels(I->src[1]) != (I->agx3_split_write_coords ? 1 : coords) ||
        (I->agx3_split_write_coords && coords == 2 && !agx_is_null(I->src[9])) ||
-       (inline_staged_mask && !I->agx3_split_write_data))
+       ((inline_staged_mask & 0xfu) && !I->agx3_split_write_data) ||
+       ((inline_staged_mask & 0x70u) && !I->agx3_split_write_coords))
       return false;
 
    for (unsigned c = 0; c < 4; ++c) {
@@ -3317,6 +3329,11 @@ agx3_image_write_operands_ok(const agx_instr *I, unsigned coords,
    }
    for (unsigned c = 0; c < coords; ++c) {
       const agx_index r = agx3_image_write_coord(I, c);
+      if ((c < 2 || three_d) && (inline_staged_mask & BITFIELD_BIT(4 + c))) {
+         if (!agx_is_null(r))
+            return false;
+         continue;
+      }
       if (I->agx3_split_write_coords && (c < 2 || three_d) &&
           agx3_stage_direct_src_ok(r))
          continue;
@@ -3331,9 +3348,13 @@ agx3_image_write_operands_ok(const agx_instr *I, unsigned coords,
  * sources can repeat, so only the last read of a register by the write
  * discards it: its descriptor index, the later data components and the first
  * `coords_after` coordinates (those staged after the data) all follow. */
+/* Data copies precede the image write (and, on G18G or array writes with
+ * PACK_IMGWIR, later coordinate/layer reads); do not discard a register that a
+ * later data channel, a coordinate in [coord_first, coord_end), or the
+ * descriptor index still reads. */
 static bool
 agx3_image_write_data_discard(const agx_instr *I, unsigned c,
-                              unsigned coords_after)
+                              unsigned coord_first, unsigned coord_end)
 {
    const agx_index v = agx3_image_write_data(I, c);
    if (!agx3_tex_plain_reg(v))
@@ -3346,7 +3367,7 @@ agx3_image_write_data_discard(const agx_instr *I, unsigned c,
       const agx_index later = agx3_image_write_data(I, i);
       discard &= !agx3_tex_plain_reg(later) || later.value != value;
    }
-   for (unsigned i = 0; i < coords_after; ++i) {
+   for (unsigned i = coord_first; i < coord_end; ++i) {
       const agx_index coord = agx3_image_write_coord(I, i);
       discard &= !agx3_tex_plain_reg(coord) || coord.value != value;
    }
@@ -3614,63 +3635,91 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
    const agx_index c1 = agx3_image_write_coord(I, 1);
    const agx_index c2 = (three_d || array) ? agx3_image_write_coord(I, 2)
                                            : agx_null();
-   const bool ok_c0 = agx3_stage_direct_src_ok(c0)
-      ? agx3_stage_direct_src(enc, bank, c0, slot, wait_mask, coord_bytes,
-                              &coord_len)
-      : agx3_image_write_copy(enc, bank, c0.value, false, slot, wait_mask,
-                              coord_bytes, &coord_len);
-   if (!ok_c0 || !agx3_append(&staged, coord_bytes, coord_len)) {
-      if (agx_compiler_debug & AGX_DBG_SHADERS)
-         fprintf(stderr, "G17P imgwci coordinate 0 compose refusal\n");
-      goto fail;
+   uint16_t pending_wait = wait_mask;
+   if (!(inline_staged_mask & BITFIELD_BIT(4))) {
+      const bool ok_c0 = agx3_stage_direct_src_ok(c0)
+         ? agx3_stage_direct_src(enc, bank, c0, slot, pending_wait,
+                                 coord_bytes, &coord_len)
+         : agx3_image_write_copy(enc, bank, c0.value, false, slot,
+                                 pending_wait, coord_bytes, &coord_len);
+      if (!ok_c0 || !agx3_append(&staged, coord_bytes, coord_len)) {
+         if (agx_compiler_debug & AGX_DBG_SHADERS)
+            fprintf(stderr, "G17P imgwci coordinate 0 compose refusal\n");
+         goto fail;
+      }
+      pending_wait = 0;
    }
-   const bool ok_c1 = agx3_stage_direct_src_ok(c1)
-      ? agx3_stage_direct_src(enc, bank + 2, c1, slot, 0, coord_bytes,
-                              &coord_len)
-      : agx3_image_write_copy(enc, bank + 2, c1.value, false, slot, 0,
-                              coord_bytes, &coord_len);
-   if (!ok_c1 || !agx3_append(&staged, coord_bytes, coord_len)) {
-      if (agx_compiler_debug & AGX_DBG_SHADERS)
-         fprintf(stderr, "G17P imgwci coordinate 1 compose refusal\n");
-      goto fail;
+   if (!(inline_staged_mask & BITFIELD_BIT(5))) {
+      const bool ok_c1 = agx3_stage_direct_src_ok(c1)
+         ? agx3_stage_direct_src(enc, bank + 2, c1, slot, pending_wait,
+                                 coord_bytes, &coord_len)
+         : agx3_image_write_copy(enc, bank + 2, c1.value, false, slot,
+                                 pending_wait, coord_bytes, &coord_len);
+      if (!ok_c1 || !agx3_append(&staged, coord_bytes, coord_len)) {
+         if (agx_compiler_debug & AGX_DBG_SHADERS)
+            fprintf(stderr, "G17P imgwci coordinate 1 compose refusal\n");
+         goto fail;
+      }
+      pending_wait = 0;
    }
-   if (three_d) {
+   if (three_d && !(inline_staged_mask & BITFIELD_BIT(6))) {
       const bool ok_c2 = agx3_stage_direct_src_ok(c2)
-         ? agx3_stage_direct_src(enc, bank + 4, c2, slot, 0, coord_bytes,
-                                 &coord_len)
-         : agx3_image_write_copy(enc, bank + 4, c2.value, false, slot, 0,
-                                 coord_bytes, &coord_len);
+         ? agx3_stage_direct_src(enc, bank + 4, c2, slot, pending_wait,
+                                 coord_bytes, &coord_len)
+         : agx3_image_write_copy(enc, bank + 4, c2.value, false, slot,
+                                 pending_wait, coord_bytes, &coord_len);
       if (!ok_c2 || !agx3_append(&staged, coord_bytes, coord_len)) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
             fprintf(stderr, "G17P imgwci 3D coordinate compose refusal\n");
          goto fail;
       }
+      pending_wait = 0;
    }
-   if (array &&
-       (!agx3_tex_stage_image_write_layer(enc, c2.value, bank + 6, slot, 0,
-                                          false, false, layer_bytes,
-                                          &layer_len) ||
-        !agx3_append(&staged, layer_bytes, layer_len))) {
-      if (agx_compiler_debug & AGX_DBG_SHADERS)
-         fprintf(stderr, "G17P imgwci array layer compose refusal\n");
-      goto fail;
-   }
-
    for (unsigned c = 0; c < 4; ++c) {
       if (inline_staged_mask & BITFIELD_BIT(c))
          continue;
       const agx_index v = agx3_image_write_data(I, c);
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
       const bool ok_data = agx3_stage_direct_src_ok(v)
-         ? agx3_stage_direct_src(enc, data_dest[c], v, slot, 0, bytes, &len)
+         ? agx3_stage_direct_src(enc, data_dest[c], v, slot, pending_wait,
+                                 bytes, &len)
          : agx3_image_write_copy(enc, data_dest[c], v.value,
-                                 agx3_image_write_data_discard(I, c, 0), slot,
-                                 0, bytes, &len);
+                                 agx3_image_write_data_discard(
+                                    I, c, 2, array ? 3 : 2),
+                                 slot, pending_wait, bytes, &len);
       if (!ok_data || !agx3_append(&staged, bytes, len)) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
             fprintf(stderr, "G17P imgwci data compose refusal: component=%u\n", c);
          goto fail;
       }
+      pending_wait = 0;
+   }
+   uint16_t retired_pending = 0;
+   if (array) {
+      /* On AGX3C, PACK_IMGWIR cannot carry a scoreboard wait mask; retire any
+       * remaining dependency before it reads c2. On AGX3B, PACK_IMGWIR can
+       * absorb pending_wait directly. */
+      if (pending_wait && m5) {
+         if (!agx3_retire_slots_noop(&staged, enc, pending_wait))
+            goto fail;
+         retired_pending = pending_wait;
+         pending_wait = 0;
+      }
+      if (!agx3_tex_stage_image_write_layer(enc, c2.value, bank + 6, slot,
+                                            pending_wait, false, false,
+                                            layer_bytes, &layer_len) ||
+          !agx3_append(&staged, layer_bytes, layer_len)) {
+         if (agx_compiler_debug & AGX_DBG_SHADERS)
+            fprintf(stderr, "G17P imgwci array layer compose refusal\n");
+         goto fail;
+      }
+      pending_wait = 0;
+   }
+   if (pending_wait) {
+      if (!agx3_retire_slots_noop(&staged, enc, pending_wait))
+         goto fail;
+      retired_pending = pending_wait;
+      pending_wait = 0;
    }
 
    uint8_t imgwci[AGX3_TEX_MAX_LENGTH], imgwci_len = 0;
@@ -3729,6 +3778,11 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
                  d.image_kill, d.normalized, d.wait_mask, d.dim, encoded, imgwci_len);
       }
       goto fail;
+   }
+   if (retired_pending) {
+      *outstanding &= (uint16_t)~retired_pending;
+      if (banks)
+         agx3_staging_forget(banks, retired_pending);
    }
    *write_slot = slot;
    util_dynarray_fini(&staged);
@@ -3940,13 +3994,15 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
                ? agx3_stage_direct_src(enc, bank + 2 * c, v, slot, pending_wait,
                                        bytes, &len)
                : agx3_stage_copy_source(enc, bank + 2 * c, v.value,
-                                        agx3_image_write_data_discard(I, c,
+                                        agx3_image_write_data_discard(I, c, 0,
                                                                       coords),
                                         slot, pending_wait, bytes, &len)) &&
            agx3_append(&staged, bytes, len);
       pending_wait = 0;
    }
    for (unsigned c = 0; c < 2 + three_d && ok; ++c) {
+      if (inline_staged_mask & BITFIELD_BIT(4 + c))
+         continue;
       const agx_index v = agx3_image_write_coord(I, c);
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
       ok = (agx3_stage_direct_src_ok(v)
@@ -3955,6 +4011,10 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
                : agx3_stage_copy_source(enc, x_half + 2 * c, v.value, false,
                                         slot, pending_wait, bytes, &len)) &&
            agx3_append(&staged, bytes, len);
+      pending_wait = 0;
+   }
+   if (ok && pending_wait) {
+      retire |= pending_wait;
       pending_wait = 0;
    }
    /* The layer is the coordinate vector's last read, and takes its liveness
@@ -3988,6 +4048,7 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
          util_dynarray_fini(&staged);
          return false;
       }
+      agx3_staging_forget(banks, retire);
    }
    *outstanding &= (uint16_t)~(retire | copy_wait);
    ok = agx3_append(emission, staged.data, staged.size) &&
@@ -4333,6 +4394,20 @@ agx3_g18g_sample_coord_dest(const agx_instr *I, uint8_t slot, unsigned comp)
       return g18g_array ? g18g_array_base + AGX3_TEX_G18G_ARRAY_Y
              : (g18g_gradient || g18g_fixed_gather) ? AGX3_TEX_G18G_ARRAY_Y
                                                     : coord + 2;
+   if (comp == 3) {
+      const bool explicit_lod = I->lod_mode == AGX_LOD_MODE_LOD_MIN;
+      const bool immediate_lod =
+         explicit_lod && !I->memory_is_packed &&
+         I->src[1].type == AGX_INDEX_IMMEDIATE;
+      const bool register_bias =
+         I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+         (I->memory_is_packed || I->src[1].type != AGX_INDEX_IMMEDIATE);
+      const bool g18g_level_word =
+         (explicit_lod && !immediate_lod) || register_bias;
+      return g18g_array ? g18g_array_base + 6
+             : g18g_fixed_gather ? 6
+             : coord + (g18g_level_word ? 6 : 4);
+   }
    return coord + AGX3_TEX_G18G_Z_WORD;
 }
 
@@ -4368,13 +4443,15 @@ agx3_sample_first_stage_multi_wait(enum agx_isa_encoding enc, bool g18g,
       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
       (level_word || I->src[1].type != AGX_INDEX_IMMEDIATE);
    if ((explicit_lod && !immediate_lod) || register_bias) {
+      /* On G18G, both packed level words (COPY) and unpacked float/array
+       * LOD/bias (PACK_SMPIR, f58..f65) carry all 8 wait slots directly. */
+      if (enc == AGX_ISA_ENCODING_AGX3C && g18g)
+         return true;
       const bool array = I->dim == AGX_DIM_2D_ARRAY;
       if (array)
          return false;
-      /* On G18G, a packed level word stages via COPY; unpacked float LOD/bias
-       * stages via PACK_SMPIR (1-bit wait). */
-      if (!(g18g && level_word))
-         return false;
+      /* On non-G18G, unpacked float LOD/bias stages via PACK_SMPIR. */
+      return false;
    }
    return true;
 }
@@ -4677,12 +4754,25 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    M5_SMP_OUTSIDE(I->src[3].memory || I->src[3].abs || I->src[3].neg ||
                      I->src[4].memory || I->src[4].abs || I->src[4].neg,
                   "descriptor operand modifier");
-   M5_SMP_OUTSIDE(shadow && (!agx3_tex_plain_reg(I->src[5]) ||
+   const bool inline_shadow =
+      split && shadow && !cube && !register_offset &&
+      (inline_staged_mask & BITFIELD_BIT(3));
+   const bool direct_shadow =
+      split && shadow && !cube && !register_offset && !inline_shadow &&
+      agx3_stage_direct_src_ok(I->src[5]);
+   M5_SMP_OUTSIDE((inline_staged_mask & ~0xfu) ||
+                     ((inline_staged_mask & BITFIELD_BIT(3)) && !inline_shadow),
+                  "inline shadow staging shape");
+   M5_SMP_OUTSIDE(shadow &&
+                     (inline_shadow
+                         ? !agx_is_null(I->src[5])
+                         : (!direct_shadow &&
+                            (!agx3_tex_plain_reg(I->src[5]) ||
                              I->src[5].size != AGX_SIZE_32 ||
-                             I->src[5].value > 126),
+                             I->src[5].value > 126))),
                   "comparison reference is not a plain 32-bit register");
-   M5_SMP_OUTSIDE(shadow && agx_channels(I->src[5]) !=
-                              (register_offset ? 2 : 1),
+   M5_SMP_OUTSIDE(shadow && !inline_shadow && !direct_shadow &&
+                     agx_channels(I->src[5]) != (register_offset ? 2 : 1),
                   "comparison reference channel count");
    M5_SMP_OUTSIDE(shadow && offset && !immediate_offset && !register_offset,
                   "comparison with an unrepresentable offset");
@@ -5242,7 +5332,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          return agx3_tex_decline(I, __LINE__);
    }
 
-   if (shadow && !cube) {
+   if (shadow && !cube && !(inline_staged_mask & BITFIELD_BIT(3))) {
       const bool compare_discard = enc == AGX_ISA_ENCODING_AGX3B
                                       ? I->src[5].discard
                                       : !preserve_coords || I->src[5].discard;
@@ -5257,15 +5347,18 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
        * reference moves one word up then, as in Apple's m6-shadow-lod. */
       const bool g18g_level_word =
          g18g && ((explicit_lod && !immediate_lod) || register_bias);
-      if (!agx3_tex_stage_copy_hints(enc,
-                                     g18g_array ? g18g_array_base + 6
-                                     : g18g_fixed_gather ? 6
-                                     : g18g ? coord + (g18g_level_word ? 6 : 4)
-                                          : base + 4,
-                                     I->src[5].value,
+      const uint16_t shadow_dest =
+         g18g_array ? g18g_array_base + 6
+         : g18g_fixed_gather ? 6
+         : g18g ? coord + (g18g_level_word ? 6 : 4)
+                : base + 4;
+      const bool staged_shadow = direct_shadow
+         ? agx3_stage_direct_src(enc, shadow_dest, I->src[5], stage_slot, 0,
+                                 bytes, &len)
+         : agx3_tex_stage_copy_hints(enc, shadow_dest, I->src[5].value,
                                      stage_slot, 0, compare_cache,
-                                     compare_discard, bytes, &len) ||
-          !agx3_append(emission, bytes, len))
+                                     compare_discard, bytes, &len);
+      if (!staged_shadow || !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
    }
 
@@ -5761,6 +5854,15 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                                   cube_array ? 4 :
                                   (array || three_d || cube) ? 3 : 2) &&
        !(I->src[0].value & 3) && I->src[0].value <= max_coord);
+   const bool inline_shadow =
+      split && shadow && !published && !cube && !register_offset &&
+      !staged_offset && (inline_staged_mask & BITFIELD_BIT(3));
+   const bool direct_shadow =
+      split && shadow && !published && !cube && !register_offset &&
+      !staged_offset && !inline_shadow && agx3_stage_direct_src_ok(I->src[5]);
+   if ((inline_staged_mask & ~0xfu) ||
+       ((inline_staged_mask & BITFIELD_BIT(3)) && !inline_shadow))
+      return agx3_tex_decline(I, __LINE__);
    if (I->nr_dests != 1 || I->nr_srcs != source_count ||
        !agx3_tex_plain_reg(I->dest[0]) ||
        (I->dest[0].size != AGX_SIZE_16 &&
@@ -5798,12 +5900,16 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                  ? false
                  : staged_offset
                   ? false
-                  : (!agx3_tex_plain_reg(I->src[5]) ||
-                     I->src[5].size != AGX_SIZE_32 ||
-                     agx_channels(I->src[5]) != 1 ||
-                     I->src[5].value >
-                        (enc == AGX_ISA_ENCODING_AGX3B ? 254u : 126u) ||
-                     (offset && !immediate_offset)))
+                  : inline_shadow
+                   ? (!agx_is_null(I->src[5]) || (offset && !immediate_offset))
+                   : direct_shadow
+                    ? (offset && !immediate_offset)
+                    : (!agx3_tex_plain_reg(I->src[5]) ||
+                       I->src[5].size != AGX_SIZE_32 ||
+                       agx_channels(I->src[5]) != 1 ||
+                       I->src[5].value >
+                          (enc == AGX_ISA_ENCODING_AGX3B ? 254u : 126u) ||
+                       (offset && !immediate_offset)))
            : offset ? (!immediate_offset && !register_offset && !staged_offset)
                      : !agx_is_null(I->src[5]))) ||
        (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_ARRAY && !three_d &&
@@ -6351,16 +6457,21 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * 4 that later samples would overwrite. */
    if (shadow && !published &&
        (!cube || enc == AGX_ISA_ENCODING_AGX3C) &&
-       (!agx3_tex_stage_copy_hints(
-           enc, coord + 4, I->src[5].value, stage_slot, 0,
-           /* C names exactly one hint; with a staged offset after it the
-            * reference copy keeps the register (cache). */
-           enc == AGX_ISA_ENCODING_AGX3C
-              ? (staged_offset || !I->src[5].discard)
-              : I->src[5].cache,
-           staged_offset ? false : I->src[5].discard, bytes, &len) ||
-        !agx3_append(emission, bytes, len)))
-      return agx3_tex_decline(I, __LINE__);
+       !(inline_staged_mask & BITFIELD_BIT(3))) {
+      const bool staged_shadow = direct_shadow
+         ? agx3_stage_direct_src(enc, coord + 4, I->src[5], stage_slot, 0,
+                                 bytes, &len)
+         : agx3_tex_stage_copy_hints(
+              enc, coord + 4, I->src[5].value, stage_slot, 0,
+              /* C names exactly one hint; with a staged offset after it the
+               * reference copy keeps the register (cache). */
+              enc == AGX_ISA_ENCODING_AGX3C
+                 ? (staged_offset || !I->src[5].discard)
+                 : I->src[5].cache,
+              staged_offset ? false : I->src[5].discard, bytes, &len);
+      if (!staged_shadow || !agx3_append(emission, bytes, len))
+         return agx3_tex_decline(I, __LINE__);
+   }
 
    if (staged_component_offset) {
       if (!agx3_tex_stage_offset_2d(
@@ -8813,33 +8924,24 @@ agx3_emit_subgroup_reduce(struct util_dynarray *emission,
    enum agx3_subgroup_reduce_op op;
    if (!agx3_map_reduce_op(I->simd_op, &op))
       return false;
-   /* G18G only has a witnessed embedded wait for full-width SIMD iadd.
-    * Retire the full wait on our destination, whose pending producers and
-    * readers are covered by the scheduler. An identity preserves an in-place
-    * source; an unrelated r0 could still have an unretired producer. M6
-    * only: the M5 keeps the embedded wait. */
-   const bool retire_wait = g18g && enc == AGX_ISA_ENCODING_AGX3C && wait_mask &&
-      (quad || half || I->simd_op != AGX_SIMD_OP_IADD);
+   /* All AGX3C/AGX3D SIMD and quad reductions/prefixes carry all 8 scoreboard
+    * wait slots directly in their native wait bank (f44..f51 / f45..f52 /
+    * f48..f55 / f49..f56). */
    const struct agx3_subgroup_reduce_desc d = {
       .quad = quad,
       .prefix = prefix,
       .op = op,
       .dest = I->dest[0].value,
       .src = I->src[0].value,
-      .wait_mask = retire_wait ? 0 : wait_mask,
+      .wait_mask = wait_mask,
       .dest_hint = I->dest[0].cache,
       .src_live = !I->src[0].discard,
       .half = half,
    };
    uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;
-   uint8_t retire_bytes[AGX3_ALU_MAX_LENGTH], retire_length = 0;
    return (g18g
             ? agx3_subgroup_encode_reduce_g18g
             : agx3_subgroup_encode_reduce)(enc, &d, bytes, &length) &&
-          (!retire_wait ||
-           (agx3_band_carrier(enc, I->dest[0].value, wait_mask,
-                              retire_bytes, &retire_length) &&
-            agx3_append(emission, retire_bytes, retire_length))) &&
           agx3_append(emission, bytes, length);
 }
 
@@ -8866,9 +8968,9 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
 
    /* AGX3c SIMD ballots the forms below cannot take: simd_ballot(true) --
     * `#1 != #0`, both operands immediate -- and an unsigned less-than of two
-    * registers. Each is Apple's own instruction for the same predicate
-    * (agx3_subgroup_encode_ballot_true_gpu1/_ult_reg_gpu1). Neither witness
-    * carries a wait, so any producer retires first, as below. */
+    * registers. Both encode via AGX3C simdiballot (f46..f53 carry scoreboard
+    * waits directly); fall back to the no-wait helpers only if wait_mask
+    * overflows 8 bits. */
    if (enc == AGX_ISA_ENCODING_AGX3C && !quad && !is_float &&
        I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
        agx3_subgroup_plain(I->dest[0], AGX_INDEX_REGISTER)) {
@@ -8883,6 +8985,31 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
          agx3_subgroup_plain(b, AGX_INDEX_REGISTER) && b.discard;
       if (always || ult_regs) {
          uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;
+         if (always && wait_mask <= 255) {
+            return agx3_subgroup_encode_active_mask(
+                      I->dest[0].value, I->dest[0].cache, wait_mask, bytes,
+                      &length) &&
+                   agx3_append(emission, bytes, length);
+         }
+         if (ult_regs && wait_mask <= 255) {
+            const struct agx3_subgroup_ballot_desc d = {
+               .type = AGX3_SUBGROUP_BALLOT_INTEGER,
+               .dest = I->dest[0].value,
+               .dest_cache = I->dest[0].cache,
+               .src = a.value,
+               .src_live = !a.discard,
+               .src_cache = a.cache,
+               .compare_register = true,
+               .compare_value = b.value,
+               .compare_cache = b.cache,
+               .compare_discard = b.discard,
+               .condition = 1,
+               .invert = false,
+               .wait_mask = wait_mask,
+            };
+            return agx3_subgroup_encode_ballot(enc, &d, bytes, &length) &&
+                   agx3_append(emission, bytes, length);
+         }
          if (wait_mask != 0 &&
              !agx3_retire_slots_noop(emission, enc, wait_mask))
             return false;
@@ -9038,11 +9165,13 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
          return false;
    }
 
-   /* The native ballot itself has no witnessed scoreboard field.  A ballot
-    * predicate may still come directly from an asynchronous SSBO/device
-    * load, so retire those exact producer slots with the existing synchronous
-    * identity prelude before issuing the unchanged no-wait ballot. */
-   if (wait_mask != 0 &&
+   /* AGX3B and AGX3C (including G18G/AGX3D) integer SIMD ballots carry their
+    * scoreboard waits directly in f46..f51 (AGX3B) / f46..f53 (AGX3C/AGX3D).
+    * Float and quad ballots keep the synchronous identity prelude. */
+   const bool direct_wait =
+      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+      !is_float && !quad;
+   if (!direct_wait && wait_mask != 0 &&
        !agx3_retire_result_wait(emission, enc, I, wait_mask))
       return false;
 
@@ -9061,7 +9190,7 @@ agx3_emit_subgroup_ballot_g18g(struct util_dynarray *emission,
                    !compare_immediate && !src_half && src.cache,
       .condition = condition,
       .invert = compare_immediate ? immediate_invert : I->invert_cond,
-      .wait_mask = 0,
+      .wait_mask = direct_wait ? wait_mask : 0,
    };
    uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;
    return agx3_subgroup_encode_ballot_g18g(enc, &d, bytes, &length) &&
@@ -9328,15 +9457,18 @@ agx3_m5_texture_barrier(enum agx_isa_encoding enc, unsigned scope)
 
 /* Whether the packer folds scoreboard waits directly onto this scoped barrier
  * word via agx3_pack_scoped_barrier_wait(). All three AGX3 encodings carry
- * barrier waits in f16..f21 (AGX3B) / f16..f23 (AGX3C/AGX3D); AGX3B folds
- * waits on every emitted barrier scope, while AGX3C/G18G keep folding
- * restricted to the witnessed M5 texture barriers. */
+ * barrier waits in f16..f21 (AGX3B) / f16..f23 (AGX3C/AGX3D); AGX3B and G18G
+ * (AGX3D) fold waits on every emitted barrier scope, while AGX3C (M5) keeps
+ * folding restricted to the witnessed M5 texture barriers. */
 static bool
-agx3_scoped_barrier_folds_wait(enum agx_isa_encoding enc, unsigned scope)
+agx3_scoped_barrier_folds_wait(enum agx_isa_encoding enc, bool g18g,
+                               unsigned scope)
 {
    if (scope == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED)
       return false;
-   return enc == AGX_ISA_ENCODING_AGX3B || agx3_m5_texture_barrier(enc, scope);
+   return enc == AGX_ISA_ENCODING_AGX3B ||
+          (enc == AGX_ISA_ENCODING_AGX3C && g18g) ||
+          agx3_m5_texture_barrier(enc, scope);
 }
 
 /* Whether a barrier is a workgroup rendezvous at which every load still in
@@ -9361,8 +9493,8 @@ agx3_m5_rendezvous_barrier(const agx_context *ctx, enum agx_isa_encoding enc,
 
 static bool
 agx3_emit_scoped_barrier(struct util_dynarray *emission,
-                         enum agx_isa_encoding enc, const agx_instr *I,
-                         uint16_t wait_mask)
+                         enum agx_isa_encoding enc, bool g18g,
+                         const agx_instr *I, uint16_t wait_mask)
 {
    if (I->op != AGX_OPCODE_SCOPED_BARRIER_AGX3 ||
        I->nr_dests != 0 || I->nr_srcs != 0 ||
@@ -9370,7 +9502,7 @@ agx3_emit_scoped_barrier(struct util_dynarray *emission,
       return false;
 
    struct agx3_encoded_scoped_barrier encoded;
-   if (agx3_scoped_barrier_folds_wait(enc, I->imm))
+   if (agx3_scoped_barrier_folds_wait(enc, g18g, I->imm))
       return agx3_pack_scoped_barrier_wait(enc, I->imm, wait_mask, &encoded) &&
              agx3_append(emission, encoded.bytes, encoded.length);
 
@@ -10780,11 +10912,11 @@ agx3_cf_op_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
 {
    if (agx3_cf_compare_can_wait(enc, I, wait_mask, g18g))
       return true;
-   /* On AGX3B, cndst/cndef/cndend/b/bn carry all 6 wait bits in their fixed
-    * forms with zero extra bytes. AGX3C widens cndst/cndef/cndend from 4B to
-    * 6B/8B for general wait masks, so keep M5/G18G CF scheduling unchanged
-    * while sharing the underlying wait encoder across B/C/D. */
-   return enc == AGX_ISA_ENCODING_AGX3B &&
+   /* AGX3B and G18G (AGX3D) carry scoreboard waits directly on cndst/cndef/
+    * cndend/b/bn via agx3_cf_compose_cnd_wait() / agx3_cf_branch_wait(),
+    * eliminating standalone 12-byte wait-carrier instructions. */
+   return (enc == AGX_ISA_ENCODING_AGX3B ||
+           (enc == AGX_ISA_ENCODING_AGX3C && g18g)) &&
           agx3_cf_non_compare_can_wait(enc, I, wait_mask, after_loop_backedge);
 }
 
@@ -11402,10 +11534,13 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
                 I->src[0].type != AGX_INDEX_IMMEDIATE ||
                 I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
                 outputs[I->src[0].value] ||
-                (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1]) &&
-                 !agx3_vary_uniform32(enc, I->src[1]) &&
-                 !agx3_vary_imm32(enc, I->src[1])) ||
-                agx_channels(I->src[1]) != 1) {
+                (I->op == AGX_OPCODE_ST_VARY &&
+                 (I->agx3_inline_stage
+                     ? !agx_is_null(I->src[1])
+                     : (!agx3_vary_reg32(I->src[1]) &&
+                        !agx3_vary_uniform32(enc, I->src[1]) &&
+                        !agx3_vary_imm32(enc, I->src[1])))) ||
+                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1)) {
                free(ord_of_idx);
                return 0;
             }
@@ -11611,10 +11746,13 @@ agx3_agx3c_early_vertex_outputs_ok(agx_context *ctx, enum agx_isa_encoding enc)
                 I->nr_srcs < 2 || I->src[0].type != AGX_INDEX_IMMEDIATE ||
                 I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
                 outputs[I->src[0].value] ||
-                (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1]) &&
-                 !agx3_vary_uniform32(enc, I->src[1]) &&
-                 !agx3_vary_imm32(enc, I->src[1])) ||
-                agx_channels(I->src[1]) != 1) {
+                (I->op == AGX_OPCODE_ST_VARY &&
+                 (I->agx3_inline_stage
+                     ? !agx_is_null(I->src[1])
+                     : (!agx3_vary_reg32(I->src[1]) &&
+                        !agx3_vary_uniform32(enc, I->src[1]) &&
+                        !agx3_vary_imm32(enc, I->src[1])))) ||
+                (!I->agx3_inline_stage && agx_channels(I->src[1]) != 1)) {
                ok = false;
                goto out;
             }
@@ -11687,7 +11825,9 @@ agx3_outputs_are_terminal(agx_context *ctx, unsigned count,
             return false;
          stopped = true;
       } else if (next) {
-         return false;
+         if (!I->agx3_inline_stage || !I->agx3_tex_coord_stage ||
+             I->nr_dests != 1 || !agx_is_null(I->dest[0]))
+            return false;
       }
    }
    return next == count && stopped;
@@ -14389,19 +14529,18 @@ agx3_post_ra_hint(agx_index index)
 }
 
 /* A register operand of the general M5 select: a 32-bit register, or a
- * 16-bit one where `half` allows it. The select takes no source modifiers, so
- * a negated or absolute register is refused, not encoded as the plain one.
- * Before register allocation (`ssa`) an SSA value of that size stands in for
- * the register. */
+ * 16-bit one where `half` allows it. Comparands (`allow_mods`) carry .abs/.neg
+ * natively; destination and selected slots do not. Before register allocation
+ * (`ssa`) an SSA value of that size stands in for the register. */
 static bool
-agx3_m5_fsel_register(agx_index x, bool ssa, bool half)
+agx3_m5_fsel_register(agx_index x, bool ssa, bool half, bool allow_mods)
 {
-   if (x.abs || x.neg)
+   if (!allow_mods && (x.abs || x.neg))
       return false;
    if (ssa && x.type == AGX_INDEX_NORMAL)
       return !x.memory && agx_channels(x) == 1 &&
              (x.size == AGX_SIZE_32 || (half && x.size == AGX_SIZE_16));
-   return agx3_vary_reg32(x) ||
+   return (allow_mods ? agx3_mod_src_ok(x) : agx3_vary_reg32(x)) ||
           (half && agx3_src_is_register(x) && !x.memory &&
            x.size == AGX_SIZE_16 && agx_channels(x) == 1);
 }
@@ -14436,7 +14575,7 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        I->op != AGX_OPCODE_FCMPSEL ||
        I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
-       !agx3_m5_fsel_register(I->dest[0], ssa, true) ||
+       !agx3_m5_fsel_register(I->dest[0], ssa, true, false) ||
        agx_channels(I->dest[0]) != 1)
       return false;
    const bool dest_16 = I->dest[0].size == AGX_SIZE_16;
@@ -14469,17 +14608,17 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
          x.value <= UINT8_MAX &&
          (!compared || agx3_src_is_zero_imm(x) ||
           (float_threshold && agx3_plain_immediate(x) &&
-           agx3_vary_reg32(I->src[i ^ 1])));
+           agx3_mod_src_ok(I->src[i ^ 1])));
       if (immediate)
          continue;
       if (compared) {
-         if (!agx3_m5_fsel_register(x, ssa, true) &&
+         if (!agx3_m5_fsel_register(x, ssa, true, true) &&
              !agx3_m5_fsel_uniform(x, true))
             return false;
       } else {
          if (x.size != I->dest[0].size)
             return false;
-         if (!agx3_m5_fsel_register(x, ssa, dest_16) &&
+         if (!agx3_m5_fsel_register(x, ssa, dest_16, false) &&
              !agx3_m5_fsel_uniform(x, dest_16))
             return false;
       }
@@ -14528,6 +14667,7 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
     * comparison's minifloat encoding (for example a depth clamp).
     * A fused boolean bit-mask select must retain its raw bits. */
    const bool tied_float =
+      !I->src[0].abs && !I->src[0].neg && !I->src[1].abs && !I->src[1].neg &&
       (I->fcmpsel_minifloat_select ||
        ((I->src[2].type != AGX_INDEX_IMMEDIATE || I->src[2].value == 0) &&
         (I->src[3].type != AGX_INDEX_IMMEDIATE || I->src[3].value == 0))) &&
@@ -14549,9 +14689,11 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
       .dest_cache = !ssa && I->dest[0].cache,
       .cmp0 = value[0], .cmp1 = value[1],
       .cmp0_16 = cmp[0].size == AGX_SIZE_16,
+      .cmp0_abs = cmp[0].abs, .cmp0_neg = cmp[0].neg,
       .cmp0_uniform = cmp[0].type == AGX_INDEX_UNIFORM,
       .cmp1_16 = cmp[1].type != AGX_INDEX_IMMEDIATE &&
                  cmp[1].size == AGX_SIZE_16,
+      .cmp1_abs = cmp[1].abs, .cmp1_neg = cmp[1].neg,
       .cmp1_immediate = cmp[1].type == AGX_INDEX_IMMEDIATE,
       .cmp1_uniform = cmp[1].type == AGX_INDEX_UNIFORM,
       .cmp0_hint = hint[0], .cmp1_hint = hint[1],
@@ -14577,7 +14719,7 @@ agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
        I->op != AGX_OPCODE_FCMPSEL ||
        I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
        I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
-       (ssa ? !agx3_m5_fsel_register(I->dest[0], true, false)
+       (ssa ? !agx3_m5_fsel_register(I->dest[0], true, false, false)
             : !agx_is_null(I->dest[0])) ||
        staging_dest >= 256 || (staging_dest & 1) ||
        staging_slot < 1 || staging_slot > 8)
@@ -14585,9 +14727,11 @@ agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
 
    const bool float_threshold =
       agx3_fcond_witnessed_select(I->fcond) &&
-      ((agx3_m5_fsel_register(I->src[2], ssa, false) &&
-        agx3_m5_fsel_register(I->src[3], ssa, false)) ||
+      ((agx3_m5_fsel_register(I->src[2], ssa, false, false) &&
+        agx3_m5_fsel_register(I->src[3], ssa, false, false)) ||
        (I->fcmpsel_minifloat_select &&
+        !I->src[0].abs && !I->src[0].neg &&
+        !I->src[1].abs && !I->src[1].neg &&
         agx_is_equiv(I->src[0], I->src[2]) &&
         agx_is_equiv(I->src[1], I->src[3])));
    for (unsigned i = 0; i < 4; ++i) {
@@ -14598,8 +14742,8 @@ agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
          x.value <= UINT8_MAX &&
          (!compared || agx3_src_is_zero_imm(x) ||
           (float_threshold && agx3_plain_immediate(x) &&
-           agx3_m5_fsel_register(I->src[i ^ 1], ssa, false)));
-      if (!immediate && !agx3_m5_fsel_register(x, ssa, compared) &&
+           agx3_m5_fsel_register(I->src[i ^ 1], ssa, false, true)));
+      if (!immediate && !agx3_m5_fsel_register(x, ssa, compared, compared) &&
           !agx3_m5_fsel_uniform(x, compared))
          return false;
    }
@@ -14629,6 +14773,7 @@ agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
       condition = agx3_fcond_reverse(condition);
    const agx_index sel[2] = {I->src[swap ? 3 : 2], I->src[swap ? 2 : 3]};
    const bool tied_float =
+      !I->src[0].abs && !I->src[0].neg && !I->src[1].abs && !I->src[1].neg &&
       (I->fcmpsel_minifloat_select ||
        ((I->src[2].type != AGX_INDEX_IMMEDIATE || I->src[2].value == 0) &&
         (I->src[3].type != AGX_INDEX_IMMEDIATE || I->src[3].value == 0))) &&
@@ -14652,9 +14797,11 @@ agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
       .stage_slot = staging_slot,
       .cmp0 = value[0], .cmp1 = value[1],
       .cmp0_16 = cmp[0].size == AGX_SIZE_16,
+      .cmp0_abs = cmp[0].abs, .cmp0_neg = cmp[0].neg,
       .cmp0_uniform = cmp[0].type == AGX_INDEX_UNIFORM,
       .cmp1_16 = cmp[1].type != AGX_INDEX_IMMEDIATE &&
                  cmp[1].size == AGX_SIZE_16,
+      .cmp1_abs = cmp[1].abs, .cmp1_neg = cmp[1].neg,
       .cmp1_immediate = cmp[1].type == AGX_INDEX_IMMEDIATE,
       .cmp1_uniform = cmp[1].type == AGX_INDEX_UNIFORM,
       .cmp0_hint = hint[0], .cmp1_hint = hint[1],
@@ -14830,8 +14977,7 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
    }
 
    case AGX_OPCODE_IMAD: {
-      if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 3 || I->saturate ||
-          I->shift)
+      if (I->nr_srcs != 3 || I->saturate || I->shift)
          return false;
       uint8_t kind[3];
       uint16_t val[3];
@@ -14880,10 +15026,40 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
                                src_signed, hints, wait_mask, out, len);
    }
 
+   case AGX_OPCODE_MOV:
    case AGX_OPCODE_BITOP: {
-      if (I->nr_srcs != 2 || I->saturate)
+      const bool is_mov = I->op == AGX_OPCODE_MOV;
+      if (I->saturate || I->nr_srcs != (is_mov ? 1u : 2u))
          return false;
-      unsigned tt = I->truth_table & 0xfu;
+      unsigned tt = is_mov ? 0xau : (I->truth_table & 0xfu);
+      if (tt == 0xau || tt == 0xcu) {
+         const agx_index s = I->src[tt == 0xau ? 0 : 1];
+         if (s.memory || s.abs || s.neg || (s.cache && s.discard) ||
+             agx_channels(s) != 1 ||
+             (s.size != AGX_SIZE_16 && s.size != AGX_SIZE_32))
+            return false;
+         uint8_t kind[2] = {0, 1};
+         uint16_t val[2] = {0, 0};
+         const bool src_16[2] = {s.size == AGX_SIZE_16, false};
+         const bool src_signed[2] = {false, false};
+         enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+         if (allow_uniform && s.type == AGX_INDEX_UNIFORM) {
+            if (s.kill || s.cache || s.discard)
+               return false;
+            kind[0] = 3;
+            val[0] = s.value;
+         } else if (ssa ? s.type == AGX_INDEX_NORMAL
+                        : agx3_src_is_register(s)) {
+            kind[0] = 2;
+            val[0] = ssa ? (src_16[0] ? 1 : 0) : s.value;
+            hints[0] = ssa ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(s);
+         } else {
+            return false;
+         }
+         return agx3_stage_iadd32(enc, false, stage_dest, stage_slot, kind, val,
+                                  src_16, src_signed, hints, 0, wait_mask, out,
+                                  len);
+      }
       bool swap = false;
       if (tt == 0x4u) {
          tt = 0x2u;
@@ -14926,6 +15102,64 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
       }
       return agx3_stage_bit32(enc, tt, stage_dest, stage_slot, kind, val, hints,
                               wait_mask, out, len);
+   }
+
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL: {
+      if (I->nr_srcs != 3 || I->saturate || !agx3_src_is_zero_imm(I->src[0]))
+         return false;
+      const agx_index base = I->src[0], val = I->src[1], sh = I->src[2];
+      if (base.memory || base.abs || base.neg || base.kill || base.cache ||
+          base.discard || sh.type != AGX_INDEX_IMMEDIATE || sh.memory ||
+          sh.abs || sh.neg || sh.kill || sh.cache || sh.discard)
+         return false;
+      if ((ssa ? val.type != AGX_INDEX_NORMAL : !agx3_src_is_register(val)) ||
+          val.memory || val.abs || val.neg ||
+          (val.cache && val.discard) || agx_channels(val) != 1)
+         return false;
+      const bool left = I->op == AGX_OPCODE_BFI;
+      const unsigned width = I->imm;
+      const bool src_16 = val.size == AGX_SIZE_16;
+      if (left) {
+         if (width != 0 || val.size != AGX_SIZE_32 || sh.value < 1 ||
+             sh.value > 31)
+            return false;
+      } else if (width == 0) {
+         if (val.size != AGX_SIZE_32 || sh.value < 1 || sh.value > 31)
+            return false;
+      } else {
+         if (width > 31 || sh.value > 31 ||
+             (val.size != AGX_SIZE_32 &&
+              !(enc == AGX_ISA_ENCODING_AGX3C && src_16)))
+            return false;
+      }
+      const uint16_t sv = ssa ? (src_16 ? 1 : 0) : val.value;
+      const enum agx3_alu_hint hint =
+         ssa ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(val);
+      return agx3_stage_shift_imm32(enc, left, stage_dest, stage_slot, sv,
+                                    src_16, sh.value, width, hint, wait_mask,
+                                    out, len);
+   }
+
+   case AGX_OPCODE_ASR: {
+      if (I->nr_srcs != 2 || I->saturate ||
+          I->src[1].type != AGX_INDEX_IMMEDIATE || I->src[1].memory ||
+          I->src[1].abs || I->src[1].neg || I->src[1].kill ||
+          I->src[1].cache || I->src[1].discard)
+         return false;
+      const agx_index val = I->src[0];
+      const bool src_16 = val.size == AGX_SIZE_16;
+      if ((ssa ? val.type != AGX_INDEX_NORMAL : !agx3_src_is_register(val)) ||
+          val.memory || val.abs || val.neg ||
+          (val.cache && val.discard) || agx_channels(val) != 1 ||
+          (val.size != AGX_SIZE_32 &&
+           !(enc == AGX_ISA_ENCODING_AGX3C && src_16)))
+         return false;
+      const uint16_t sv = ssa ? (src_16 ? 1 : 0) : val.value;
+      const enum agx3_alu_hint hint =
+         ssa ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(val);
+      return agx3_stage_asr_imm32(enc, stage_dest, stage_slot, sv, src_16,
+                                  I->src[1].value, hint, wait_mask, out, len);
    }
 
    case AGX_OPCODE_FCMPSEL: {
@@ -15046,8 +15280,9 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
    }
 
    case AGX_OPCODE_ICMPSEL: {
-      if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 4 || I->saturate ||
-          I->invert_cond || util_bitcount(wait_mask) > 1)
+      if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
+          I->nr_srcs != 4 || I->saturate || I->invert_cond ||
+          (enc == AGX_ISA_ENCODING_AGX3B && util_bitcount(wait_mask) > 1))
          return false;
       agx_index a = I->src[0], b = I->src[1];
       const bool swap_compare = a.type == AGX_INDEX_IMMEDIATE;
@@ -15155,7 +15390,7 @@ agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
       d.false_kind = kind[1];
       d.sel_true = value[0];
       d.sel_false = value[1];
-      return agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, out, len);
+      return agx3_isel_encode(enc, &d, out, len);
    }
 
    default:
@@ -16467,8 +16702,39 @@ agx3_g18g_bank_free_until(agx_instr *const *ordered,
       const agx_instr *J = ordered[j];
       if (J == target)
          return true;
-      if (J->agx3_inline_stage || J->op == AGX_OPCODE_IMAGE_WRITE)
+      if (J->op == AGX_OPCODE_IMAGE_WRITE || J->op == AGX_OPCODE_ST_VARY)
          return false;
+      if (J->agx3_inline_stage) {
+         if (J->agx3_tex_coord_stage) {
+            unsigned m = j + 1;
+            while (m < count &&
+                   !(ordered[m]->agx3_inline_stage &&
+                     !ordered[m]->agx3_tex_coord_stage)) {
+               if (ordered[m] == target || agx3_is_cf_op(ordered[m]))
+                  return false;
+               ++m;
+            }
+            if (m >= count)
+               return false;
+            const agx_instr *C = ordered[m];
+            const bool c_rotated =
+               (C->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                agx3_g17g_staged_block(C, true)) ||
+               ((C->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 C->op == AGX_OPCODE_IMAGE_LOAD) &&
+                agx3_g18g_rotated_fetch_block(C, compact_image_banks));
+            if (!c_rotated || !res[m].slot)
+               return false;
+            const uint16_t c_base = (uint16_t)(8u * (res[m].slot - 1));
+            if (c_base < bank_end && bank_base < c_base + 8u)
+               return false;
+            continue;
+         }
+         if (J->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+             J->op != AGX_OPCODE_TEXTURE_LOAD &&
+             J->op != AGX_OPCODE_IMAGE_LOAD)
+            return false;
+      }
       if (J->op == AGX_OPCODE_TEXTURE_SAMPLE) {
          if (!agx3_g17g_staged_block(J, true) || !res[j].slot)
             return false;
@@ -18927,7 +19193,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          AGX3_PACK_FAIL();
       if (ordered[c_idx]->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           ordered[c_idx]->op == AGX_OPCODE_TEXTURE_LOAD ||
-          ordered[c_idx]->op == AGX_OPCODE_IMAGE_LOAD) {
+          ordered[c_idx]->op == AGX_OPCODE_IMAGE_LOAD ||
+          (early_vertex_outputs && ordered[c_idx]->op == AGX_OPCODE_ST_VARY)) {
          const bool own =
             ordered[c_idx]->op == AGX_OPCODE_TEXTURE_SAMPLE &&
             split_sample_staging &&
@@ -18990,15 +19257,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       }
    }
 
-   const struct agx3_slot_entry input_entry = {
-      .token = AGX3_SLOT_CPROG_INPUT_TOKEN, .slot = 6,
-   };
-   if (active_coord_resource != UINT32_MAX ||
-       (resource_count &&
-        !agx3_resource_lower(resources, resource_count, resource_uses,
-                              resource_use_count, sl, count,
-                              AGX3_SLOT_RESOURCE_HALVES, resource_bases, sl)))
-      AGX3_PACK_FAIL();
    /* Structured levels: an if or loop push opens one, pop_exec n closes n
     * and an else switches arms. The arms of a forward if join (agx3_slot_core.h)
     * when the pop closing it closes nothing else: the if keeps results in
@@ -19127,6 +19385,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       }
    }
 
+   /* Lower resource lifetimes after populating structured CF fields so
+    * completion ranking sees joined arms, breaks, and CF drains. */
+   if (active_coord_resource != UINT32_MAX ||
+       (resource_count &&
+        !agx3_resource_lower(resources, resource_count, resource_uses,
+                              resource_use_count, sl, count,
+                              AGX3_SLOT_RESOURCE_HALVES, resource_bases, sl)))
+      AGX3_PACK_FAIL();
+
+   const struct agx3_slot_entry input_entry = {
+      .token = AGX3_SLOT_CPROG_INPUT_TOKEN, .slot = 6,
+   };
    if (!agx3_slot_assign_with_entry(sl, count, nslots, &input_entry,
                                     cprog_imports ? 1 : 0, res)) {
       /* Fall back to draining at every control-flow boundary. */
@@ -19661,7 +19931,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       struct agx3_m5_stage_entry stage_cache[4] = {{0}};
       unsigned stage_cache_active = 0;
       uint64_t stage_cache_halves = 0;
-      uint16_t g18g_fixed_bank_readers = 0;
       const agx_instr *inline_consumer = NULL;
       unsigned inline_consumer_idx = 0;
       uint16_t inline_bank = 0;
@@ -19704,18 +19973,32 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       agx3_grad_copy_override = NULL;
       agx_foreach_instr_in_block(block, I) {
          if (early_uvsw_batch_len) {
-            bool flush_batch = !agx_is_vertex_store(I) ||
-                               early_uvsw_batch_len >= nslots;
+            const bool inline_vary_prod =
+               I->agx3_inline_stage && I->agx3_tex_coord_stage &&
+               I->agx3_tex_coord_start && k + 1 < count &&
+               ordered[k + 1]->op == AGX_OPCODE_ST_VARY &&
+               ordered[k + 1]->agx3_inline_stage;
+            const agx_instr *vary_I = inline_vary_prod ? ordered[k + 1] : I;
+            const unsigned vary_k = inline_vary_prod ? k + 1 : k;
+            bool flush_batch =
+               (!agx_is_vertex_store(I) && !inline_vary_prod) ||
+               early_uvsw_batch_len >= nslots;
             if (!flush_batch) {
                const uint16_t next_slot_bit =
-                  (uint16_t)(1u << (res[k].slot - 1));
+                  (uint16_t)(1u << (res[vary_k].slot - 1));
                const uint16_t next_half =
                   g17p_user_output_protocol
-                     ? agx3_g17p_output_staging_half(I->src[0].value)
+                     ? agx3_g17p_output_staging_half(vary_I->src[0].value)
                      : (uint16_t)(g18g_output_staging_base +
-                                  2 * (res[k].slot - 1));
-               if (res[k].war_mask != 0 ||
-                   (early_uvsw_batch_slots & (res[k].wait_mask | next_slot_bit)))
+                                  2 * (res[vary_k].slot - 1));
+               const uint16_t check_wait =
+                  inline_vary_prod ? (res[k].wait_mask | res[vary_k].wait_mask)
+                                   : res[k].wait_mask;
+               const uint16_t check_war =
+                  inline_vary_prod ? (res[k].war_mask | res[vary_k].war_mask)
+                                   : res[k].war_mask;
+               if (check_war != 0 ||
+                   (early_uvsw_batch_slots & (check_wait | next_slot_bit)))
                   flush_batch = true;
                for (unsigned bi = 0; !flush_batch && bi < early_uvsw_batch_len;
                     ++bi) {
@@ -20756,7 +21039,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         C->lod_mode == AGX_LOD_MODE_AUTO_LOD;
                      const bool c_m5_explicit_3d =
                         (ctx->stage == MESA_SHADER_FRAGMENT ||
-                         ctx->stage == MESA_SHADER_COMPUTE) &&
+                         ctx->stage == MESA_SHADER_COMPUTE ||
+                         ctx->stage == MESA_SHADER_VERTEX) &&
                         !ctx->key->dev.emit_agx3d &&
                         agx3_m5_banked_explicit_3d(C);
                      const bool c_m5_banked_3d =
@@ -20779,18 +21063,25 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      const bool c_m5_banked_2d_grad =
                         m5_pub && !c_vertex_explicit_lod &&
                         agx3_m5_banked_2d_grad(C);
+                     const bool c_level_word = agx3_sample_has_level_word(
+                        enc, ctx->key->dev.emit_agx3d, C);
                      const bool c_relocatable =
                         !g18g_inline && c_slot != 0 &&
                         (c_m5_banked_3d || c_m5_banked_2d_grad ||
-                         c_relocatable_2d_array || C->dim == AGX_DIM_2D) &&
+                         c_relocatable_2d_array || C->dim == AGX_DIM_2D ||
+                         (enc == AGX_ISA_ENCODING_AGX3B &&
+                          C->dim == AGX_DIM_3D &&
+                          ctx->stage == MESA_SHADER_VERTEX &&
+                          ctx->key->g17p_uniform_dma &&
+                          C->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                          !c_level_word &&
+                          C->src[1].type == AGX_INDEX_IMMEDIATE)) &&
                         !C->query_lod && !(C->offset && !C->offset_xyz) &&
                         (c_m5_banked_3d || c_m5_banked_2d_grad ||
                          c_relocatable_2d_array ||
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
                          C->lod_mode == AGX_LOD_MODE_LOD_MIN);
-                     const bool c_level_word = agx3_sample_has_level_word(
-                        enc, ctx->key->dev.emit_agx3d, C);
                      const bool c_staged_scalar =
                         c_level_word ||
                         (C->lod_mode == AGX_LOD_MODE_LOD_MIN &&
@@ -20994,6 +21285,79 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      } else {
                         wait &= (uint16_t)~inline_retired_mask;
                      }
+                  } else if (C->op == AGX_OPCODE_ST_VARY) {
+                     const uint8_t stage_slot = g17p_terminal_outputs
+                        ? g17p_outputs_staged % nslots + 1
+                        : early_vertex_outputs
+                           ? res[c_idx].slot
+                           : (g17p_position_protocol ||
+                              g17p_user_output_protocol)
+                              ? C->src[0].value % nslots + 1 : next_uvs_slot;
+                     const uint16_t staging_half =
+                        g17p_user_output_protocol
+                           ? agx3_g17p_output_staging_half(C->src[0].value)
+                           : (uint16_t)(g18g_output_staging_base +
+                                        2 * (stage_slot - 1));
+                     if (!stage_slot)
+                        AGX3_REFUSE(I);
+                     for (unsigned j = instr_index + 1; j < c_idx; ++j) {
+                        if (res[j].slot == stage_slot)
+                           AGX3_REFUSE(I);
+                     }
+                     const uint16_t staging_bit =
+                        (uint16_t)(1u << (stage_slot - 1));
+                     const uint16_t c_wait =
+                        res[c_idx].wait_mask & outstanding_here;
+                     uint16_t stage_wait;
+                     if (g17p_terminal_outputs) {
+                        stage_wait = g17p_outputs_staged == 0
+                           ? c_wait | outstanding_here
+                           : g17p_outputs_staged % nslots == 0
+                              ? (1u << nslots) - 1 : 0;
+                        if (g17p_outputs_staged > 0)
+                           wait = 0;
+                     } else if (early_vertex_outputs) {
+                        stage_wait = c_wait | (outstanding_here & staging_bit);
+                     } else {
+                        stage_wait = c_wait |
+                           (g17p_user_output_protocol
+                               ? outstanding_here
+                               : outstanding_here & staging_bit);
+                     }
+                     stage_wait |= agx3_staging_conflicts(&staging_banks,
+                                                          staging_half, 2);
+                     const bool fold_inline_wait =
+                        enc == AGX_ISA_ENCODING_AGX3C
+                           ? stage_wait != 0
+                           : (enc == AGX_ISA_ENCODING_AGX3B &&
+                              I->op != AGX_OPCODE_FCMPSEL &&
+                              I->op != AGX_OPCODE_ICMPSEL &&
+                              stage_wait != 0 && !(stage_wait & staging_bit));
+                     if (stage_wait && !fold_inline_wait) {
+                        if (!agx3_retire_slots_noop(emission, enc, stage_wait))
+                           AGX3_REFUSE(I);
+                     }
+                     if (stage_wait) {
+                        outstanding &= (uint16_t)~stage_wait;
+                        agx3_staging_forget(&staging_banks, stage_wait);
+                     }
+                     if (!agx3_staging_hold(&staging_banks, staging_half, 2,
+                                            stage_slot))
+                        AGX3_REFUSE(I);
+                     inline_bank = staging_half;
+                     inline_slot = stage_slot;
+                     inline_span = 2;
+                     inline_consumer = C;
+                     inline_consumer_idx = c_idx;
+                     inline_staged_mask = 0;
+                     inline_retired_mask = stage_wait;
+                     if (fold_inline_wait) {
+                        wait |= stage_wait;
+                        if (loop_depth > 0)
+                           ctx->agx3_loop_folded_staging_waits++;
+                     } else {
+                        wait &= (uint16_t)~inline_retired_mask;
+                     }
                   } else {
                      AGX3_REFUSE(I);
                   }
@@ -21004,13 +21368,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   AGX3_REFUSE(I);
                if (inline_consumer->op == AGX_OPCODE_TEXTURE_SAMPLE ||
                    inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD ||
-                   inline_consumer->op == AGX_OPCODE_IMAGE_LOAD) {
+                   inline_consumer->op == AGX_OPCODE_IMAGE_LOAD ||
+                   inline_consumer->op == AGX_OPCODE_IMAGE_WRITE) {
                   /* When this is the last inline producer before a fully
-                   * inline-staged sample or fetch (no remaining unfused
-                   * staging op to absorb the consumer's wait) and no
-                   * intervening async producer sits before it, fold the
-                   * consumer's already-outstanding wait bits onto this
-                   * producer to avoid an extra wait carrier. */
+                   * inline-staged consumer (no remaining unfused staging op to
+                   * absorb the consumer's wait) and no intervening async
+                   * producer sits before it, fold the consumer's
+                   * already-outstanding wait bits onto this producer to avoid
+                   * an extra wait carrier. */
                   bool last_inline = true;
                   bool async_between = false;
                   for (unsigned j = instr_index + 1; j < inline_consumer_idx;
@@ -21026,14 +21391,31 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   const uint8_t next_mask =
                      inline_staged_mask |
                      (uint8_t)BITFIELD_BIT(I->agx3_tex_coord_component);
+                  const bool c_is_write =
+                     inline_consumer->op == AGX_OPCODE_IMAGE_WRITE;
+                  const bool c_g18g_one =
+                     c_is_write && g18g_inline &&
+                     inline_consumer->format == AGX_FORMAT_I32 &&
+                     inline_consumer->dim == AGX_DIM_2D;
                   const uint8_t full_coord_mask =
-                     inline_consumer->dim == AGX_DIM_3D ? 0x7u : 0x3u;
+                     c_is_write
+                        ? (uint8_t)((c_g18g_one ? 0x1u : 0xfu) |
+                                    (inline_consumer->dim == AGX_DIM_3D ? 0x70u
+                                                                        : 0x30u))
+                        : (inline_consumer->dim == AGX_DIM_3D ? 0x7u : 0x3u);
+                  const bool c_array_wait_stage =
+                     inline_consumer->dim == AGX_DIM_2D_ARRAY &&
+                     (!m5_pub || !agx_chip_m5_layer_operand(ctx->key->dev.chip)) &&
+                     !g18g_inline;
                   const bool c_extra_stage =
-                     inline_consumer->op != AGX_OPCODE_TEXTURE_SAMPLE &&
-                     (inline_consumer->dim == AGX_DIM_2D_ARRAY ||
-                      (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD &&
-                       inline_consumer->lod_mode == AGX_LOD_MODE_LOD_MIN &&
-                       inline_consumer->src[1].type == AGX_INDEX_REGISTER));
+                     c_is_write
+                        ? c_array_wait_stage
+                        : (inline_consumer->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+                           (inline_consumer->dim == AGX_DIM_2D_ARRAY ||
+                            (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD &&
+                             inline_consumer->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                             inline_consumer->src[1].type ==
+                                AGX_INDEX_REGISTER)));
                   const bool can_fold_c_wait =
                      enc == AGX_ISA_ENCODING_AGX3C ||
                      (enc == AGX_ISA_ENCODING_AGX3B &&
@@ -21058,9 +21440,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   }
                }
                if (inline_consumer->op == AGX_OPCODE_IMAGE_WRITE) {
+                  const unsigned comp = I->agx3_tex_coord_component;
                   if (g18g_inline) {
-                     staging_dest =
-                        inline_bank + 2 * (uint16_t)I->agx3_tex_coord_component;
+                     const bool one =
+                        inline_consumer->format == AGX_FORMAT_I32 &&
+                        inline_consumer->dim == AGX_DIM_2D;
+                     const uint16_t x_half = inline_bank + (one ? 2u : 8u);
+                     staging_dest = comp < 4
+                        ? inline_bank + 2 * (uint16_t)comp
+                        : x_half + 2 * (uint16_t)(comp - 4);
                   } else {
                      const bool layer_op =
                         !m5_pub || agx_chip_m5_layer_operand(ctx->key->dev.chip);
@@ -21069,13 +21457,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      const bool three_d =
                         inline_consumer->dim == AGX_DIM_3D ||
                         (!layer_op && inline_consumer->dim == AGX_DIM_2D_ARRAY);
-                     const uint16_t data_dest[4] = {
-                        inline_bank + (three_d ? 8 : 4),
-                        inline_bank + (array || three_d ? 10 : 6),
-                        inline_bank + 12,
-                        inline_bank + 14,
-                     };
-                     staging_dest = data_dest[I->agx3_tex_coord_component];
+                     if (comp >= 4) {
+                        staging_dest = inline_bank + 2 * (uint16_t)(comp - 4);
+                     } else {
+                        const uint16_t data_dest[4] = {
+                           inline_bank + (three_d ? 8 : 4),
+                           inline_bank + (array || three_d ? 10 : 6),
+                           inline_bank + 12,
+                           inline_bank + 14,
+                        };
+                        staging_dest = data_dest[comp];
+                     }
                   }
                } else if (inline_consumer->op == AGX_OPCODE_TEXTURE_LOAD ||
                           inline_consumer->op == AGX_OPCODE_IMAGE_LOAD) {
@@ -21091,13 +21483,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   } else {
                      staging_dest = inline_bank + 2 * (uint16_t)comp;
                   }
+               } else if (inline_consumer->op == AGX_OPCODE_ST_VARY) {
+                  staging_dest = inline_bank;
                } else if (g18g_inline) {
                   staging_dest = agx3_g18g_sample_coord_dest(
                      inline_consumer, inline_slot,
                      I->agx3_tex_coord_component);
                } else {
-                  staging_dest =
-                     inline_bank + 2 * (uint16_t)I->agx3_tex_coord_component;
+                  const unsigned comp = I->agx3_tex_coord_component;
+                  staging_dest = inline_bank + (comp == 3 ? 4u : 2u * comp);
                }
                staging_slot_id = inline_slot;
             } else {
@@ -21200,24 +21594,29 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         .hint = AGX3_ALU_HINT_NONE,
                      };
                   } else if (v.type == AGX_INDEX_UNIFORM) {
-                     if (v.size != AGX_SIZE_32 || v.cache || v.discard ||
-                         v.value >= 512 || (v.value & 1))
+                     if ((v.size != AGX_SIZE_32 && v.size != AGX_SIZE_16) ||
+                         v.cache || v.discard || v.value >= 512 ||
+                         (v.size == AGX_SIZE_32 && (v.value & 1)))
                         AGX3_REFUSE(I);
                      src[s] = (struct agx3_stage_fadd_src){
                         .kind = AGX3_STAGE_FADD_UNIFORM,
                         .value = v.value,
+                        .half = v.size == AGX_SIZE_16,
                         .abs = v.abs,
                         .neg = v.neg,
                         .hint = AGX3_ALU_HINT_NONE,
                      };
                   } else {
-                     agx_index base = v;
-                     base.abs = base.neg = false;
-                     if (!agx3_vary_reg32(base) || (v.cache && v.discard))
+                     if (!agx3_src_is_register(v) ||
+                         (v.size != AGX_SIZE_32 && v.size != AGX_SIZE_16) ||
+                         v.value >= 256 ||
+                         (v.size == AGX_SIZE_32 && (v.value & 1)) ||
+                         (v.cache && v.discard))
                         AGX3_REFUSE(I);
                      src[s] = (struct agx3_stage_fadd_src){
                         .kind = AGX3_STAGE_FADD_REGISTER,
                         .value = v.value,
+                        .half = v.size == AGX_SIZE_16,
                         .abs = v.abs,
                         .neg = v.neg,
                         .hint = agx3_post_ra_hint(v),
@@ -21255,23 +21654,29 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         .value = value.value,
                      };
                   } else if (value.type == AGX_INDEX_UNIFORM) {
-                     if (value.size != AGX_SIZE_32 || value.cache ||
-                         value.discard || value.value >= 512 ||
-                         (value.value & 1))
+                     if ((value.size != AGX_SIZE_32 &&
+                          value.size != AGX_SIZE_16) ||
+                         value.cache || value.discard || value.value >= 512 ||
+                         (value.size == AGX_SIZE_32 && (value.value & 1)))
                         AGX3_REFUSE(I);
                      src[i] = (struct agx3_stage_float_src){
                         .kind = AGX3_STAGE_FMA_UNIFORM,
                         .value = value.value,
+                        .half = value.size == AGX_SIZE_16,
                         .abs = value.abs,
                         .neg = value.neg,
                      };
                   } else if (value.type == AGX_INDEX_REGISTER) {
-                     if (value.size != AGX_SIZE_32 || value.value >= 256 ||
-                         (value.value & 1) || (value.cache && value.discard))
+                     if ((value.size != AGX_SIZE_32 &&
+                          value.size != AGX_SIZE_16) ||
+                         value.value >= 256 ||
+                         (value.size == AGX_SIZE_32 && (value.value & 1)) ||
+                         (value.cache && value.discard))
                         AGX3_REFUSE(I);
                      src[i] = (struct agx3_stage_float_src){
                         .kind = AGX3_STAGE_FMA_REGISTER,
                         .value = value.value,
+                        .half = value.size == AGX_SIZE_16,
                         .abs = value.abs,
                         .neg = value.neg,
                         .live = value.cache,
@@ -21477,91 +21882,120 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
 
          if (agx_is_vertex_store(I)) {
-            /* Use a bounded staging allocation independent of GPR indices.
-             * A still-live general producer sharing the slot must retire
-             * before the staging COPY reuses it. */
-            const uint8_t stage_slot = g17p_terminal_outputs
-               ? g17p_outputs_staged % nslots + 1
-               : early_vertex_outputs
-                  ? slot
-                  : (g17p_position_protocol || g17p_user_output_protocol)
-                     ? I->src[0].value % nslots + 1 : next_uvs_slot;
-            const uint16_t staging_half =
-               g17p_user_output_protocol
-                  ? agx3_g17p_output_staging_half(I->src[0].value)
-                  : (uint16_t)(g18g_output_staging_base +
-                               2 * (stage_slot - 1));
-            const uint16_t staging_bit = 1u << (stage_slot - 1);
+            const bool inline_vary =
+               I->op == AGX_OPCODE_ST_VARY && I->agx3_inline_stage;
+            uint8_t stage_slot;
+            uint16_t staging_half;
+            uint16_t staging_bit;
             uint16_t stage_wait;
-            if (g17p_terminal_outputs) {
-               /* The first batch drains original GPR producers. Each later
-                * batch drains prior UVSWs before recycling their six slots.
-                * Staging addresses remain distinct across both batches. */
-               stage_wait = g17p_outputs_staged == 0 ? wait | outstanding_here :
-                  g17p_outputs_staged % nslots == 0 ? (1u << nslots) - 1 : 0;
-            } else if (early_vertex_outputs) {
-               /* Early nonterminal stores wait only on their own source
-                * producers (wait) and any still-outstanding owner of their
-                * assigned slot, keeping unrelated in-flight loads live. */
-               stage_wait = wait | (outstanding_here & staging_bit);
+            if (inline_vary) {
+               if (inline_consumer != I || inline_staged_mask != 1u ||
+                   !inline_slot)
+                  AGX3_REFUSE(I);
+               stage_slot = inline_slot;
+               staging_half = inline_bank;
+               staging_bit = (uint16_t)(1u << (stage_slot - 1));
+               stage_wait = inline_retired_mask;
+               const uint16_t rem_wait = wait & (uint16_t)~inline_retired_mask;
+               if (rem_wait) {
+                  if (!agx3_retire_slots_noop(emission, enc, rem_wait))
+                     AGX3_REFUSE(I);
+                  outstanding &= (uint16_t)~rem_wait;
+                  agx3_staging_forget(&staging_banks, rem_wait);
+                  stage_wait |= rem_wait;
+               }
+               inline_consumer = NULL;
+               inline_slot = 0;
+               inline_staged_mask = 0;
+               inline_retired_mask = 0;
             } else {
-               stage_wait = wait | (g17p_user_output_protocol ? outstanding_here :
-                                     outstanding_here & staging_bit);
-            }
-            /* UVSW reuses the same staging file as asynchronous image
-             * operations. Retire consumers of these two halves before the
-             * coordinate/data COPY, even if they signal another slot. */
-            agx3_staging_release(&staging_banks, outstanding_here);
-            const uint16_t staging_conflicts =
-               agx3_staging_conflicts(&staging_banks, staging_half, 2);
-            if (staging_conflicts) {
-               if (early_vertex_outputs) {
-                  /* Every AGX3B staging COPY/FMA/MUL/CLR/LDIMM accepts a full
-                   * 6-bit wait mask directly, retiring staging conflicts
-                   * without emitting a band r0 wait carrier. */
-                  stage_wait |= staging_conflicts;
-                  agx3_staging_forget(&staging_banks, staging_conflicts);
+               /* Use a bounded staging allocation independent of GPR indices.
+                * A still-live general producer sharing the slot must retire
+                * before the staging COPY reuses it. */
+               stage_slot = g17p_terminal_outputs
+                  ? g17p_outputs_staged % nslots + 1
+                  : early_vertex_outputs
+                     ? slot
+                     : (g17p_position_protocol || g17p_user_output_protocol)
+                        ? I->src[0].value % nslots + 1 : next_uvs_slot;
+               staging_half =
+                  g17p_user_output_protocol
+                     ? agx3_g17p_output_staging_half(I->src[0].value)
+                     : (uint16_t)(g18g_output_staging_base +
+                                  2 * (stage_slot - 1));
+               staging_bit = (uint16_t)(1u << (stage_slot - 1));
+               if (g17p_terminal_outputs) {
+                  /* The first batch drains original GPR producers. Each later
+                   * batch drains prior UVSWs before recycling their six slots.
+                   * Staging addresses remain distinct across both batches. */
+                  stage_wait = g17p_outputs_staged == 0 ? wait | outstanding_here :
+                     g17p_outputs_staged % nslots == 0 ? (1u << nslots) - 1 : 0;
+               } else if (early_vertex_outputs) {
+                  /* Early nonterminal stores wait only on their own source
+                   * producers (wait) and any still-outstanding owner of their
+                   * assigned slot, keeping unrelated in-flight loads live. */
+                  stage_wait = wait | (outstanding_here & staging_bit);
                } else {
-                  /* The first COPY's own wait retires the conflicts it already
-                   * waits on; only the others need a carrier before it. */
-                  const uint16_t carried =
-                     staging_conflicts & (uint16_t)~stage_wait;
-                  /* The r0 carrier reads and rewrites r0: sound only when r0
-                   * is ready or its producer is in the mask. In M5 vertex
-                   * shaders of texturelodoffset_pcoffset *shadow_vertex the
-                   * position load into r0 was outstanding when the first
-                   * output's COPY needed the sample's operand staging retired,
-                   * and the carrier waited for the sample alone (misplaced
-                   * vertices, intermittently, under concurrent load). Carry the
-                   * conflict on the stored register with this store's producer
-                   * wait, which covers every pending write of it (the COPY
-                   * waits for those producers anyway). */
-                  agx_index carrier = agx_null();
-                  if (enc == AGX_ISA_ENCODING_AGX3C) {
-                     for (unsigned s = 1; s < I->nr_srcs; ++s) {
-                        if (agx3_src_is_register(I->src[s]) &&
-                            !I->src[s].memory && I->src[s].value < 256) {
-                           carrier = I->src[s];
-                           break;
+                  stage_wait = wait | (g17p_user_output_protocol ? outstanding_here :
+                                        outstanding_here & staging_bit);
+               }
+               /* UVSW reuses the same staging file as asynchronous image
+                * operations. Retire consumers of these two halves before the
+                * coordinate/data COPY, even if they signal another slot. */
+               agx3_staging_release(&staging_banks, outstanding_here);
+               const uint16_t staging_conflicts =
+                  agx3_staging_conflicts(&staging_banks, staging_half, 2);
+               if (staging_conflicts) {
+                  if (early_vertex_outputs) {
+                     /* Every AGX3B staging COPY/FMA/MUL/CLR/LDIMM accepts a full
+                      * 6-bit wait mask directly, retiring staging conflicts
+                      * without emitting a band r0 wait carrier. */
+                     stage_wait |= staging_conflicts;
+                     agx3_staging_forget(&staging_banks, staging_conflicts);
+                  } else {
+                     /* The first COPY's own wait retires the conflicts it already
+                      * waits on; only the others need a carrier before it. */
+                     const uint16_t carried =
+                        staging_conflicts & (uint16_t)~stage_wait;
+                     /* The r0 carrier reads and rewrites r0: sound only when r0
+                      * is ready or its producer is in the mask. In M5 vertex
+                      * shaders of texturelodoffset_pcoffset *shadow_vertex the
+                      * position load into r0 was outstanding when the first
+                      * output's COPY needed the sample's operand staging retired,
+                      * and the carrier waited for the sample alone (misplaced
+                      * vertices, intermittently, under concurrent load). Carry the
+                      * conflict on the stored register with this store's producer
+                      * wait, which covers every pending write of it (the COPY
+                      * waits for those producers anyway). */
+                     agx_index carrier = agx_null();
+                     if (enc == AGX_ISA_ENCODING_AGX3C) {
+                        for (unsigned s = 1; s < I->nr_srcs; ++s) {
+                           if (agx3_src_is_register(I->src[s]) &&
+                               !I->src[s].memory && I->src[s].value < 256) {
+                              carrier = I->src[s];
+                              break;
+                           }
                         }
                      }
+                     if (carried &&
+                         !(carrier.type == AGX_INDEX_REGISTER
+                              ? agx3_retire_wait_on(emission, enc, carrier,
+                                                    carried | wait)
+                              : agx3_retire_slots_noop(emission, enc, carried)))
+                        AGX3_REFUSE(I);
+                     outstanding &= (uint16_t)~carried;
+                     agx3_staging_forget(&staging_banks, staging_conflicts);
                   }
-                  if (carried &&
-                      !(carrier.type == AGX_INDEX_REGISTER
-                           ? agx3_retire_wait_on(emission, enc, carrier,
-                                                 carried | wait)
-                           : agx3_retire_slots_noop(emission, enc, carried)))
-                     AGX3_REFUSE(I);
-                  outstanding &= (uint16_t)~carried;
-                  agx3_staging_forget(&staging_banks, staging_conflicts);
                }
             }
             const bool defer_uvsw = g17p_position_protocol ||
                                     g17p_user_output_protocol ||
                                     early_vertex_outputs;
             if (!agx3_emit_uvsw(ctx, emission, enc, I, staging_half, stage_slot,
-                                stage_wait, defer_uvsw))
+                                inline_vary ? 0 : stage_wait, defer_uvsw))
                AGX3_REFUSE(I);
+            if (inline_vary && defer_uvsw)
+               agx3_staging_forget(&staging_banks, staging_bit);
             ctx->agx3_staging_halfs =
                MAX2(ctx->agx3_staging_halfs, staging_half + 2);
             /* For the G18G image-write bank floor
@@ -21602,9 +22036,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * bundle has no intervening IR and uses unique slots per batch;
                 * its original producers were all retired by the first COPY.
                 * Each batch's UVSWs retire its staging reads instead. */
-               if (!g17p_terminal_outputs &&
-                   !agx3_retire_slots_noop(emission, enc, staging_bit))
-                  AGX3_REFUSE(I);
+               if (!g17p_terminal_outputs) {
+                  if (!agx3_retire_slots_noop(emission, enc, staging_bit))
+                     AGX3_REFUSE(I);
+                  if (inline_vary)
+                     outstanding &= (uint16_t)~staging_bit;
+               }
                /* Each batch writes the components it staged: a terminal
                 * bundle in store order, other stores in component order. */
                g17p_output_order[g17p_outputs_staged] = I->src[0].value;
@@ -21914,7 +22351,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   const agx_instr *cand = agx3_m5_next_fetch(
                      enc, block, I,
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
-                     same_op_only);
+                     same_op_only, true, true);
                   if (cand &&
                       agx3_g18g_rotated_fetch_block(
                          cand, g18g_compact_image_banks) &&
@@ -21953,7 +22390,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   next_cached_fetch = agx3_m5_next_fetch(
                      enc, block, I,
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
-                     same_op_only);
+                     same_op_only, false, false);
                }
                fetch_group.keep = next_cached_fetch != NULL;
                fetch_group.reserved_halves = stage_cache_halves;
@@ -22155,8 +22592,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx3_g18g_indirect_gather(I);
             const bool g18g_colour_level_sample = ctx->key->dev.emit_agx3d &&
                (agx3_g18g_colour_sample(I) || agx3_g18g_binding_sample(I));
-            const bool g18g_rotated_binding_sample = ctx->key->dev.emit_agx3d &&
-               agx3_g18g_rotated_binding_sample(I);
             const bool g18g_query_lod_sample = ctx->key->dev.emit_agx3d &&
                I->query_lod;
             if (g18g_gradient_sample && ctx->stage != MESA_SHADER_FRAGMENT &&
@@ -22182,38 +22617,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   }
                }
             }
-            if ((g18g_gradient_sample && !(reuse_xy && reuse_grad)) ||
-                gpu1_fixed_gather ||
-                (g18g_colour_level_sample && !g18g_rotated_binding_sample) ||
-                g18g_query_lod_sample) {
-               const uint16_t live = outstanding_here;
-               const bool fold_fixed_wait =
-                  live != 0 &&
-                  !g18g_query_lod_sample && !I->agx3_tex_coords_staged &&
-                  !agx_texture_resource(I) && I != inline_consumer &&
-                  agx3_sample_first_stage_multi_wait(
-                     enc, true, I, reuse_xy, reuse_grad);
-               if (fold_fixed_wait) {
-                  wait |= live;
-                  if (loop_depth > 0)
-                     ctx->agx3_loop_folded_staging_waits++;
-               } else {
-                  if (live && !agx3_retire_slots_noop(emission, enc, live))
-                     AGX3_REFUSE(I);
-                  wait &= (uint16_t)~live;
-               }
-               outstanding &= (uint16_t)~live;
-               agx3_staging_forget(&staging_banks, live);
-            } else if (g18g_gradient_sample && reuse_xy && reuse_grad &&
-                       slot &&
-                       (g18g_fixed_bank_readers & outstanding_here &
-                        (1u << (slot - 1)))) {
+            uint16_t sample_outstanding = outstanding_here;
+            if (g18g_gradient_sample && reuse_xy && reuse_grad && slot &&
+                (sample_outstanding & (1u << (slot - 1)))) {
                const uint16_t wrapped = (uint16_t)(1u << (slot - 1));
                if (!agx3_retire_slots_noop(emission, enc, wrapped))
                   AGX3_REFUSE(I);
                wait &= (uint16_t)~wrapped;
                outstanding &= (uint16_t)~wrapped;
-               g18g_fixed_bank_readers &= (uint16_t)~wrapped;
+               sample_outstanding &= (uint16_t)~wrapped;
                agx3_staging_forget(&staging_banks, wrapped);
             }
             const bool staged_sample =
@@ -22418,6 +22830,31 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             const bool is_inline_sample = I == inline_consumer;
             if (I->agx3_inline_stage != is_inline_sample)
                AGX3_REFUSE(I);
+            const bool g18g_direct_coord_bank =
+               ctx->key->dev.emit_agx3d && !published && !native_staged_coords &&
+               !agx3_g18g_binding_sample(I) && !I->query_lod &&
+               I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+               !(I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+                 I->src[1].type != AGX_INDEX_IMMEDIATE) &&
+               I->dim == AGX_DIM_2D &&
+               I->lod_mode != AGX_LOD_MODE_LOD_GRAD &&
+               I->lod_mode != AGX_LOD_MODE_LOD_GRAD_MIN &&
+               !I->shadow && !agx3_g17g_staged_block(I, true) &&
+               !gpu1_fixed_gather &&
+               I->src[0].type == AGX_INDEX_REGISTER && I->src[0].value <= 60;
+            const bool g18g_direct_only =
+               g18g_direct_coord_bank && !staged_scalar &&
+               !staged_sample_offset;
+            const unsigned g18g_hold_span =
+               !ctx->key->dev.emit_agx3d ? sample_span
+               : agx3_g17g_staged_block(I, true) ? 8u
+               : g18g_direct_only ? 4u
+               : g18g_direct_coord_bank
+                  ? MAX2((unsigned)sample_span, (unsigned)I->src[0].value + 4u)
+               : g18g_gradient_sample
+                  ? MAX2(vertex_explicit_lod ? 26u : 18u,
+                         I->dim == AGX_DIM_3D ? 24u : (I->shadow ? 22u : 18u))
+               : sample_span;
             uint16_t bank_base = is_inline_sample ? inline_bank
                                  : published ? resource_bases[published_resource]
                                              : 0;
@@ -22447,10 +22884,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * still consumed by a fetch (and vice versa). */
                agx3_staging_release(&staging_banks, outstanding_here);
                uint16_t staging_wait = 0;
-               const unsigned g18g_hold_span =
-                  (ctx->key->dev.emit_agx3d && agx3_g17g_staged_block(I, true))
-                     ? 8u
-                     : sample_span;
                if (reuse_xy) {
                   assert((relocatable_coordinates ||
                           ctx->key->dev.emit_agx3d ||
@@ -22467,10 +22900,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   }
                } else if (ctx->key->dev.emit_agx3d) {
                   bank_base =
-                     agx3_g17g_staged_block(I, true) ? (uint16_t)(8u * (slot - 1)) : 0;
+                     agx3_g17g_staged_block(I, true) ? (uint16_t)(8u * (slot - 1))
+                     : g18g_direct_only ? I->src[0].value
+                                        : 0;
                   staging_wait = agx3_staging_conflicts(&staging_banks,
                                                         bank_base,
                                                         g18g_hold_span);
+                  if (slot && (sample_outstanding & (1u << (slot - 1))))
+                     staging_wait |= (uint16_t)(1u << (slot - 1));
                } else if (relocatable_coordinates) {
                   assert(staged_sample);
                   const unsigned alignment =
@@ -22489,7 +22926,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                }
 
                if (reuse_xy &&
-                   (I->dim == AGX_DIM_2D_ARRAY ||
+                   (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D ||
                     (I->dim == AGX_DIM_2D &&
                      (I->lod_mode != AGX_LOD_MODE_LOD_GRAD || reuse_grad)))) {
                   /* A full-bank hit lets SMP carry a single wait directly. */
@@ -22499,12 +22936,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      AGX3_REFUSE(I);
                } else if (staged_sample) {
                   const uint16_t combined = wait | staging_wait;
+                  const uint16_t slot_bit =
+                     slot ? (uint16_t)(1u << (slot - 1)) : 0;
                   const bool multi_wait_ok =
                      agx3_sample_first_stage_multi_wait(
                         enc, ctx->key->dev.emit_agx3d, I, reuse_xy, reuse_grad);
                   const bool can_fold_wait =
                      combined != 0 &&
                      (!(combined & (combined - 1)) || multi_wait_ok) &&
+                     (!(combined & slot_bit) || multi_wait_ok) &&
                      !native_staged_coords &&
                      I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY &&
                      (!reuse_xy ||
@@ -22524,11 +22964,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         AGX3_REFUSE(I);
                      wait = 0;
                   }
-               } else if (!agx3_retire_slots_noop(emission, enc, staging_wait)) {
-                  AGX3_REFUSE(I);
+               } else if (staging_wait) {
+                  if (!agx3_retire_slots_noop(emission, enc, staging_wait))
+                     AGX3_REFUSE(I);
+                  wait &= (uint16_t)~staging_wait;
                }
                if (staging_wait) {
                   outstanding &= (uint16_t)~staging_wait;
+                  sample_outstanding &= (uint16_t)~staging_wait;
                   if (slot)
                      outstanding |= (uint16_t)(1u << (slot - 1));
                   agx3_staging_forget(&staging_banks, staging_wait);
@@ -22579,9 +23022,24 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                              (enc == AGX_ISA_ENCODING_AGX3B ||
                               enc == AGX_ISA_ENCODING_AGX3C)) {
                      next_sample = agx3_m5_next_array_sample(
-                        enc, block, I, allow_interleaved);
+                        enc, block, I, allow_interleaved,
+                        ctx->key->dev.emit_agx3d);
                      if (ctx->key->dev.emit_agx3d && next_sample &&
                          (!agx3_g17g_staged_block(next_sample, true) ||
+                          !agx3_g18g_bank_free_until(
+                             ordered, res, count, instr_index, next_sample,
+                             bank_base, cache_span, g18g_compact_image_banks)))
+                        next_sample = NULL;
+                  } else if (g18g_block_cache && I->dim == AGX_DIM_3D) {
+                     next_sample = agx3_m5_next_3d_sample(
+                        enc, block, I, allow_interleaved, true);
+                     if (next_sample &&
+                         (!agx3_g17g_staged_block(next_sample, true) ||
+                          next_sample->shadow ||
+                          (I->memory_is_packed &&
+                           !agx3_g18g_packed_lod_reg(I)) ||
+                          (next_sample->memory_is_packed &&
+                           !agx3_g18g_packed_lod_reg(next_sample)) ||
                           !agx3_g18g_bank_free_until(
                              ordered, res, count, instr_index, next_sample,
                              bank_base, cache_span, g18g_compact_image_banks)))
@@ -22593,7 +23051,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         enc == AGX_ISA_ENCODING_AGX3B ||
                            enc == AGX_ISA_ENCODING_AGX3C,
                         enc == AGX_ISA_ENCODING_AGX3B ||
-                           ctx->key->dev.emit_agx3d);
+                           ctx->key->dev.emit_agx3d,
+                        ctx->key->dev.emit_agx3d);
                      if (ctx->key->dev.emit_agx3d && next_sample &&
                          (!agx3_g17g_staged_block(next_sample, true) ||
                           next_sample->shadow ||
@@ -22702,7 +23161,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (!is_inline_sample && !reuse_xy && enc == AGX_ISA_ENCODING_AGX3C &&
                 ctx->key->dev.emit_agx3d &&
                 agx3_g17g_staged_block(I, ctx->key->dev.emit_agx3d) &&
-                (outstanding_here & (1u << (slot - 1))) &&
+                (sample_outstanding & (1u << (slot - 1))) &&
                 !(sample_wait & (1u << (slot - 1)))) {
                if (sample_multi_wait_ok)
                   sample_wait |= (uint16_t)(1u << (slot - 1));
@@ -22768,23 +23227,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                inline_staged_mask = 0;
                inline_retired_mask = 0;
             }
-            /* Keep this fixed sampler block owned until its consumer has
-             * retired, so later samples, fetches or image writes cannot
-             * republish any of its operands. */
-            if (g18g_gradient_sample && keep_sample_xy) {
-               g18g_fixed_bank_readers |= (uint16_t)(1u << (slot - 1));
-            } else if (g18g_gradient_sample || gpu1_fixed_gather ||
-                (g18g_colour_level_sample && !g18g_rotated_binding_sample) ||
-                g18g_query_lod_sample) {
-               const uint16_t live =
-                  (uint16_t)((1u << (slot - 1)) |
-                             (g18g_fixed_bank_readers & outstanding));
-               g18g_fixed_bank_readers = 0;
-               if (!agx3_retire_slots_noop(emission, enc, live))
-                  AGX3_REFUSE(I);
-               outstanding &= (uint16_t)~live;
-               r0_issued &= (uint16_t)~live;
-            }
             if (open_pixel) {
                ctx->agx3_colour_link.entry_emitted = true;
                ctx->agx3_colour_link.entry_offset -= initial_size;
@@ -22825,11 +23267,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             g18g_read_staging_end =
                MAX2(g18g_read_staging_end, sample_staging_end);
             if ((enc == AGX_ISA_ENCODING_AGX3B ||
-                 (enc == AGX_ISA_ENCODING_AGX3C &&
-                  (!ctx->key->dev.emit_agx3d ||
-                   agx3_g17g_staged_block(I, true)))) && slot) {
+                 enc == AGX_ISA_ENCODING_AGX3C) && slot) {
                const unsigned hold_span =
-                  ctx->key->dev.emit_agx3d ? 8u : sample_span;
+                  ctx->key->dev.emit_agx3d && !published
+                     ? g18g_hold_span
+                     : sample_span;
                agx3_staging_release(&staging_banks, outstanding);
                if (!agx3_staging_hold(&staging_banks, bank_base,
                                       hold_span, slot))
@@ -24759,7 +25201,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * k_fence_twice, k_tgbar_tex, k_atf_tg, k_atf_dev), and on no
              * unrelated producer (k_fence_ld). G18G keeps j873's texture
              * barrier, which retires everything outstanding. */
-            const bool direct_wait = agx3_scoped_barrier_folds_wait(enc, I->imm);
+            const bool direct_wait = agx3_scoped_barrier_folds_wait(
+               enc, ctx->key->dev.emit_agx3d, I->imm);
             const bool m5_texture = agx3_m5_texture_barrier(enc, I->imm);
             const uint16_t image_wait =
                ctx->key->dev.emit_agx3d ? 0 :
@@ -24770,7 +25213,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                wait | image_wait |
                ((device || fence || rendezvous || g18g_texture_barrier)
                    ? outstanding_here : 0);
-            if (!agx3_emit_scoped_barrier(emission, enc, I, retire))
+            if (!agx3_emit_scoped_barrier(emission, enc,
+                                          ctx->key->dev.emit_agx3d, I, retire))
                AGX3_REFUSE(I);
             const uint16_t completed =
                retire | (texture_wait && !m5_texture &&
@@ -25212,12 +25656,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
               (agx3_plain_immediate(I->src[1]) && I->src[1].value == 0)) &&
              agx3_plain_immediate(I->src[2]) && I->src[2].value == 0 &&
              !I->src[2].neg) {
-            uint8_t lo[AGX3_STAGE_MAX_LENGTH], hi[AGX3_STAGE_MAX_LENGTH];
+            uint8_t lo[AGX3_ALU_MAX_LENGTH], hi[AGX3_STAGE_MAX_LENGTH];
             uint8_t lo_len = 0, hi_len = 0;
             const bool wide = I->dest[0].size == AGX_SIZE_64;
-            if ((wait && !agx3_retire_slots_noop(emission, enc, wait)) ||
-                !agx3_clr(enc, I->dest[0].value, false, I->dest[0].cache, lo,
-                          &lo_len) ||
+            const bool lo_ok =
+               wait
+                  ? agx3_alu_m5_ldimm(I->dest[0].value, false,
+                                      I->dest[0].cache, 0, wait, lo, &lo_len)
+                  : agx3_clr(enc, I->dest[0].value, false, I->dest[0].cache, lo,
+                             &lo_len);
+            if (!lo_ok ||
                 (wide && !agx3_clr(enc, I->dest[0].value + 2, false,
                                    I->dest[0].cache, hi, &hi_len)) ||
                 !agx3_append(emission, lo, lo_len) ||
@@ -25420,11 +25868,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              !I->fcmpsel_minifloat_select &&
              (agx3_vary_reg32(I->dest[0]) || agx3_half_reg(I->dest[0])) &&
              agx_channels(I->dest[0]) == 1 &&
-             (((agx3_vary_reg32(I->src[0]) || agx3_half_reg(I->src[0])) &&
-               (agx3_vary_reg32(I->src[1]) || agx3_half_reg(I->src[1]) ||
+             (((agx3_mod_src_ok(I->src[0]) || agx3_half_reg(I->src[0])) &&
+               (agx3_mod_src_ok(I->src[1]) || agx3_half_reg(I->src[1]) ||
                 (I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value <= 255))) ||
               (I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value <= 255 &&
-               (agx3_vary_reg32(I->src[1]) || agx3_half_reg(I->src[1])))) &&
+               (agx3_mod_src_ok(I->src[1]) || agx3_half_reg(I->src[1])))) &&
              ((I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value <= UINT8_MAX) ||
               (agx3_half_reg(I->dest[0]) && agx3_half_reg(I->src[2]))) &&
              ((I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value <= UINT8_MAX) ||
@@ -25446,8 +25894,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (reverse)
                condition = agx3_fcond_reverse(condition);
             for (unsigned j = 0; j < 4; ++j) {
-               if (I->src[j].abs || I->src[j].neg || I->src[j].memory ||
-                   agx_channels(I->src[j]) != 1 ||
+               const bool forbid_mod =
+                  j >= 2 || I->src[j].type == AGX_INDEX_IMMEDIATE;
+               if ((forbid_mod && (I->src[j].abs || I->src[j].neg)) ||
+                   I->src[j].memory || agx_channels(I->src[j]) != 1 ||
                    (I->src[j].cache && I->src[j].discard))
                   AGX3_REFUSE(I);
             }
@@ -25455,8 +25905,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                .dest = I->dest[0].value, .dest_cache = I->dest[0].cache,
                .cmp0 = cmp[0].value, .cmp1 = cmp[1].value,
                .cmp0_16 = cmp[0].size == AGX_SIZE_16,
+               .cmp0_abs = cmp[0].abs, .cmp0_neg = cmp[0].neg,
                .cmp1_16 = cmp[1].type != AGX_INDEX_IMMEDIATE &&
                           cmp[1].size == AGX_SIZE_16,
+               .cmp1_abs = cmp[1].abs, .cmp1_neg = cmp[1].neg,
                .cmp1_immediate = cmp[1].type == AGX_INDEX_IMMEDIATE,
                .cmp0_hint = agx3_post_ra_hint(cmp[0]),
                .cmp1_hint = agx3_post_ra_hint(cmp[1]),
@@ -26090,7 +26542,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
             /* The float comparand goes first: exchange a leading immediate or
              * half with a 32-bit register, reversing the relation. */
-            if (agx3_vary_reg32(c1) &&
+            if (agx3_mod_src_ok(c1) &&
                 (c0.type == AGX_INDEX_IMMEDIATE || agx3_half_reg(c0))) {
                const agx_index t = c0;
                c0 = c1;
@@ -26099,7 +26551,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
             const bool cmp1_imm = agx3_plain_immediate(c1) && !c1.abs &&
                                   !c1.neg && c1.value <= 255;
-            const bool cmp1_16 = agx3_half_reg(c1) && !c1.abs && !c1.neg;
+            const bool cmp1_16 = agx3_half_reg(c1);
             const agx_index t = I->src[swap ? 3 : 2];
             const agx_index f = I->src[swap ? 2 : 3];
             const bool t_imm = agx3_plain_immediate(t) && !t.abs && !t.neg &&
@@ -26115,14 +26567,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             bool plain = true;
             for (unsigned i = 0; i < 4; ++i)
                plain &= !I->src[i].kill && !I->src[i].memory &&
+                        agx_channels(I->src[i]) == 1 &&
                         !(I->src[i].cache && I->src[i].discard);
             /* The native half-result form can select a half register and
              * an integer literal, in either order, while comparing float
              * with half. The comparison's half may be odd and cached. */
             const bool mine =
-               plain && agx3_vary_reg32(c0) &&
+               plain && agx3_mod_src_ok(c0) &&
                (dest_16 || !(I->dest[0].value & 1)) &&
-               (agx3_vary_reg32(c1) || cmp1_imm || cmp1_16) &&
+               (agx3_mod_src_ok(c1) || cmp1_imm || cmp1_16) &&
                (t_imm || t_reg) && (f_imm || f_reg) &&
                agx3_fcond_witnessed_select(condition) &&
                (dest_16 ? cmp1_16 && (t_imm || f_imm)
@@ -26135,9 +26588,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   .dest = I->dest[0].value,
                   .dest_cache = I->dest[0].cache,
                   .cmp0 = c0.value,
+                  .cmp0_abs = c0.abs,
+                  .cmp0_neg = c0.neg,
                   .cmp0_hint = agx3_post_ra_hint(c0),
                   .cmp1_immediate = cmp1_imm,
                   .cmp1 = c1.value,
+                  .cmp1_abs = c1.abs,
+                  .cmp1_neg = c1.neg,
                   .cmp1_hint =
                      cmp1_imm ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(c1),
                   .cmp1_16 = cmp1_16,
@@ -26307,11 +26764,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              agx3_vary_reg32(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
-             ((agx3_vary_reg32(I->src[0]) &&
-               (agx3_vary_reg32(I->src[1]) ||
+             ((agx3_mod_src_ok(I->src[0]) &&
+               (agx3_mod_src_ok(I->src[1]) ||
                 I->src[1].type == AGX_INDEX_IMMEDIATE)) ||
               (I->src[0].type == AGX_INDEX_IMMEDIATE &&
-               agx3_vary_reg32(I->src[1]))) &&
+               agx3_mod_src_ok(I->src[1]))) &&
              (agx3_vary_reg32(I->src[2]) || agx3_src_is_zero_imm(I->src[2])) &&
              (agx3_vary_reg32(I->src[3]) || agx3_src_is_zero_imm(I->src[3])) &&
              !(I->src[2].type == AGX_INDEX_IMMEDIATE &&
@@ -26332,7 +26789,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                condition = agx3_fcond_reverse(condition);
             const agx_index sel[2] = {I->src[swap ? 3 : 2], I->src[swap ? 2 : 3]};
             bool invalid = !agx3_fcond_witnessed_select(condition) ||
-                           cmp1.value > UINT8_MAX;
+                           cmp1.value > UINT8_MAX ||
+                           (cmp1.type == AGX_INDEX_IMMEDIATE &&
+                            (cmp1.abs || cmp1.neg));
             for (unsigned i = 0; i < 4; ++i)
                invalid |= I->src[i].kill || I->src[i].memory ||
                           agx_channels(I->src[i]) != 1 ||
@@ -26344,9 +26803,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                .dest = I->dest[0].value,
                .dest_cache = I->dest[0].cache,
                .cmp0 = cmp0.value,
+               .cmp0_abs = cmp0.abs,
+               .cmp0_neg = cmp0.neg,
                .cmp0_hint = agx3_post_ra_hint(cmp0),
                .cmp1_immediate = cmp1.type == AGX_INDEX_IMMEDIATE,
                .cmp1 = cmp1.value,
+               .cmp1_abs = cmp1.abs,
+               .cmp1_neg = cmp1.neg,
                .cmp1_hint = cmp1.type == AGX_INDEX_IMMEDIATE
                                ? AGX3_ALU_HINT_NONE
                                : agx3_post_ra_hint(cmp1),
@@ -26533,8 +26996,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory && agx_channels(I->dest[0])==1 &&
              (I->dest[0].size==AGX_SIZE_16 || I->dest[0].size==AGX_SIZE_32) &&
              ((agx3_mod_src_ok(I->src[0]) && agx3_mod_src_ok(I->src[1])) ||
-              (agx3_vary_reg32(I->src[0]) && agx3_src_is_zero_imm(I->src[1])) ||
-              (agx3_src_is_zero_imm(I->src[0]) && agx3_vary_reg32(I->src[1]))) &&
+              ((enc == AGX_ISA_ENCODING_AGX3C ? agx3_mod_src_ok(I->src[0])
+                                              : agx3_vary_reg32(I->src[0])) &&
+               agx3_src_is_zero_imm(I->src[1])) ||
+              (agx3_src_is_zero_imm(I->src[0]) &&
+               (enc == AGX_ISA_ENCODING_AGX3C ? agx3_mod_src_ok(I->src[1])
+                                              : agx3_vary_reg32(I->src[1])))) &&
              (agx3_src_is_register(I->src[2]) ||
               agx3_src_is_register(I->src[3]) ||
               /* G17G's fseli16 also selects two integer bytes, e.g. the
@@ -28482,7 +28949,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_HMUL &&
-             I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
+             I->nr_dests == 1 && I->nr_srcs == 2 &&
+             (!I->saturate || enc == AGX_ISA_ENCODING_AGX3C) &&
              ((agx3_src_is_register(I->src[0]) &&
                I->src[1].type == AGX_INDEX_IMMEDIATE) ||
               (I->src[0].type == AGX_INDEX_IMMEDIATE &&
@@ -28496,13 +28964,25 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (!agx3_src_is_register(dst) || dst.memory ||
                 dst.size != AGX_SIZE_16 || agx_channels(dst) != 1 ||
                 src.memory || src.size != AGX_SIZE_16 ||
-                agx_channels(src) != 1 || src.abs || src.neg || src.kill ||
-                (src.cache && src.discard) || imm.memory || imm.abs ||
-                imm.neg ||
-                !agx3_alu_hmul_minifloat(
-                   enc, dst.value, src.value, imm.value,
-                   agx3_post_ra_hint(src), dst.cache, wait, bytes, &len) ||
-                !agx3_append(emission, bytes, len))
+                agx_channels(src) != 1 || src.kill ||
+                (src.cache && src.discard) || imm.memory ||
+                imm.value > UINT8_MAX ||
+                (enc == AGX_ISA_ENCODING_AGX3B &&
+                 (src.abs || src.neg || imm.abs || imm.neg)))
+               AGX3_REFUSE(I);
+            uint8_t val = imm.value;
+            if (imm.abs)
+               val &= 0x7f;
+            if (imm.neg ^ src.neg)
+               val ^= 0x80;
+            const bool encoded = enc == AGX_ISA_ENCODING_AGX3C
+               ? agx3_alu_hmul_minifloat_mod_m5(
+                    dst.value, src.value, val, src.abs, false, I->saturate,
+                    agx3_post_ra_hint(src), dst.cache, wait, bytes, &len)
+               : agx3_alu_hmul_minifloat(
+                    enc, dst.value, src.value, val,
+                    agx3_post_ra_hint(src), dst.cache, wait, bytes, &len);
+            if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
          }
@@ -28568,7 +29048,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          /* A saturating half multiply is the same instruction with G17P's
           * f14 set, which moves it to the two-byte-longer ep2 point, e.g.
-          * clamp(texture(tex, uv) * vcolor, 0.0, 1.0) -> fmul.sat on halves. */
+          * clamp(texture(tex, uv) * vcolor, 0.0, 1.0) -> fmul.sat on halves.
+          * AGX3C (M5 and G18G) encodes all .abs/.neg/.saturate combinations
+          * natively on f16mul. */
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_HMUL && I->nr_dests == 1 && I->nr_srcs == 2) {
             uint16_t src[2]; enum agx3_alu_hint hints[2];
@@ -28579,16 +29061,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             for (unsigned i=0;i<2;i++) {
                agx_index x=I->src[i];
                if (!agx3_src_is_register(x) || x.memory || x.size != AGX_SIZE_16 ||
-                   agx_channels(x) != 1 || x.neg || x.kill ||
+                   agx_channels(x) != 1 ||
+                   (x.neg && enc != AGX_ISA_ENCODING_AGX3C) || x.kill ||
                    (x.cache && x.discard))
                   AGX3_REFUSE(I);
                src[i]=x.value; hints[i]=agx3_post_ra_hint(x);
             }
             uint8_t bytes[AGX3_ALU_MAX_LENGTH],len;
             const bool src_abs[2] = {I->src[0].abs, I->src[1].abs};
+            const bool src_neg[2] = {I->src[0].neg, I->src[1].neg};
             /* An absolute source selects ep3, which also carries f14, so a
              * saturate folded onto |a| * b keeps that form. */
-            bool encoded = (src_abs[0] || src_abs[1])
+            bool encoded = enc == AGX_ISA_ENCODING_AGX3C
+               ? agx3_alu_hmul_mod_m5(dst.value, src, hints, src_abs, src_neg,
+                                      dst.cache, I->saturate, wait, bytes, &len)
+               : (src_abs[0] || src_abs[1])
                ? agx3_alu_hmul_abs(enc, dst.value, src, hints, src_abs,
                                    I->saturate, dst.cache, wait, bytes, &len)
                : I->saturate
@@ -28598,12 +29085,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                     bytes,&len);
 
             /* The compact multiply does not cover every pair of odd half
-             * registers.  The grounded three-source FMA does, and an exact
-             * multiply is the fused product plus negative zero: it preserves
-             * both the product rounding and signed zero.  Use this only when
-             * the ordinary non-saturating instruction cannot encode the
-             * assigned registers. */
-            if (!encoded && !I->saturate && !src_abs[0] && !src_abs[1]) {
+             * registers on AGX3B. The grounded three-source FMA does, and an
+             * exact multiply is the fused product plus negative zero: it
+             * preserves both the product rounding and signed zero. */
+            if (!encoded && enc == AGX_ISA_ENCODING_AGX3B && !I->saturate &&
+                !src_abs[0] && !src_abs[1]) {
                encoded = agx3_alu_hfma_addend_minifloat(
                   enc, dst.value, src, UINT8_C(0x80), hints, dst.cache,
                   wait, bytes, &len);
@@ -28616,30 +29102,36 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          if (enc == AGX_ISA_ENCODING_AGX3C && I->op == AGX_OPCODE_HADD &&
              I->nr_dests == 1 && I->nr_srcs == 2 &&
-             !(I->saturate && ctx->key->dev.emit_agx3d) &&
-             agx3_half_reg(I->dest[0]) && agx_channels(I->dest[0]) == 1) {
+             agx3_half_reg(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
+             (I->src[0].type == AGX_INDEX_IMMEDIATE ||
+              I->src[1].type == AGX_INDEX_IMMEDIATE)) {
             const bool swap = I->src[0].type == AGX_INDEX_IMMEDIATE;
             const agx_index src = I->src[swap ? 1 : 0], imm = I->src[swap ? 0 : 1];
-            /* The only witnessed saturating form is the fsat lowering, an
-             * add of minifloat negative zero to a plain source. G18G uses
-             * the native short form below. */
-            if (agx3_half_reg(src) && agx_channels(src) == 1 && !src.abs &&
-                !src.kill && !(src.cache && src.discard) &&
-                imm.type == AGX_INDEX_IMMEDIATE && imm.value <= UINT8_MAX &&
-                !imm.abs && !imm.neg && !imm.memory &&
-                (!I->saturate || (!src.neg && imm.value == UINT8_C(0x80)))) {
-               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-               if (!agx3_alu_hadd_minifloat(enc, I->dest[0].value, src.value,
-                      imm.value, src.neg, I->saturate,
-                      agx3_post_ra_hint(src), I->dest[0].cache, wait, bytes,
-                      &len) ||
-                   !agx3_append(emission, bytes, len))
-                  AGX3_REFUSE(I);
-               continue;
-            }
+            if (!agx3_half_reg(src) || agx_channels(src) != 1 || src.kill ||
+                (src.cache && src.discard) ||
+                imm.type != AGX_INDEX_IMMEDIATE || imm.value > UINT8_MAX ||
+                imm.memory)
+               AGX3_REFUSE(I);
+            uint8_t val = imm.value;
+            if (imm.abs)
+               val &= 0x7f;
+            if (imm.neg)
+               val ^= 0x80;
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+            const bool encoded = val == UINT8_C(0x80)
+               ? agx3_alu_half_add_negzero_m5(
+                    I->dest[0].value, src.value, src.abs, src.neg, I->saturate,
+                    agx3_post_ra_hint(src), I->dest[0].cache, wait, bytes, &len)
+               : agx3_alu_hadd_minifloat_mod_m5(
+                    I->dest[0].value, src.value, val, src.abs, src.neg,
+                    I->saturate, agx3_post_ra_hint(src), I->dest[0].cache, wait,
+                    bytes, &len);
+            if (!encoded || !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
+            continue;
          }
 
-         if ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d) &&
+         if (enc == AGX_ISA_ENCODING_AGX3B &&
              I->op == AGX_OPCODE_HADD &&
              I->nr_dests == 1 && I->nr_srcs == 2 && I->saturate &&
              I->src[1].type == AGX_INDEX_IMMEDIATE) {
@@ -28658,33 +29150,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 !agx3_alu_hadd_saturate_negzero(
                    enc, dst.value, src.value, agx3_post_ra_hint(src),
                    dst.cache, wait, bytes, &len) ||
-                !agx3_append(emission, bytes, len))
-               AGX3_REFUSE(I);
-            continue;
-         }
-
-         /* G18G: a half register plus a minifloat in either operand. */
-         if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
-             I->op == AGX_OPCODE_HADD &&
-             I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
-             (I->src[0].type == AGX_INDEX_IMMEDIATE ||
-              I->src[1].type == AGX_INDEX_IMMEDIATE)) {
-            const unsigned immediate = I->src[0].type == AGX_INDEX_IMMEDIATE ? 0 : 1;
-            const agx_index dst = I->dest[0];
-            const agx_index src = I->src[1 - immediate];
-            const agx_index imm = I->src[immediate];
-            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-            if (!agx3_src_is_register(dst) || dst.memory ||
-                dst.size != AGX_SIZE_16 || agx_channels(dst) != 1 ||
-                !agx3_src_is_register(src) || src.memory ||
-                src.size != AGX_SIZE_16 || agx_channels(src) != 1 || src.abs ||
-                src.kill || (src.cache && src.discard) ||
-                imm.memory || imm.abs || imm.neg || imm.kill || imm.cache ||
-                imm.discard || imm.size != AGX_SIZE_16 ||
-                agx_channels(imm) != 1 ||
-                !agx3_alu_hadd_minifloat(enc, dst.value, src.value, imm.value, src.neg,
-                                       false, agx3_post_ra_hint(src), dst.cache, wait,
-                                       bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
@@ -28719,7 +29184,6 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->nr_dests == 1 && I->nr_srcs == 2) {
             uint16_t src[2];
             enum agx3_alu_hint hints[2];
-            unsigned neg_mask = 0;
             agx_index dst = I->dest[0];
             if (!agx3_src_is_register(dst) || dst.memory ||
                 dst.size != AGX_SIZE_16 || agx_channels(dst) != 1)
@@ -28728,34 +29192,23 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx_index x = I->src[i];
                if (!agx3_src_is_register(x) || x.memory ||
                    x.size != AGX_SIZE_16 || agx_channels(x) != 1 ||
-                   (x.abs && (enc != AGX_ISA_ENCODING_AGX3C ||
-                              ctx->key->dev.emit_agx3d)) ||
-                   (x.neg && (enc != AGX_ISA_ENCODING_AGX3C ||
-                              (I->saturate && !ctx->key->dev.emit_agx3d))) ||
+                   (x.abs && enc != AGX_ISA_ENCODING_AGX3C) ||
+                   (x.neg && enc != AGX_ISA_ENCODING_AGX3C) ||
                    x.kill || (x.cache && x.discard))
                   AGX3_REFUSE(I);
                src[i] = x.value;
                hints[i] = agx3_post_ra_hint(x);
-               neg_mask |= x.neg << i;
             }
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
             const bool src_neg[] = {I->src[0].neg, I->src[1].neg};
             const bool src_abs[] = {I->src[0].abs, I->src[1].abs};
-            const bool encoded =
-               ctx->key->dev.emit_agx3d && neg_mask
-               ? agx3_alu_hadd_neg(enc, dst.value, src, hints,
-                                   neg_mask, I->saturate, dst.cache,
-                                   wait, bytes, &len)
-               : enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d
+            const bool encoded = enc == AGX_ISA_ENCODING_AGX3C
                ? agx3_alu_hadd_mod_m5(dst.value, src, hints, src_abs, src_neg,
-                                       dst.cache, I->saturate, wait, bytes, &len)
-               : !I->saturate && (src_neg[0] || src_neg[1])
-               ? agx3_alu_hadd_signed(enc, dst.value, src, hints, src_neg,
-                                       dst.cache, wait, bytes, &len)
+                                      dst.cache, I->saturate, wait, bytes, &len)
                : I->saturate ? agx3_alu_hadd_saturate(enc, dst.value, src, hints,
-                                                    dst.cache, wait, bytes, &len)
-                           : agx3_alu_hadd(enc, dst.value, src, hints,
-                                           dst.cache, wait, bytes, &len);
+                                                      dst.cache, wait, bytes, &len)
+                             : agx3_alu_hadd(enc, dst.value, src, hints,
+                                             dst.cache, wait, bytes, &len);
             if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
@@ -28765,80 +29218,146 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->op == AGX_OPCODE_HFMA &&
              I->nr_dests == 1 && I->nr_srcs == 3 &&
              (!I->saturate || enc == AGX_ISA_ENCODING_AGX3C)) {
+            const agx_index dst = I->dest[0];
+            if (!agx3_src_is_register(dst) || dst.memory ||
+                dst.size != AGX_SIZE_16 || agx_channels(dst) != 1)
+               AGX3_REFUSE(I);
+
+            const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+            const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
             const bool immediate_addend =
                I->src[2].type == AGX_INDEX_IMMEDIATE;
-            if (immediate_addend) {
-               if (I->saturate)
+
+            if (enc == AGX_ISA_ENCODING_AGX3C && (imm0 || imm1)) {
+               if (imm0 && imm1)
                   AGX3_REFUSE(I);
-               const agx_index dst = I->dest[0];
+               const agx_index reg = I->src[imm0 ? 1 : 0];
+               const agx_index mul = I->src[imm0 ? 0 : 1];
+               if (!agx3_src_is_register(reg) || reg.memory ||
+                   reg.size != AGX_SIZE_16 || agx_channels(reg) != 1 ||
+                   reg.kill || (reg.cache && reg.discard) ||
+                   mul.memory || mul.value > UINT8_MAX)
+                  AGX3_REFUSE(I);
+               uint8_t mul_val = mul.value;
+               if (mul.abs)
+                  mul_val &= 0x7f;
+               if (mul.neg ^ reg.neg)
+                  mul_val ^= 0x80;
+
+               uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+               bool encoded = false;
+               if (immediate_addend) {
+                  const agx_index add = I->src[2];
+                  if (add.memory || add.value > UINT8_MAX)
+                     AGX3_REFUSE(I);
+                  uint8_t add_val = add.value;
+                  if (add.abs)
+                     add_val &= 0x7f;
+                  if (add.neg)
+                     add_val ^= 0x80;
+                  encoded = agx3_alu_hfma_immediates_mod_m5(
+                     dst.value, reg.value, mul_val, add_val, reg.abs,
+                     I->saturate, agx3_post_ra_hint(reg), dst.cache, wait,
+                     bytes, &len);
+               } else {
+                  const agx_index add = I->src[2];
+                  if (!agx3_src_is_register(add) || add.memory ||
+                      add.size != AGX_SIZE_16 || agx_channels(add) != 1 ||
+                      add.kill || (add.cache && add.discard))
+                     AGX3_REFUSE(I);
+                  encoded = agx3_alu_hfma_mul_minifloat_mod_m5(
+                     dst.value, reg.value, mul_val, add.value, reg.abs,
+                     add.abs, add.neg, I->saturate, agx3_post_ra_hint(reg),
+                     agx3_post_ra_hint(add), dst.cache, wait, bytes, &len);
+               }
+               if (!encoded || !agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+               continue;
+            }
+
+            if (immediate_addend) {
                const agx_index addend = I->src[2];
                uint16_t src[2];
                enum agx3_alu_hint hints[2];
 
-               if (!agx3_src_is_register(dst) || dst.memory ||
-                   dst.size != AGX_SIZE_16 || agx_channels(dst) != 1 ||
-                   addend.memory || addend.abs || addend.neg || addend.kill ||
-                   addend.cache || addend.discard ||
-                   addend.size != AGX_SIZE_16 || agx_channels(addend) != 1 ||
-                   addend.value > UINT8_MAX)
+               if (addend.memory || addend.value > UINT8_MAX ||
+                   (enc == AGX_ISA_ENCODING_AGX3B &&
+                    (I->saturate || addend.abs || addend.neg || addend.kill ||
+                     addend.cache || addend.discard ||
+                     addend.size != AGX_SIZE_16 || agx_channels(addend) != 1)))
                   AGX3_REFUSE(I);
 
                for (unsigned i = 0; i < 2; ++i) {
                   const agx_index x = I->src[i];
                   if (!agx3_src_is_register(x) || x.memory ||
-                      x.size != AGX_SIZE_16 || agx_channels(x) != 1 || x.abs ||
-                      x.neg || x.kill || (x.cache && x.discard))
+                      x.size != AGX_SIZE_16 || agx_channels(x) != 1 ||
+                      x.kill || (x.cache && x.discard) ||
+                      (enc == AGX_ISA_ENCODING_AGX3B && (x.abs || x.neg)))
                      AGX3_REFUSE(I);
                   src[i] = x.value;
                   hints[i] = agx3_post_ra_hint(x);
                }
 
+               uint8_t add_val = addend.value;
+               if (addend.abs)
+                  add_val &= 0x7f;
+               if (addend.neg)
+                  add_val ^= 0x80;
+               const bool src_abs[2] = {I->src[0].abs, I->src[1].abs};
+               const bool src_neg[2] = {I->src[0].neg, I->src[1].neg};
                uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-               if (!agx3_alu_hfma_addend_minifloat(
-                      enc, dst.value, src, addend.value, hints, dst.cache,
-                      wait, bytes, &len) ||
-                   !agx3_append(emission, bytes, len))
+               const bool encoded = enc == AGX_ISA_ENCODING_AGX3C
+                  ? agx3_alu_hfma_addend_minifloat_mod_m5(
+                       dst.value, src, add_val, hints, src_abs, src_neg,
+                       I->saturate, dst.cache, wait, bytes, &len)
+                  : agx3_alu_hfma_addend_minifloat(
+                       enc, dst.value, src, add_val, hints, dst.cache,
+                       wait, bytes, &len);
+               if (!encoded || !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
                continue;
             }
 
             uint16_t src[3];
             enum agx3_alu_hint hints[3];
-            agx_index dst = I->dest[0];
-            if (!agx3_src_is_register(dst) || dst.memory ||
-                dst.size != AGX_SIZE_16 || agx_channels(dst) != 1)
-               AGX3_REFUSE(I);
             for (unsigned i = 0; i < 3; ++i) {
                agx_index x = I->src[i];
                if (!agx3_src_is_register(x) || x.memory ||
-                   x.size != AGX_SIZE_16 || agx_channels(x) != 1 || x.abs ||
-                   x.kill ||
+                   x.size != AGX_SIZE_16 || agx_channels(x) != 1 ||
+                   (x.abs && enc != AGX_ISA_ENCODING_AGX3C) || x.kill ||
                    (x.cache && x.discard))
                   AGX3_REFUSE(I);
                src[i] = x.value;
                hints[i] = agx3_post_ra_hint(x);
             }
-            const bool product_neg = I->src[0].neg != I->src[1].neg;
-            if (product_neg && I->src[0].neg) {
-               const uint16_t swap_src = src[0];
-               src[0] = src[1];
-               src[1] = swap_src;
-               const enum agx3_alu_hint swap_hint = hints[0];
-               hints[0] = hints[1];
-               hints[1] = swap_hint;
-            }
-
-            /* Carry one producer in ep3's selector or several producers in
-             * the extended endpoint's independent wait mask. */
 
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-            const bool encoded = I->saturate
-               ? agx3_alu_hfma_saturate_m5(dst.value, src, hints, product_neg,
-                                          I->src[2].neg, dst.cache, wait, bytes, &len)
-               : agx3_alu_hfma(enc, dst.value, src, hints, product_neg,
-                               I->src[2].neg, dst.cache, wait, bytes, &len);
-            if (!encoded ||
-                !agx3_append(emission, bytes, len))
+            bool encoded;
+            if (enc == AGX_ISA_ENCODING_AGX3C) {
+               const bool src_abs[3] = {
+                  I->src[0].abs, I->src[1].abs, I->src[2].abs,
+               };
+               const bool src_neg[3] = {
+                  I->src[0].neg, I->src[1].neg, I->src[2].neg,
+               };
+               encoded = agx3_alu_hfma_mod_m5(dst.value, src, hints, src_abs,
+                                              src_neg, dst.cache, I->saturate,
+                                              wait, bytes, &len);
+            } else {
+               const bool product_neg = I->src[0].neg != I->src[1].neg;
+               if (product_neg && I->src[0].neg) {
+                  const uint16_t swap_src = src[0];
+                  src[0] = src[1];
+                  src[1] = swap_src;
+                  const enum agx3_alu_hint swap_hint = hints[0];
+                  hints[0] = hints[1];
+                  hints[1] = swap_hint;
+               }
+               encoded = agx3_alu_hfma(enc, dst.value, src, hints, product_neg,
+                                       I->src[2].neg, dst.cache, wait, bytes,
+                                       &len);
+            }
+            if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
          }
@@ -29391,7 +29910,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   I->dest[0].cache, reg.neg, I->saturate,
                   agx3_post_ra_hint(reg), wait, bytes, &len);
             } else if (enc == AGX_ISA_ENCODING_AGX3C &&
-                       ctx->key->dev.emit_agx3d && (wait & ~0x3fu) &&
+                       ctx->key->dev.emit_agx3d &&
+                       ((wait & ~0x3fu) || (wait & (wait - 1))) &&
                        !I->saturate && !reg.kill &&
                        I->dest[0].size == AGX_SIZE_32 &&
                        !(I->dest[0].value & 1) && I->dest[0].value < 256) {
@@ -30149,7 +30669,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], len = 0;
                bool encoded = agx3_alu_float_reg(enc, op, I->dest[0].value, src,
                                                  hints, wait, bytes, &len);
-               if (!encoded && wait != 0 && !agx_is_agx3d(&ctx->key->dev)) {
+               if (!encoded && wait != 0) {
                   /* When the compact float composer cannot carry this wait mask
                    * or lifetime combination, try the full runtime float encoder
                    * (which supports full 256-half registers, exact per-source

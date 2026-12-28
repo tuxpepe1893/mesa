@@ -2000,6 +2000,12 @@ struct hk_linked_shader {
     * application fragment shader does not (hk_fs_key_uses_root()). */
    bool g17p_prolog_uses_root;
 
+   /* The fragment program loads dynamic blend constants directly from
+    * draw.blend_constant via the root pointer instead of an Ioto uniform
+    * range, so launch range builders must omit HK_IOTO_RANGE_SOURCE_BLEND_CONST
+    * and never bypass root upload for blend-constant updates. */
+   bool g17p_blend_const_from_root;
+
    /* The fragment program is an inline-blend program on the API shader's
     * layout that reads uniforms the API shader's compile does not record as
     * read (hk_g17p_inline_blend_reads_recorded()), so the API shader's

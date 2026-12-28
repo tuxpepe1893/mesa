@@ -667,7 +667,7 @@ typedef struct {
     * two scalar producers and their consuming sample here; the packer assigns
     * their shared scoreboard slot after physical register allocation. */
    bool agx3_tex_coord_stage : 1;
-   uint8_t agx3_tex_coord_component : 2;
+   uint8_t agx3_tex_coord_component : 3;
    bool agx3_tex_coord_start : 1;
    bool agx3_tex_coords_staged : 1;
    bool agx3_inline_stage : 1;
@@ -1061,6 +1061,13 @@ typedef struct {
  * pre-hoist RA demand already exceeds the cap rather than hoisting up to
  * orig_demand inside the peak block. */
 #define AGX_HOIST_RA_CAP_SUBPEAK_ONLY (1u << 30)
+/* Modifier bit for an explicit numeric m5_hoist_ra_cap: hoist narrow
+ * (<= 4-half) loads and texture reads before wide (> 4-half) vector loads,
+ * and strictly enforce the explicit cap on wide loads without falling back
+ * to orig_demand. */
+#define AGX_HOIST_RA_CAP_NARROW_FIRST (1u << 29)
+#define AGX_HOIST_RA_CAP_FLAGS \
+   (AGX_HOIST_RA_CAP_SUBPEAK_ONLY | AGX_HOIST_RA_CAP_NARROW_FIRST)
    unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
@@ -1074,7 +1081,12 @@ typedef struct {
 
    /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
     * register halves, e.g. current occupancy tier ceiling minus 4) for
-    * spill-free dense sampled compute non-loop blocks (0 disables the trial). */
+    * dense sampled compute and graphics non-loop blocks (0 disables the trial).
+    * AGX_DENSE_CAP_SUBPEAK enables trial-gated sub-peak overlap recovery for
+    * high-pressure and spilling AGX3 (AGX3B, AGX3C, AGX3D) fragment and compute
+    * shaders without altering trial[0] or standard unflagged dense-sample trials. */
+#define AGX_DENSE_CAP_SUBPEAK (1u << 30)
+#define AGX_DENSE_CAP_AGX3B_SUBPEAK AGX_DENSE_CAP_SUBPEAK
    unsigned m5_dense_sample_cap;
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1834,17 +1846,26 @@ bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch(enum agx_isa_encoding enc,
                                     const agx_block *block,
                                     const agx_instr *fetch, bool allow_samples,
-                                    bool same_op_only);
+                                    bool same_op_only,
+                                    bool allow_3d_and_reg_lod,
+                                    bool allow_inline);
 const agx_instr *agx3_m5_next_array_sample(enum agx_isa_encoding enc,
                                            const agx_block *block,
                                            const agx_instr *sample,
-                                           bool allow_interleaved);
+                                           bool allow_interleaved,
+                                           bool allow_inline);
+const agx_instr *agx3_m5_next_3d_sample(enum agx_isa_encoding enc,
+                                        const agx_block *block,
+                                        const agx_instr *sample,
+                                        bool allow_interleaved,
+                                        bool allow_inline);
 const agx_instr *agx3_m5_next_sample_xy(enum agx_isa_encoding enc,
                                         const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
                                         bool allow_packed_level,
-                                        bool allow_unpacked_level);
+                                        bool allow_unpacked_level,
+                                        bool allow_inline);
 bool agx3_m5_banked_2d_grad(const agx_instr *I);
 bool agx3_m5_banked_explicit_3d(const agx_instr *I);
 const agx_instr *agx3_m5_next_grad_sample(enum agx_isa_encoding enc,
@@ -1953,6 +1974,8 @@ struct agx_sample_overlap_stats {
 void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
 bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
+bool agx3_cs_spill_dense_sched_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
 /* Highest occupancy step inside AGX3B's 192-half register file (also matching
  * the 2D_MS_ARRAY cap in RA). */

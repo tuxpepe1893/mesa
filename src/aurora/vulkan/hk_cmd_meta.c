@@ -531,7 +531,6 @@ hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
 
 enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_SPARSE_BUFFER_COPY = VK_META_OBJECT_KEY_DRIVER_OFFSET,
-   HK_META_OBJECT_KEY_SPARSE_BUFFER_FILL,
    HK_META_OBJECT_KEY_BLOCK_COPY,
    HK_META_OBJECT_KEY_G17P_MIP,
    HK_META_OBJECT_KEY_G17P_BLOCK_MIP,
@@ -551,52 +550,21 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_AGX3_GEN10_COPY_IMAGE,
 };
 
-enum hk_meta_sparse_buffer_copy_flags {
-   HK_META_SPARSE_BUFFER_COPY_SRC = BITFIELD_BIT(0),
-   HK_META_SPARSE_BUFFER_COPY_DST = BITFIELD_BIT(1),
-};
-
 struct hk_meta_sparse_buffer_copy_key {
    enum hk_meta_object_key_type key_type;
    uint32_t chunk_size;
-   uint32_t flags;
 };
-static_assert(sizeof(struct hk_meta_sparse_buffer_copy_key) == 12,
-              "sparse buffer copy key must have no padding");
 
 struct hk_meta_sparse_buffer_copy_info {
    uint64_t src_addr;
-   uint64_t dst_addr;
-   uint64_t src_map_addr;
-   uint64_t src_resource_base;
-   uint64_t dst_map_addr;
-   uint64_t dst_resource_base;
-   uint32_t size;
-   uint32_t src_page_count;
-   uint32_t dst_page_count;
-   uint32_t pad;
-};
-static_assert(sizeof(struct hk_meta_sparse_buffer_copy_info) == 64,
-              "sparse buffer copy push data must be tightly packed");
-
-struct hk_meta_sparse_buffer_fill_key {
-   enum hk_meta_object_key_type key_type;
-   uint32_t chunk_size;
-};
-static_assert(sizeof(struct hk_meta_sparse_buffer_fill_key) == 8,
-              "sparse buffer fill key must have no padding");
-
-struct hk_meta_sparse_buffer_fill_info {
    uint64_t dst_addr;
    uint64_t map_addr;
    uint64_t resource_base;
    uint32_t size;
    uint32_t page_count;
-   uint32_t data;
-   uint32_t pad;
 };
-static_assert(sizeof(struct hk_meta_sparse_buffer_fill_info) == 40,
-              "sparse buffer fill push data must be tightly packed");
+static_assert(sizeof(struct hk_meta_sparse_buffer_copy_info) == 40,
+              "sparse buffer copy push data must be tightly packed");
 
 static nir_def *
 hk_load_sparse_buffer_copy_info(nir_builder *b, unsigned bit_size,
@@ -669,46 +637,22 @@ build_sparse_buffer_copy_shader(const struct hk_device *dev,
       &b, 64, offsetof(struct hk_meta_sparse_buffer_copy_info, src_addr));
    nir_def *dst_addr = hk_load_sparse_buffer_copy_info(
       &b, 64, offsetof(struct hk_meta_sparse_buffer_copy_info, dst_addr));
-   nir_def *dst_access_addr = nir_iadd(&b, dst_addr, offset);
+   nir_def *map_addr = hk_load_sparse_buffer_copy_info(
+      &b, 64, offsetof(struct hk_meta_sparse_buffer_copy_info, map_addr));
+   nir_def *resource_base = hk_load_sparse_buffer_copy_info(
+      &b, 64, offsetof(struct hk_meta_sparse_buffer_copy_info, resource_base));
+   nir_def *page_count = hk_load_sparse_buffer_copy_info(
+      &b, 32, offsetof(struct hk_meta_sparse_buffer_copy_info, page_count));
 
-   if (key->flags & HK_META_SPARSE_BUFFER_COPY_DST) {
-      nir_def *dst_map_addr = hk_load_sparse_buffer_copy_info(
-         &b, 64,
-         offsetof(struct hk_meta_sparse_buffer_copy_info, dst_map_addr));
-      nir_def *dst_resource_base = hk_load_sparse_buffer_copy_info(
-         &b, 64,
-         offsetof(struct hk_meta_sparse_buffer_copy_info, dst_resource_base));
-      nir_def *dst_page_count = hk_load_sparse_buffer_copy_info(
-         &b, 32,
-         offsetof(struct hk_meta_sparse_buffer_copy_info, dst_page_count));
-      nir_def *dst_resident = hk_build_sparse_buffer_page_resident(
-         &b, dst_access_addr, dst_map_addr, dst_resource_base, dst_page_count);
-      nir_push_if(&b, dst_resident);
-   }
-
-   nir_def *load_addr = nir_iadd(&b, src_addr, offset);
-   if (key->flags & HK_META_SPARSE_BUFFER_COPY_SRC) {
-      nir_def *src_map_addr = hk_load_sparse_buffer_copy_info(
-         &b, 64,
-         offsetof(struct hk_meta_sparse_buffer_copy_info, src_map_addr));
-      nir_def *src_resource_base = hk_load_sparse_buffer_copy_info(
-         &b, 64,
-         offsetof(struct hk_meta_sparse_buffer_copy_info, src_resource_base));
-      nir_def *src_page_count = hk_load_sparse_buffer_copy_info(
-         &b, 32,
-         offsetof(struct hk_meta_sparse_buffer_copy_info, src_page_count));
-      nir_def *src_resident = hk_build_sparse_buffer_page_resident(
-         &b, load_addr, src_map_addr, src_resource_base, src_page_count);
-      load_addr = nir_bcsel(&b, src_resident, load_addr,
-                            nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
-   }
-
+   nir_def *src_access_addr = nir_iadd(&b, src_addr, offset);
+   nir_def *src_resident = hk_build_sparse_buffer_page_resident(
+      &b, src_access_addr, map_addr, resource_base, page_count);
+   nir_def *load_addr = nir_bcsel(&b, src_resident, src_access_addr,
+                                  nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
    nir_def *data = nir_load_global(&b, components, bit_size, load_addr,
                                    .align_mul = bit_size / 8);
-   nir_store_global(&b, data, dst_access_addr, .align_mul = key->chunk_size);
-
-   if (key->flags & HK_META_SPARSE_BUFFER_COPY_DST)
-      nir_pop_if(&b, NULL);
+   nir_store_global(&b, data, nir_iadd(&b, dst_addr, offset),
+                    .align_mul = key->chunk_size);
 
    nir_pop_if(&b, NULL);
    return b.shader;
@@ -760,31 +704,24 @@ get_sparse_buffer_copy_pipeline(struct hk_device *dev,
 
 static void
 hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
-                           struct hk_buffer *src_buffer,
-                           struct hk_buffer *dst_buffer, uint64_t src_addr,
+                           struct hk_buffer *src_buffer, uint64_t src_addr,
                            uint64_t dst_addr, VkDeviceSize size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool src_sparse = src_buffer && src_buffer->sparse_map;
-   const bool dst_sparse = dst_buffer && dst_buffer->sparse_map;
-   assert(agx_chip_agx3_path(dev->dev.chip) && (src_sparse || dst_sparse));
+   assert(agx_chip_agx3_path(dev->dev.chip) && src_buffer->sparse_map);
 
    if (!size)
       return;
 
-   /* Resident accesses use the primary VA, nonresident reads substitute the
-    * fixed zero page, and nonresident stores are skipped so unmapped pages do
-    * not leave dirty cache lines behind on soft-fault chips. Read the live
-    * maps in the copy shader so a sparse bind submitted after command-buffer
-    * recording still affects this copy. */
+   /* Resident reads use the primary VA and nonresident reads substitute the
+    * fixed zero page. Read the live map in the copy shader so a sparse bind
+    * submitted after command-buffer recording still affects this copy. */
    uint64_t align = src_addr | dst_addr | size;
    assert(align != 0);
 
    const struct hk_meta_sparse_buffer_copy_key key = {
       .key_type = HK_META_OBJECT_KEY_SPARSE_BUFFER_COPY,
       .chunk_size = 1u << MIN2(4, ffsll(align) - 1),
-      .flags = (src_sparse ? HK_META_SPARSE_BUFFER_COPY_SRC : 0) |
-               (dst_sparse ? HK_META_SPARSE_BUFFER_COPY_DST : 0),
    };
    VkPipelineLayout layout;
    VkPipeline pipeline;
@@ -807,23 +744,17 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
    disp->CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                          pipeline);
 
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    while (size) {
       const struct hk_meta_sparse_buffer_copy_info args = {
          .src_addr = src_addr,
          .dst_addr = dst_addr,
-         .src_map_addr =
-            src_sparse ? hk_buffer_sparse_map_addr(src_buffer) +
-                            sizeof(struct hk_sparse_buffer_map_header)
-                       : 0,
-         .src_resource_base = src_sparse ? src_buffer->va->addr : 0,
-         .dst_map_addr =
-            dst_sparse ? hk_buffer_sparse_map_addr(dst_buffer) +
-                            sizeof(struct hk_sparse_buffer_map_header)
-                       : 0,
-         .dst_resource_base = dst_sparse ? dst_buffer->va->addr : 0,
+         .map_addr = hk_buffer_sparse_map_addr(src_buffer) +
+                     sizeof(struct hk_sparse_buffer_map_header),
+         .resource_base = src_buffer->va->addr,
          .size = MIN2(size, max_dispatch_size),
-         .src_page_count = src_sparse ? src_buffer->sparse_map_entries : 0,
-         .dst_page_count = dst_sparse ? dst_buffer->sparse_map_entries : 0,
+         .page_count = src_buffer->sparse_map_entries,
       };
       const uint32_t workgroups =
          DIV_ROUND_UP(args.size, bytes_per_workgroup);
@@ -837,159 +768,7 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
       dst_addr += args.size;
       size -= args.size;
    }
-}
-
-static nir_shader *
-build_sparse_buffer_fill_shader(const struct hk_device *dev,
-                                const struct hk_meta_sparse_buffer_fill_key *key)
-{
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, NULL, "hk-meta-sparse-buffer-fill");
-
-   b.shader->info.workgroup_size[0] =
-      vk_meta_buffer_access_wg_size(&dev->meta, key->chunk_size);
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
-
-   assert(key->chunk_size >= 4 && key->chunk_size <= 16 &&
-          util_is_power_of_two_nonzero(key->chunk_size));
-   const uint32_t components = key->chunk_size / 4;
-
-   nir_def *global_id = nir_load_global_invocation_id(&b, 32);
-   nir_def *offset32 =
-      nir_imul_imm(&b, nir_channel(&b, global_id, 0), key->chunk_size);
-   nir_def *size = hk_load_sparse_buffer_copy_info(
-      &b, 32, offsetof(struct hk_meta_sparse_buffer_fill_info, size));
-
-   nir_push_if(&b, nir_ult(&b, offset32, size));
-
-   nir_def *offset = nir_u2u64(&b, offset32);
-   nir_def *dst_addr = hk_load_sparse_buffer_copy_info(
-      &b, 64, offsetof(struct hk_meta_sparse_buffer_fill_info, dst_addr));
-   nir_def *map_addr = hk_load_sparse_buffer_copy_info(
-      &b, 64, offsetof(struct hk_meta_sparse_buffer_fill_info, map_addr));
-   nir_def *resource_base = hk_load_sparse_buffer_copy_info(
-      &b, 64, offsetof(struct hk_meta_sparse_buffer_fill_info, resource_base));
-   nir_def *page_count = hk_load_sparse_buffer_copy_info(
-      &b, 32, offsetof(struct hk_meta_sparse_buffer_fill_info, page_count));
-   nir_def *data = hk_load_sparse_buffer_copy_info(
-      &b, 32, offsetof(struct hk_meta_sparse_buffer_fill_info, data));
-
-   nir_def *dst_access_addr = nir_iadd(&b, dst_addr, offset);
-   nir_def *resident = hk_build_sparse_buffer_page_resident(
-      &b, dst_access_addr, map_addr, resource_base, page_count);
-   nir_push_if(&b, resident);
-   nir_store_global(&b, nir_replicate(&b, data, components), dst_access_addr,
-                    .align_mul = key->chunk_size);
-   nir_pop_if(&b, NULL);
-
-   nir_pop_if(&b, NULL);
-   return b.shader;
-}
-
-static VkResult
-get_sparse_buffer_fill_pipeline(struct hk_device *dev,
-                                const struct hk_meta_sparse_buffer_fill_key *key,
-                                VkPipelineLayout *layout_out,
-                                VkPipeline *pipeline_out)
-{
-   const VkPushConstantRange push_range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .offset = 0,
-      .size = sizeof(struct hk_meta_sparse_buffer_fill_info),
-   };
-   VkResult result = vk_meta_get_pipeline_layout(
-      &dev->vk, &dev->meta, NULL, &push_range, key, sizeof(*key), layout_out);
-   if (unlikely(result != VK_SUCCESS))
-      return result;
-
-   VkPipeline cached =
-      vk_meta_lookup_pipeline(&dev->meta, key, sizeof(*key));
-   if (cached != VK_NULL_HANDLE) {
-      *pipeline_out = cached;
-      return VK_SUCCESS;
-   }
-
-   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = build_sparse_buffer_fill_shader(dev, key),
-   };
-   const VkComputePipelineCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .pNext = &nir_info,
-         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .pName = "main",
-      },
-      .layout = *layout_out,
-   };
-
-   result = vk_meta_create_compute_pipeline(
-      &dev->vk, &dev->meta, &info, key, sizeof(*key), pipeline_out);
-   ralloc_free(nir_info.nir);
-   return result;
-}
-
-static void
-hk_sparse_buffer_fill(struct hk_cmd_buffer *cmd, struct hk_buffer *dst_buffer,
-                      uint64_t dst_addr, VkDeviceSize size, uint32_t data)
-{
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   assert(agx_chip_agx3_path(dev->dev.chip) && dst_buffer->sparse_map);
-
-   if (!size)
-      return;
-
-   uint64_t align = dst_addr | size;
-   assert((align & 3) == 0 && align != 0);
-
-   const struct hk_meta_sparse_buffer_fill_key key = {
-      .key_type = HK_META_OBJECT_KEY_SPARSE_BUFFER_FILL,
-      .chunk_size = 1u << MIN2(4, ffsll(align) - 1),
-   };
-   VkPipelineLayout layout;
-   VkPipeline pipeline;
-   VkResult result =
-      get_sparse_buffer_fill_pipeline(dev, &key, &layout, &pipeline);
-   if (unlikely(result != VK_SUCCESS)) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
-
-   const struct vk_physical_device *pdev = dev->vk.physical;
-   const uint32_t workgroup_size =
-      vk_meta_buffer_access_wg_size(&dev->meta, key.chunk_size);
-   const uint32_t bytes_per_workgroup = workgroup_size * key.chunk_size;
-   const uint32_t max_dispatch_size =
-      pdev->properties.maxComputeWorkGroupCount[0] * bytes_per_workgroup;
-   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
-   VkCommandBuffer command_buffer = vk_command_buffer_to_handle(&cmd->vk);
-
-   disp->CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                         pipeline);
-
-   while (size) {
-      const struct hk_meta_sparse_buffer_fill_info args = {
-         .dst_addr = dst_addr,
-         .map_addr = hk_buffer_sparse_map_addr(dst_buffer) +
-                     sizeof(struct hk_sparse_buffer_map_header),
-         .resource_base = dst_buffer->va->addr,
-         .size = MIN2(size, max_dispatch_size),
-         .page_count = dst_buffer->sparse_map_entries,
-         .data = data,
-      };
-      const uint32_t workgroups =
-         DIV_ROUND_UP(args.size, bytes_per_workgroup);
-
-      disp->CmdPushConstants(command_buffer, layout,
-                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args),
-                             &args);
-      disp->CmdDispatch(command_buffer, workgroups, 1, 1);
-
-      dst_addr += args.size;
-      size -= args.size;
-   }
+   cmd->state.xfer_global_store_recording = was_global_store;
 }
 
 #define BINDING_OUTPUT 0
@@ -7263,9 +7042,9 @@ hk_xfer_copybuffer2_range(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (src_buffer->sparse_map || dst_buffer->sparse_map) {
+   if (src_buffer->sparse_map) {
       hk_copy_batch_flush(cmd, batch);
-      hk_g17p_sparse_buffer_copy(cmd, src_buffer, dst_buffer, src, dst, size);
+      hk_g17p_sparse_buffer_copy(cmd, src_buffer, src, dst, size);
       return;
    }
 
@@ -7294,9 +7073,9 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
 
    if (agx_chip_agx3_path(dev->dev.chip) ||
        (agx_chip_is_agx2(dev->dev.chip) && !src_buffer->sparse_map &&
-        !dst_buffer->sparse_map && info->regionCount > 1)) {
+        info->regionCount > 1)) {
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
-      if (!src_buffer->sparse_map && !dst_buffer->sparse_map)
+      if (!src_buffer->sparse_map)
          cmd->state.xfer_upload_recording = true;
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -8187,6 +7966,7 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
    }
 }
 
@@ -8528,6 +8308,7 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
    }
 
    if (pending.crossed_barrier) {
@@ -8770,6 +8551,7 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
        cmd->current_cs.cs->has_unflushed_xfer_write) {
       cmd->current_cs.cs->has_unflushed_tiled_upload = true;
       cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
    }
 }
 
@@ -12181,7 +11963,10 @@ hk_m5_r11_b2i_region_conflicts(struct hk_cmd_buffer *cmd,
                                const VkCopyBufferToImageInfo2 *info,
                                uint32_t r)
 {
-   if (hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write)
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
+       (hk_cdm_opt_img_alias_active(dev) &&
+        (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)))
       return true;
 
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
@@ -12325,9 +12110,13 @@ hk_m5_r11_prepare_compressed_dst_rect(struct hk_cmd_buffer *cmd,
 
    const bool all_tiles_covered = op_count == 1 && ops[0].reset_only;
    const enum agx_barrier inter_barrier = hk_meta_overlap_barrier(dev);
+   const bool opt_img_sparse_overlap =
+      src_dst_may_overlap ||
+      (hk_cdm_opt_img_alias_active(dev) &&
+       (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT));
    const enum agx_barrier final_barrier =
       hk_meta_r11_decompress_barrier(cmd, all_tiles_covered,
-                                     src_dst_may_overlap);
+                                     opt_img_sparse_overlap);
    const uint64_t dst_base = hk_image_base_address(dst, 0);
 
    for (unsigned i = 0; i < op_count; ++i) {
@@ -12778,9 +12567,14 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
             : vk_image_subresource_layer_count(&dst->vk,
                                                &region->dstSubresource);
 
+      const bool opt_img_sparse_conflict =
+         hk_cdm_opt_img_alias_active(dev) &&
+         ((src->vk.create_flags | dst->vk.create_flags) &
+          VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
       if (r > 0) {
          bool conflict = hk_cmd_alias_scope(cmd) ||
                          cmd->state.sparse_ro_xfer_write ||
+                         opt_img_sparse_conflict ||
                          cross_image_va_overlap;
          for (uint32_t j = 0; j < r && !conflict; ++j) {
             const VkImageCopy2 *prev = &info->pRegions[j];
@@ -12824,7 +12618,8 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       const bool same_mem = src_base == dst_base && src_level == dst_level;
       const bool src_dst_may_overlap =
          same_mem || hk_cmd_alias_scope(cmd) ||
-         cmd->state.sparse_ro_xfer_write || cross_image_va_overlap;
+         cmd->state.sparse_ro_xfer_write || opt_img_sparse_conflict ||
+         cross_image_va_overlap;
 
       if (dst_layout->compressed &&
           ail_is_level_logically_compressed(dst_layout, dst_level)) {
@@ -14522,53 +14317,40 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
          vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
       const bool was_one_address = cmd->state.xfer_one_address_recording;
-      if (!buffer->sparse_map)
-         cmd->state.xfer_upload_recording = true;
+      cmd->state.xfer_upload_recording = true;
       cmd->state.xfer_one_address_recording = hk_buffer_has_one_address(buffer);
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       if (size)
          hk_meta_reserve_compute_attachment(cmd, address, size);
 
-      if (buffer->sparse_map) {
-         if (size > 16 && (address & 15) == 0 && (size & 15) != 0) {
-            const VkDeviceSize tail = size & 15;
-            hk_sparse_buffer_fill(cmd, buffer, address, size - tail, data);
-            hk_sparse_buffer_fill(cmd, buffer, address + size - tail, tail,
-                                  data);
-         } else if (size) {
-            hk_sparse_buffer_fill(cmd, buffer, address, size, data);
-         }
-      } else {
-         /* Keep the PBE and generic stores on separate cache lines. Leave
-          * complete texels in one dispatch. For 4-byte stores, count the
-          * full request towards the threshold. The 8-byte fallback is faster
-          * near the crossover, so require a full threshold of aligned data.
-          */
-         VkDeviceSize head = 0, bulk = size;
-         VkDeviceSize minimum = HK_G17P_FILL_PBE_MIN_SIZE;
-         if (size >= minimum && ((address | size) & 15) &&
-             !(address & 3) && address && size <= UINT64_MAX - address) {
-            head = align64(address, AIL_CACHELINE) - address;
-            bulk = (size - head) & ~(VkDeviceSize)(AIL_CACHELINE - 1);
-            if ((address | size) & 4)
-               minimum = AIL_CACHELINE;
-         }
+      /* Keep the PBE and generic stores on separate cache lines. Leave
+       * complete texels in one dispatch. For 4-byte stores, count the full
+       * request towards the threshold. The 8-byte fallback is faster near the
+       * crossover, so require a full threshold of aligned data.
+       */
+      VkDeviceSize head = 0, bulk = size;
+      VkDeviceSize minimum = HK_G17P_FILL_PBE_MIN_SIZE;
+      if (size >= minimum && ((address | size) & 15) && !(address & 3) &&
+          address && size <= UINT64_MAX - address) {
+         head = align64(address, AIL_CACHELINE) - address;
+         bulk = (size - head) & ~(VkDeviceSize)(AIL_CACHELINE - 1);
+         if ((address | size) & 4)
+            minimum = AIL_CACHELINE;
+      }
 
-         struct hk_native_pbe_descriptor pbe;
-         if (hk_g17p_buffer_pbe_supported(dev, buffer, address + head,
-                                          dstOffset + head, bulk, minimum,
-                                          &pbe)) {
-            if (head)
-               hk_xfer_fill_buffer_global(cmd, address, head, data);
-            hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset + head, bulk,
-                                    data, &pbe);
-            if (size > head + bulk)
-               hk_xfer_fill_buffer_global(cmd, address + head + bulk,
-                                          size - head - bulk, data);
-         } else {
-            hk_xfer_fill_buffer_global(cmd, address, size, data);
-         }
+      struct hk_native_pbe_descriptor pbe;
+      if (hk_g17p_buffer_pbe_supported(dev, buffer, address + head,
+                                       dstOffset + head, bulk, minimum, &pbe)) {
+         if (head)
+            hk_xfer_fill_buffer_global(cmd, address, head, data);
+         hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset + head, bulk, data,
+                                 &pbe);
+         if (size > head + bulk)
+            hk_xfer_fill_buffer_global(cmd, address + head + bulk,
+                                       size - head - bulk, data);
+      } else {
+         hk_xfer_fill_buffer_global(cmd, address, size, data);
       }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       cmd->state.xfer_upload_recording = was_xfer_upload;
@@ -14692,7 +14474,7 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    if (!range)
       return;
 
-   if (!buffer->sparse_map && hk_update_buffer_use_imm_writes(dstOffset, range)) {
+   if (hk_update_buffer_use_imm_writes(dstOffset, range)) {
       const bool saved_imm = cmd->state.imm_write_recording;
       cmd->state.imm_write_recording = true;
       struct hk_cs *cs =
@@ -14708,6 +14490,8 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
             hk_append_imm_write_dedup(
                cs, addr + (uint64_t)w * sizeof(uint32_t), val, false);
          }
+         if (unlikely(hk_buffer_sparse_unmapped_dst(dev, buffer)))
+            cs->imm_writes_sparse_dst = true;
          return;
       }
    }
@@ -14727,17 +14511,8 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       uint64_t bulk_size = 0, tail_size = 0;
-      if (buffer->sparse_map) {
-         if (hk_update_buffer_split_bulk_tail(src, dst, range, &bulk_size,
-                                              &tail_size)) {
-            hk_g17p_sparse_buffer_copy(cmd, NULL, buffer, src, dst, bulk_size);
-            hk_g17p_sparse_buffer_copy(cmd, NULL, buffer, src + bulk_size,
-                                       dst + bulk_size, tail_size);
-         } else {
-            hk_g17p_sparse_buffer_copy(cmd, NULL, buffer, src, dst, range);
-         }
-      } else if (hk_update_buffer_split_bulk_tail(src, dst, range, &bulk_size,
-                                                  &tail_size)) {
+      if (hk_update_buffer_split_bulk_tail(src, dst, range, &bulk_size,
+                                           &tail_size)) {
          hk_xfer_copy_addresses(cmd, src, dst, bulk_size, true);
          hk_xfer_copy_addresses(cmd, src + bulk_size, dst + bulk_size,
                                 tail_size, true);
@@ -14926,6 +14701,7 @@ hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
                      uint64_t lo_B, uint64_t hi_B)
 {
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint64_t base = vk_buffer_address(&buffer->vk, 0);
    /* A sparse buffer is also read through its shadow mapping. */
    const bool device_address =
@@ -14934,11 +14710,13 @@ hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
    const uint64_t img_bloom = hk_buffer_xfer_img_bloom(buffer);
    if (lo_B >= hi_B || lo_B >= buffer->vk.size) {
       hk_sync_xfer_begin_dst_bloom(cmd, 0, 0, device_address, img_bloom);
-      return;
+   } else {
+      hk_sync_xfer_begin_dst_bloom(cmd, base + lo_B,
+                                   base + MIN2(hi_B, buffer->vk.size),
+                                   device_address, img_bloom);
    }
-   hk_sync_xfer_begin_dst_bloom(cmd, base + lo_B,
-                                base + MIN2(hi_B, buffer->vk.size),
-                                device_address, img_bloom);
+   cmd->sync.xfer_dst.sparse_unmapped_dst |=
+      hk_buffer_sparse_unmapped_dst(dev, buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -15932,16 +15710,6 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    hk_xfer_begin_buffer(cmd, pCopyImageToBufferInfo->dstBuffer, 0, UINT64_MAX);
    cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom_cmd(cmd, &src_image->vk);
    hk_xfer_copyimagetobuffer2(commandBuffer, pCopyImageToBufferInfo);
-   if (unlikely(dst_buf->sparse_map && hk_sparse_buffer_unmapped(&dev->dev)) &&
-       !vk_command_buffer_has_error(&cmd->vk)) {
-      struct hk_cs *cs = cmd->current_cs.cs;
-      if (cs && !cs->g18_dispatch_sealed &&
-          hk_cdm_visibility_flush_needed(dev, cs, true)) {
-         hk_cdm_ensure_flush_space(cmd, cs);
-         if (!vk_command_buffer_has_error(&cmd->vk))
-            hk_cdm_visibility_flush(dev, cs, true);
-      }
-   }
    hk_sync_xfer_end(cmd);
    if (qcap.active && pCopyImageToBufferInfo->regionCount > 0) {
       if (img2buf_track) {
@@ -16180,11 +15948,13 @@ hk_append_marker(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  const struct hk_buffer *buffer, uint64_t offset,
                  uint32_t value)
 {
+   struct hk_device *wdev = hk_cmd_buffer_device(cmd);
    const uint64_t addr = hk_buffer_address_rw(buffer, offset);
 
    hk_append_imm_write_dedup(cs, addr, value, true);
-   if (hk_cmd_buffer_device(cmd)->host_qcopy_enabled) {
-      struct hk_device *wdev = hk_cmd_buffer_device(cmd);
+   if (unlikely(hk_buffer_sparse_unmapped_dst(wdev, buffer)))
+      cs->imm_writes_sparse_dst = true;
+   if (wdev->host_qcopy_enabled) {
       if (hk_cmd_track_qcopy_dst_buf(cmd, buffer))
          hk_cs_note_qcopy_dst_write(cs, addr, sizeof(uint32_t));
       if (hk_buf_mark_qcopy_host_write(wdev, buffer))

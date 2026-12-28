@@ -2826,10 +2826,11 @@ hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
 static bool
 cmd_has_g17p_storage_deferred_clear(const struct hk_cmd_buffer *cmd)
 {
+   const uint64_t cs_bloom = hk_deferred_clear_active_compute_bloom(cmd);
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
       if (e->image && e->image->g17p_storage_decomp &&
-          !hk_deferred_clear_can_retain_across_compute(cmd, e))
+          !hk_deferred_clear_can_retain_across_compute_bloom(cmd, e, cs_bloom))
          return true;
    }
    return false;

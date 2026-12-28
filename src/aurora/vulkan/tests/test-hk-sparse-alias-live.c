@@ -138,6 +138,43 @@ register_patch_cmd(struct hk_device *dev, struct hk_cmd_buffer *cmd,
 }
 
 static void
+register_patch_cmd_triple(struct hk_device *dev, struct hk_cmd_buffer *cmd,
+                          uint32_t *mid_word, uint32_t *ro_word,
+                          uint32_t *opt_word)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.device = &dev->vk;
+   cmd->alias_sites = UTIL_DYNARRAY_INIT;
+   *mid_word = 0x60000160u;
+   *ro_word = 0x60000160u;
+   *opt_word = 0x60000160u;
+   struct hk_alias_site mid_site = {
+      .word = mid_word,
+      .value = dev->host_alias.flush_word,
+      .flags = 0,
+   };
+   struct hk_alias_site ro_site = {
+      .word = ro_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_RO_SHADOW,
+   };
+   struct hk_alias_site opt_site = {
+      .word = opt_word,
+      .value = dev->host_alias.flush_word,
+      .flags = HK_ALIAS_SITE_OPT_IMG,
+   };
+   util_dynarray_append(&cmd->alias_sites, mid_site);
+   util_dynarray_append(&cmd->alias_sites, ro_site);
+   util_dynarray_append(&cmd->alias_sites, opt_site);
+   cmd->has_ro_shadow_sites = true;
+   cmd->has_opt_img_alias_sites = true;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
+   cmd->alias_registered = 1;
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+}
+
+static void
 register_patch_cmd_dual(struct hk_device *dev, struct hk_cmd_buffer *cmd,
                         uint32_t *mid_word, uint32_t *ro_word)
 {
@@ -755,7 +792,9 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(hk_buffer_address_ro(&buf, 4096) == va0.addr + 4096);
    assert(hk_buffer_address_vdm_ro(&buf, 4096) == ro_base + 4096);
    assert(p_atomic_read(&dev->sparse_alias.active_objects) == 1);
+   assert(buf.ro_shadow_writable);
    assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 1);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(!hk_cdm_alias_scope(dev));
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
@@ -821,10 +860,13 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    /* Simulate hk_DestroyBuffer on a scoped promoted buffer. */
    hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
+   if (buf.ro_shadow_writable)
+      hk_device_ro_shadow_writable_put(dev);
    hk_device_ro_shadow_put(dev);
    simple_mtx_destroy(&buf.ro_shadow_lock);
    buf.ro_shadow_lock_init = false;
    assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
    assert(p_atomic_read(&dev->sparse_alias.active_objects) == 0);
@@ -880,14 +922,18 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    assert(g_last_bind_op_count == 1);
    assert(g_last_bind_ops[0].handle == zero.uapi_handle);
    assert(buf2.ro_shadow_scoped);
+   assert(buf2.ro_shadow_writable);
    assert(buf2.sparse_alias_tracked);
    assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 1);
    assert(p_atomic_read(&dev->alias_live) == 0);
    hk_sparse_va_table_fini(dev, &buf2.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_device_ro_shadow_writable_put(dev);
    hk_device_ro_shadow_put(dev);
    simple_mtx_destroy(&buf2.ro_shadow_lock);
    assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
    /* 9. Pre-existing sparse_overflow triggers immediate NON-scoped RO-shadow
@@ -1091,12 +1137,13 @@ test_sparse_image_single_va_opaque_tiled_and_cross_alias(void)
    assert(g_last_bind_addrs[0] == img2_va.addr);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
-   /* 3. Intra-image tile alias (re-bind tile 1 onto tile 0's pages) escalates
-    *    alias_live 0 -> 1 and patches recorded command buffers; unbinding tile 1
-    *    drops alias_live 1 -> 0 and clears its SPARSE_BLOCK metadata. */
+   /* 3. Intra-image optimal tile alias (re-bind tile 1 onto tile 0's pages)
+    *    escalates opt_img_alias_live 0 -> 1 (keeping alias_live == 0) and
+    *    patches ONLY HK_ALIAS_SITE_OPT_IMG sites; unbinding tile 1 drops
+    *    opt_img_alias_live 1 -> 0 and clears its SPARSE_BLOCK metadata. */
    struct hk_cmd_buffer cmd;
-   uint32_t bar_word = 0x60000160u;
-   register_patch_cmd(dev, &cmd, &bar_word);
+   uint32_t mid_word = 0, ro_word = 0, opt_word = 0;
+   register_patch_cmd_triple(dev, &cmd, &mid_word, &ro_word, &opt_word);
 
    tiles[1].memoryOffset = 0;
    VkSparseImageMemoryBindInfo alias_tile_info = {
@@ -1105,14 +1152,18 @@ test_sparse_image_single_va_opaque_tiled_and_cross_alias(void)
       .pBinds = &tiles[1],
    };
    assert(hk_sparse_image_bind_memory(dev, &alias_tile_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   assert(bar_word == dev->host_alias.flush_word);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(opt_word == dev->host_alias.flush_word);
+   assert(mid_word == 0x60000160u);
+   assert(ro_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
    tiles[1].memory = VK_NULL_HANDLE;
    tiles[1].memoryOffset = 0;
    assert(hk_sparse_image_bind_memory(dev, &alias_tile_info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
    uint64_t tile1_off = hk_sparse_image_tile_offset_B(
       dev->dev.chip, layout, 0, 2 * tile.width_el, 0, 0);
    uint64_t tile1_idx = ail_page_to_sparse_index_el(
@@ -1371,6 +1422,8 @@ test_memory_free_transient_ro_ref_and_multi_owner(void)
    hk_sparse_va_table_fini(dev, &buf2.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
    p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_device_ro_shadow_writable_put(dev);
+   hk_device_ro_shadow_writable_put(dev);
    hk_device_ro_shadow_put(dev);
    hk_device_ro_shadow_put(dev);
    simple_mtx_destroy(&buf1.ro_shadow_lock);
@@ -1882,12 +1935,13 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    }
 
    /* 1. Single sparse_ro_only image aliasing page 0 across 3 virtual tiles
-    *    (shared fallback/clear tile): alias_live stays 0, va_alias_resources
-    *    stays 0, ro_shadow_live rises 0 -> 1, and ONLY HK_ALIAS_SITE_RO_SHADOW
-    *    sites are patched (ordinary mid-stream compute barriers stay weak!). */
+    *    (shared fallback/clear tile): alias_live stays 0, opt_img_alias_live
+    *    stays 0, ro_shadow_live and ro_shadow_writable_live stay 0,
+    *    sparse_ro_img_alias_live rises 0 -> 1, and NO alias sites are patched
+    *    (writes to sparse_ro_only images self-flush via sparse_ro_xfer_write). */
    struct hk_cmd_buffer cmd;
-   uint32_t mid_word = 0, ro_word = 0;
-   register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
+   uint32_t mid_word = 0, ro_word = 0, opt_word = 0;
+   register_patch_cmd_triple(dev, &cmd, &mid_word, &ro_word, &opt_word);
 
    VkSparseMemoryBind fallback_binds[3] = {
       {.resourceOffset = 0, .size = AIL_PAGESIZE,
@@ -1904,13 +1958,18 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    };
    assert(hk_sparse_image_opaque_bind_memory(dev, &ro1_info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
-   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
-   assert(ro_word == dev->host_alias.flush_word);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
+   assert(ro_word == 0x60000160u);
+   assert(opt_word == 0x60000160u);
    assert(mid_word == 0x60000160u);
 
    /* 2. Cross-image sharing between two sparse_ro_only images also keeps
-    *    alias_live == 0 and ro_shadow_live == 1. */
+    *    alias_live == 0, opt_img_alias_live == 0, ro_shadow_writable_live == 0,
+    *    and sparse_ro_img_alias_live == 1. */
    VkSparseMemoryBind ro2_bind = {
       .resourceOffset = 0, .size = AIL_PAGESIZE,
       .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0,
@@ -1922,12 +1981,17 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    };
    assert(hk_sparse_image_opaque_bind_memory(dev, &ro2_info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
-   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
+   assert(ro_word == 0x60000160u);
+   assert(opt_word == 0x60000160u);
    assert(mid_word == 0x60000160u);
 
-   /* 3. NEGATIVE: writable sparse image (STORAGE / COLOR_ATTACHMENT /
-    *    DEPTH_STENCIL_ATTACHMENT / HOST_TRANSFER -> sparse_ro_only == false)
-    *    binding page 0 escalates alias_live 0 -> 1 and patches mid_word! */
+   /* 3. Optimal writable sparse image binding page 0 shared ONLY with optimal
+    *    sparse images raises opt_img_alias_live 0 -> 1 (keeping alias_live == 0)
+    *    and patches HK_ALIAS_SITE_OPT_IMG without patching pure-SSBO mid_word! */
    VkSparseMemoryBind rw1_bind = {
       .resourceOffset = 0, .size = AIL_PAGESIZE,
       .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0,
@@ -1938,25 +2002,37 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
       .pBinds = &rw1_bind,
    };
    assert(hk_sparse_image_opaque_bind_memory(dev, &rw1_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
-   assert(p_atomic_read(&dev->va_alias_resources) == 1);
-   assert(mid_word == dev->host_alias.flush_word);
-   cleanup_patch_cmd(dev, &cmd);
-
-   /* 4. Unbinding rw1 while ro1 & ro2 still share page 0 must drop alias_live
-    *    1 -> 0 AND smoothly hold/re-raise ro_shadow_live == 1 (patching a
-    *    fresh CB's HK_ALIAS_SITE_RO_SHADOW site if it dropped in between). */
-   register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
-   rw1_bind.memory = VK_NULL_HANDLE;
-   assert(hk_sparse_image_opaque_bind_memory(dev, &rw1_info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
    assert(p_atomic_read(&dev->va_alias_resources) == 0);
-   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(opt_word == dev->host_alias.flush_word);
+   assert(ro_word == 0x60000160u);
    assert(mid_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
-   /* 5. NEGATIVE: writable sparse image aliasing two of its own tiles on
-    *    page 5 MUST escalate alias_live 0 -> 1! */
+   /* 4. Unbinding rw1 while ro1 & ro2 still share page 0 must drop
+    *    opt_img_alias_live 1 -> 0 AND smoothly hold/re-raise
+    *    sparse_ro_img_alias_live == 1 without patching ro_word. */
+   register_patch_cmd_triple(dev, &cmd, &mid_word, &ro_word, &opt_word);
+   rw1_bind.memory = VK_NULL_HANDLE;
+   assert(hk_sparse_image_opaque_bind_memory(dev, &rw1_info) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->va_alias_resources) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
+   assert(mid_word == 0x60000160u);
+   assert(ro_word == 0x60000160u);
+   assert(opt_word == 0x60000160u);
+   cleanup_patch_cmd(dev, &cmd);
+
+   /* 5. Optimal writable sparse image aliasing two of its own tiles on page 5
+    *    raises opt_img_alias_live 0 -> 1 (alias_live stays 0); a LINEAR
+    *    writable sparse image aliasing two of its own tiles escalates
+    *    alias_live 0 -> 1! */
    VkSparseMemoryBind rw1_self[2] = {
       {.resourceOffset = 0, .size = AIL_PAGESIZE,
        .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 5 * AIL_PAGESIZE},
@@ -1966,15 +2042,32 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    rw1_info.bindCount = 2;
    rw1_info.pBinds = rw1_self;
    assert(hk_sparse_image_opaque_bind_memory(dev, &rw1_info) == VK_SUCCESS);
-   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
 
    hk_sparse_va_table_fini(dev, &rw1.planes[0].sparse_va_table);
    assert(p_atomic_read(&dev->alias_live) == 0);
-   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
+
+   rw1.vk.tiling = VK_IMAGE_TILING_LINEAR;
+   register_patch_cmd_triple(dev, &cmd, &mid_word, &ro_word, &opt_word);
+   assert(hk_sparse_image_opaque_bind_memory(dev, &rw1_info) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(mid_word == dev->host_alias.flush_word);
+   cleanup_patch_cmd(dev, &cmd);
+
+   hk_sparse_va_table_fini(dev, &rw1.planes[0].sparse_va_table);
+   rw1.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
 
    /* 6. NEGATIVE: sparse buffer binding onto page 0 shared with sparse_ro_only
     *    images MUST escalate alias_live 0 -> 1, and destroying the sparse
-    *    buffer drops alias_live 1 -> 0 while re-raising ro_shadow_live == 1! */
+    *    buffer drops alias_live 1 -> 0 while re-raising
+    *    sparse_ro_img_alias_live == 1 without raising ro_shadow_writable_live! */
    struct agx_va sbuf_va = {.addr = UINT64_C(0x6300000000), .size_B = 4 * AIL_PAGESIZE};
    struct hk_buffer sbuf = {0};
    sbuf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
@@ -1999,31 +2092,38 @@ test_sparse_ro_only_tile_aliasing_and_writable_negatives(void)
    assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) == VK_SUCCESS);
    assert(p_atomic_read(&dev->alias_live) == 1);
 
-   /* Register a CB while ro_shadow_live dropped to 0 (if it had) and verify
-    * va_table_fini on sbuf transitions cleanly to ro_shadow_live == 1. */
+   /* Register a CB while sparse_ro_img_alias_live dropped to 0 and verify
+    * va_table_fini on sbuf transitions cleanly to sparse_ro_img_alias_live == 1
+    * without patching ro_word or mid_word. */
    register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
    hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
    p_atomic_dec(&dev->sparse_alias.active_objects);
    assert(p_atomic_read(&dev->alias_live) == 0);
-   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
    assert(mid_word == 0x60000160u);
+   assert(ro_word == 0x60000160u);
    cleanup_patch_cmd(dev, &cmd);
 
    /* 7. NEGATIVE: direct buffer binding onto page 0 of tile_mem MUST escalate
     *    alias_live 0 -> 1; unbinding drops alias_live 1 -> 0 while keeping
-    *    ro_shadow_live == 1. */
+    *    sparse_ro_img_alias_live == 1. */
    struct hk_sparse_direct_bind dir_ov = {0};
    hk_sparse_alias_bind_direct(dev, &dir_ov, &tile_mem, 0, AIL_PAGESIZE);
    assert(p_atomic_read(&dev->alias_live) == 1);
    hk_sparse_alias_unbind_direct(dev, &dir_ov);
    assert(p_atomic_read(&dev->alias_live) == 0);
-   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
 
-   /* 8. Unbinding all remaining RO aliased tiles drops ro_shadow_live 1 -> 0. */
+   /* 8. Unbinding all remaining RO aliased tiles drops sparse_ro_img_alias_live
+    *    1 -> 0. */
    hk_sparse_va_table_fini(dev, &ro1.planes[0].sparse_va_table);
-   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
    hk_sparse_va_table_fini(dev, &ro2.planes[0].sparse_va_table);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
    assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
    assert(p_atomic_read(&dev->alias_live) == 0);
 
    p_atomic_add(&dev->sparse_alias.active_objects, -3);
@@ -2343,6 +2443,7 @@ test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow(void)
 
       hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
       p_atomic_dec(&dev->sparse_alias.active_objects);
+      hk_device_ro_shadow_writable_put(dev);
       hk_device_ro_shadow_put(dev);
       simple_mtx_destroy(&buf.ro_shadow_lock);
       destroy_test_device(dev);
@@ -2350,9 +2451,10 @@ test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow(void)
 
    /* 4. Two-phase buffer bind interaction with RO-aliased sparse images:
     *    unbinding a sparse buffer via commit_buffer() drops alias_live 1 -> 0
-    *    and re-raises ro_shadow_live 0 -> 1 cleanly, and a failed bo_bind()
-    *    onto an RO-aliased page (abort_buffer) restores ro_alias_events while
-    *    failing safe via overflow. */
+    *    and re-raises sparse_ro_img_alias_live 0 -> 1 cleanly (leaving
+    *    ro_shadow_live == 0 and ro_shadow_writable_live == 0), and a failed
+    *    bo_bind() onto an RO-aliased page (abort_buffer) restores
+    *    ro_alias_events while failing safe via overflow. */
    {
       struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
       struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
@@ -2392,7 +2494,9 @@ test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow(void)
       };
       assert(hk_sparse_image_opaque_bind_memory(dev, &ro_info) == VK_SUCCESS);
       assert(p_atomic_read(&dev->alias_live) == 0);
-      assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+      assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+      assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
 
       struct agx_va sbuf_va = {.addr = UINT64_C(0x4e00000000), .size_B = 4 * AIL_PAGESIZE};
       struct hk_buffer sbuf = {0};
@@ -2422,32 +2526,34 @@ test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow(void)
       };
       assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) == VK_SUCCESS);
       assert(p_atomic_read(&dev->alias_live) == 1);
-      assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+      assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
 
       /* Unbind via hk_sparse_buffer_bind_memory (commit_buffer): drops
-       * alias_live 1 -> 0 and re-raises ro_shadow_live 0 -> 1, patching ONLY
-       * HK_ALIAS_SITE_RO_SHADOW sites. */
+       * alias_live 1 -> 0 and re-raises sparse_ro_img_alias_live 0 -> 1
+       * without patching HK_ALIAS_SITE_RO_SHADOW sites. */
       struct hk_cmd_buffer cmd;
       uint32_t mid_word = 0, ro_word = 0;
       register_patch_cmd_dual(dev, &cmd, &mid_word, &ro_word);
       buf_op.memory = VK_NULL_HANDLE;
       assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) == VK_SUCCESS);
       assert(p_atomic_read(&dev->alias_live) == 0);
-      assert(p_atomic_read(&dev->ro_shadow_live) == 1);
-      assert(ro_word == dev->host_alias.flush_word);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+      assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+      assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
+      assert(ro_word == 0x60000160u);
       assert(mid_word == 0x60000160u);
       cleanup_patch_cmd(dev, &cmd);
 
       /* Failed bo_bind() rebinding tile_bo page 0 aborts cleanly: restores
-       * ro_alias_events (ro_shadow_live == 1), sets overflow (alias_live == 1),
-       * and leaves sbuf->sparse_va_table empty. */
+       * ro_alias_events (sparse_ro_img_alias_live == 1), sets overflow
+       * (alias_live == 1), and leaves sbuf->sparse_va_table empty. */
       buf_op.memory = hk_device_memory_to_handle(&tile_mem);
       g_fail_next_bind = true;
       assert(hk_sparse_buffer_bind_memory(dev, &sbuf_info) ==
              VK_ERROR_OUT_OF_DEVICE_MEMORY);
       assert(p_atomic_read(&dev->alias_live) == 1);
       assert(p_atomic_read(&dev->sparse_alias.overflowed) == 1);
-      assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+      assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
       assert(hk_buffer_ensure_ro_shadow(dev, &sbuf) == VK_SUCCESS);
       assert(g_last_bind_op_count == 1);
       assert(g_last_bind_ops[0].handle == zero.uapi_handle);
@@ -2456,9 +2562,462 @@ test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow(void)
       simple_mtx_destroy(&sbuf.ro_shadow_lock);
       hk_sparse_va_table_fini(dev, &ro1.planes[0].sparse_va_table);
       p_atomic_add(&dev->sparse_alias.active_objects, -1);
-      assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+      assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
       destroy_test_device(dev);
    }
+}
+
+static void
+test_lazy_storage_promotion_and_opt_img_alias_scoping(void)
+{
+   /* 1. Usage classification for single-VA sparse images:
+    *    - TRANSFER_SRC|DST|SAMPLED|STORAGE with OPTIMAL tiling gets
+    *      sparse_lazy_storage_ro = true and starts with sparse_ro_only == 1.
+    *    - COLOR_ATTACHMENT, DEPTH_STENCIL_ATTACHMENT, HOST_TRANSFER,
+    *      LINEAR tiling, and capture/replay images do NOT. */
+   {
+      struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+      struct hk_instance instance = {0};
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      assert(pdev && dev);
+
+      pdev->dev.chip = AGX_CHIP_G17S;
+      pdev->dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      pdev->dev.sparse_ro_offset = UINT64_C(1) << 39;
+      pdev->vk.properties.maxImageDimension3D = 2048;
+      pdev->vk.supported_features.sparseBinding = true;
+      pdev->vk.supported_features.sparseResidencyImage2D = true;
+      pdev->vk.supported_features.sparseResidencyAliased = true;
+      pdev->vk.properties.framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      pdev->vk.properties.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      pdev->vk.properties.framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+      pdev->vk.instance = &instance.vk;
+
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->dev = pdev->dev;
+      dev->dev.zero_bo = &zero;
+      dev->dev.ops.bo_bind = stub_bo_bind;
+      dev->dev.guard_size = AIL_PAGESIZE;
+      dev->dev.main_heap_size = UINT64_C(0x40000000);
+      simple_mtx_init(&dev->dev.vma_lock, mtx_plain);
+      util_vma_heap_init(&dev->dev.main_heap, UINT64_C(0x100000000),
+                         UINT64_C(0x40000000));
+      util_vma_heap_init(&dev->dev.replay_heap, UINT64_C(0x200000000),
+                         UINT64_C(0x10000000));
+      dev->dev.replay_heap_initialized = true;
+      dev->sparse_fill = &fill;
+      dev->host_alias.dynamic = true;
+      dev->host_alias.flush_word = 0x6000157cu;
+      simple_mtx_init(&dev->host_alias.lock, mtx_plain);
+      simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
+      list_inithead(&dev->host_alias.cmd_buffers);
+      u_rwlock_init(&dev->host_alias.patch_lock);
+      hk_sparse_alias_init(&dev->sparse_alias);
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      VkDevice device = hk_device_to_handle(dev);
+
+      const VkImageCreateFlags sparse_flags =
+         VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+
+      const struct {
+         VkImageCreateFlags flags;
+         VkFormat format;
+         VkImageTiling tiling;
+         VkImageUsageFlags usage;
+         bool expect_ro;
+         bool expect_lazy;
+      } cases[] = {
+         {sparse_flags, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+          true, true},
+         {sparse_flags, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_STORAGE_BIT, true, true},
+         /* Pure RO sparse image: sparse_ro_only == 1, NOT lazy (never promotes). */
+         {sparse_flags, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+             VK_IMAGE_USAGE_SAMPLED_BIT,
+          true, false},
+         /* Attachment or host-transfer usage cannot be lazy-RO. */
+         {sparse_flags, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+          false, false},
+         {sparse_flags, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+             VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
+          false, false},
+         /* Capture/replay disables single-VA sparse -> not lazy-RO. */
+         {sparse_flags |
+             VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT,
+          VK_FORMAT_R8G8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+          false, false},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .flags = cases[i].flags,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = cases[i].format,
+            .extent = {512, 512, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = cases[i].tiling,
+            .usage = cases[i].usage,
+         };
+         VkImage img_h = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+         struct hk_image *img = hk_image_from_handle(img_h);
+         assert(hk_image_is_sparse_ro_only(img) == cases[i].expect_ro);
+         assert(img->sparse_lazy_storage_ro == cases[i].expect_lazy);
+         hk_DestroyImage(device, img_h, NULL);
+      }
+      assert(p_atomic_read(&dev->alias_live) == 0);
+      assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+      assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+
+      hk_sparse_alias_fini(&dev->sparse_alias);
+      u_rwlock_destroy(&dev->host_alias.patch_lock);
+      simple_mtx_destroy(&dev->host_alias.cmd_lock);
+      simple_mtx_destroy(&dev->host_alias.lock);
+      util_vma_heap_finish(&dev->dev.replay_heap);
+      util_vma_heap_finish(&dev->dev.main_heap);
+      simple_mtx_destroy(&dev->dev.vma_lock);
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&pdev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      free(dev);
+      free(pdev);
+   }
+
+   /* 2. End-to-end promotion + optimal-image alias scoping + escalation:
+    *    - Two lazy-storage OPTIMAL sparse images sharing a fallback tile keep
+    *      alias_live == 0, opt_img_alias_live == 0, ro_shadow_live == 1.
+    *    - Promoting image 1 via hk_sparse_alias_promote_image_rw() atomically
+    *      clears sparse_ro_only 1 -> 0, drops ro_shadow_live 1 -> 0, raises
+    *      opt_img_alias_live 0 -> 1 while keeping alias_live == 0, and patches
+    *      ONLY HK_ALIAS_SITE_OPT_IMG (leaving mid_word == 0x60000160u).
+    *    - Binding a sparse buffer or direct bind onto the shared page escalates
+    *      alias_live 0 -> 1 and patches mid_word; unbinding drops alias_live
+    *      1 -> 0 while holding/re-raising opt_img_alias_live == 1.
+    *    - Tearing down both images drops opt_img_alias_live 1 -> 0 cleanly. */
+   struct agx_bo fill = {.uapi_handle = 2}, zero = {.uapi_handle = 3};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+
+   struct agx_bo tile_bo = {
+      .handle = 90,
+      .uapi_handle = 90,
+      .size = 8 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory tile_mem = {.bo = &tile_bo};
+   tile_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   struct hk_image lazy1 = {0}, lazy2 = {0};
+   struct agx_va va1 = {.addr = UINT64_C(0x7000000000), .size_B = 4 * AIL_PAGESIZE};
+   struct agx_va va2 = {.addr = UINT64_C(0x7100000000), .size_B = 4 * AIL_PAGESIZE};
+   struct hk_image *imgs[2] = {&lazy1, &lazy2};
+   struct agx_va *vas[2] = {&va1, &va2};
+   for (unsigned i = 0; i < 2; ++i) {
+      imgs[i]->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      imgs[i]->vk.base.device = &dev->vk;
+      imgs[i]->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      imgs[i]->vk.create_flags =
+         VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+      imgs[i]->vk.usage =
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+      imgs[i]->sparse_ro_only = 1u;
+      imgs[i]->sparse_lazy_storage_ro = true;
+      imgs[i]->plane_count = 1;
+      imgs[i]->planes[0].va = vas[i];
+      imgs[i]->planes[0].addr = vas[i]->addr;
+      imgs[i]->planes[0].sparse_alias_tracked = true;
+      p_atomic_inc(&dev->sparse_alias.active_objects);
+   }
+
+   struct hk_cmd_buffer cmd;
+   uint32_t mid_word = 0, ro_word = 0, opt_word = 0;
+   register_patch_cmd_triple(dev, &cmd, &mid_word, &ro_word, &opt_word);
+
+   /* Share page 0 across two virtual tiles of lazy1 and one tile of lazy2. */
+   VkSparseMemoryBind b1[2] = {
+      {.resourceOffset = 0, .size = AIL_PAGESIZE,
+       .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0},
+      {.resourceOffset = AIL_PAGESIZE, .size = AIL_PAGESIZE,
+       .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0},
+   };
+   VkSparseImageOpaqueMemoryBindInfo info1 = {
+      .image = hk_image_to_handle(&lazy1),
+      .bindCount = 2,
+      .pBinds = b1,
+   };
+   assert(hk_sparse_image_opaque_bind_memory(dev, &info1) == VK_SUCCESS);
+
+   VkSparseMemoryBind b2 = {
+      .resourceOffset = 0, .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0,
+   };
+   VkSparseImageOpaqueMemoryBindInfo info2 = {
+      .image = hk_image_to_handle(&lazy2),
+      .bindCount = 1,
+      .pBinds = &b2,
+   };
+   assert(hk_sparse_image_opaque_bind_memory(dev, &info2) == VK_SUCCESS);
+
+   assert(hk_image_is_sparse_ro_only(&lazy1));
+   assert(hk_image_is_sparse_ro_only(&lazy2));
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 1);
+   assert(ro_word == 0x60000160u);
+   assert(opt_word == 0x60000160u);
+   assert(mid_word == 0x60000160u);
+
+   /* Promote lazy1 on first STORAGE_IMAGE descriptor write:
+    * - sparse_ro_only drops 1 -> 0 on lazy1 (lazy2 stays 1).
+    * - sparse_ro_img_alias_live drops 1 -> 0.
+    * - opt_img_alias_live rises 0 -> 1, patching opt_word ONLY.
+    * - alias_live stays 0 and mid_word / ro_word stay 0x60000160u. */
+   hk_sparse_alias_promote_image_rw(dev, &lazy1);
+   assert(!hk_image_is_sparse_ro_only(&lazy1));
+   assert(hk_image_is_sparse_ro_only(&lazy2));
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+   assert(opt_word == dev->host_alias.flush_word);
+   assert(ro_word == 0x60000160u);
+   assert(mid_word == 0x60000160u);
+
+   /* Idempotent repeat promotion is a safe no-op. */
+   hk_sparse_alias_promote_image_rw(dev, &lazy1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+
+   /* Escalate with a sparse buffer overlapping page 0 -> alias_live 0 -> 1
+    * patches mid_word; destroying sparse buffer drops alias_live 1 -> 0 and
+    * restores opt_img_alias_live == 1. */
+   struct agx_va sbuf_va = {.addr = UINT64_C(0x7200000000), .size_B = 4 * AIL_PAGESIZE};
+   struct hk_buffer sbuf = {0};
+   sbuf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   sbuf.vk.base.device = &dev->vk;
+   sbuf.vk.size = sbuf_va.size_B;
+   sbuf.vk.device_address = sbuf_va.addr;
+   sbuf.vk.create_flags =
+      VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+   sbuf.va = &sbuf_va;
+   sbuf.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   VkSparseMemoryBind sb = {
+      .resourceOffset = 0, .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&tile_mem), .memoryOffset = 0,
+   };
+   VkSparseBufferMemoryBindInfo sinfo = {
+      .buffer = hk_buffer_to_handle(&sbuf),
+      .bindCount = 1,
+      .pBinds = &sb,
+   };
+   assert(hk_sparse_buffer_bind_memory(dev, &sinfo) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(mid_word == dev->host_alias.flush_word);
+   cleanup_patch_cmd(dev, &cmd);
+
+   hk_sparse_va_table_fini(dev, &sbuf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+
+   /* Direct bind on page 0 escalates alias_live 0 -> 1; unbind drops back to
+    * alias_live == 0, opt_img_alias_live == 1. */
+   struct hk_sparse_direct_bind db = {0};
+   hk_sparse_alias_bind_direct(dev, &db, &tile_mem, 0, AIL_PAGESIZE);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   hk_sparse_alias_unbind_direct(dev, &db);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 1);
+
+   /* Destroying lazy1 drops opt_img_alias_live 1 -> 0 (lazy2 only has 1 tile
+    * on page 0, so sparse_ro_img_alias_live stays 0 too). */
+   hk_sparse_va_table_fini(dev, &lazy1.planes[0].sparse_va_table);
+   assert(p_atomic_read(&dev->opt_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->sparse_ro_img_alias_live) == 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+
+   hk_sparse_va_table_fini(dev, &lazy2.planes[0].sparse_va_table);
+   p_atomic_add(&dev->sparse_alias.active_objects, -2);
+   hk_sparse_alias_memory_free(dev, &tile_mem);
+   destroy_test_device(dev);
+}
+
+static void
+test_ro_shadow_writable_usage_classification_and_isolation(void)
+{
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+
+   uint8_t map_storage[4096] = {0};
+   struct agx_bo sparse_map_bo = {
+      .dev = &dev->dev,
+      .handle = 100,
+      .uapi_handle = 100,
+      .size = sizeof(map_storage),
+      ._map = map_storage,
+   };
+
+   /* 1. Usage classification allowlist (fail-closed on unknown/0/writable): */
+   assert(!hk_buffer_usage_ro_shadow_non_xfer_writable(
+      VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT));
+   assert(!hk_buffer_usage_ro_shadow_non_xfer_writable(
+      VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+      VK_BUFFER_USAGE_2_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT));
+
+   assert(hk_buffer_usage_ro_shadow_non_xfer_writable(0));
+   assert(hk_buffer_usage_ro_shadow_non_xfer_writable(
+      VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT));
+   assert(hk_buffer_usage_ro_shadow_non_xfer_writable(
+      VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT));
+   assert(hk_buffer_usage_ro_shadow_non_xfer_writable(
+      VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT));
+   assert(hk_buffer_usage_ro_shadow_non_xfer_writable(
+      VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT));
+   assert(hk_buffer_usage_ro_shadow_non_xfer_writable(
+      VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR));
+
+   /* 2. Transfer-only / RO-only scoped RO-shadow buffer with sparse_map:
+    *    raises ro_shadow_live 0 -> 1, keeps ro_shadow_writable_live == 0,
+    *    and does NOT patch HK_ALIAS_SITE_RO_SHADOW sites in live CBs! */
+   struct agx_va va_xfer = {
+      .addr = UINT64_C(0x7400000000),
+      .size_B = 4 * AIL_PAGESIZE,
+   };
+   struct hk_buffer xfer_buf = {0};
+   xfer_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   xfer_buf.vk.base.device = &dev->vk;
+   xfer_buf.vk.size = va_xfer.size_B;
+   xfer_buf.vk.device_address = va_xfer.addr;
+   xfer_buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                              VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+   xfer_buf.vk.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   xfer_buf.va = &va_xfer;
+   xfer_buf.sparse_map = &sparse_map_bo;
+   xfer_buf.sparse_map_entries = 4;
+   simple_mtx_init(&xfer_buf.ro_shadow_lock, mtx_plain);
+   xfer_buf.ro_shadow_lock_init = true;
+   xfer_buf.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   assert(!hk_buffer_ro_shadow_requires_write_tracking(dev, &xfer_buf));
+
+   /* Without sparse_map, even transfer-only usage fails closed to writable. */
+   xfer_buf.sparse_map = NULL;
+   assert(hk_buffer_ro_shadow_requires_write_tracking(dev, &xfer_buf));
+   xfer_buf.sparse_map = &sparse_map_bo;
+
+   struct hk_cmd_buffer cmd;
+   uint32_t mid_word = 0, ro_word = 0, opt_word = 0;
+   register_patch_cmd_triple(dev, &cmd, &mid_word, &ro_word, &opt_word);
+
+   assert(hk_buffer_require_ro_shadow(dev, &xfer_buf) == VK_SUCCESS);
+   assert(xfer_buf.ro_shadow_active);
+   assert(xfer_buf.ro_shadow_scoped);
+   assert(!xfer_buf.ro_shadow_writable);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(ro_word == 0x60000160u);
+   assert(opt_word == 0x60000160u);
+   assert(mid_word == 0x60000160u);
+   assert(p_atomic_read(&cmd.ro_shadow_patched) == 0);
+
+   /* 3. Non-xfer-writable scoped RO-shadow buffer (STORAGE | INDEX):
+    *    raises ro_shadow_live 1 -> 2 AND ro_shadow_writable_live 0 -> 1,
+    *    patching ONLY HK_ALIAS_SITE_RO_SHADOW sites! */
+   struct agx_va va_ssbo = {
+      .addr = UINT64_C(0x7500000000),
+      .size_B = 4 * AIL_PAGESIZE,
+   };
+   struct hk_buffer ssbo_buf = {0};
+   ssbo_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   ssbo_buf.vk.base.device = &dev->vk;
+   ssbo_buf.vk.size = va_ssbo.size_B;
+   ssbo_buf.vk.device_address = va_ssbo.addr;
+   ssbo_buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                              VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+   ssbo_buf.vk.usage =
+      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+   ssbo_buf.va = &va_ssbo;
+   ssbo_buf.sparse_map = &sparse_map_bo;
+   ssbo_buf.sparse_map_entries = 4;
+   simple_mtx_init(&ssbo_buf.ro_shadow_lock, mtx_plain);
+   ssbo_buf.ro_shadow_lock_init = true;
+   ssbo_buf.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   assert(hk_buffer_ro_shadow_requires_write_tracking(dev, &ssbo_buf));
+   assert(hk_buffer_require_ro_shadow(dev, &ssbo_buf) == VK_SUCCESS);
+   assert(ssbo_buf.ro_shadow_active);
+   assert(ssbo_buf.ro_shadow_scoped);
+   assert(ssbo_buf.ro_shadow_writable);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 2);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 1);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(ro_word == dev->host_alias.flush_word);
+   assert(opt_word == 0x60000160u);
+   assert(mid_word == 0x60000160u);
+   assert(p_atomic_read(&cmd.ro_shadow_patched) == 1);
+   assert(p_atomic_read(&cmd.alias_patched) == 0);
+   cleanup_patch_cmd(dev, &cmd);
+
+   /* 4. Destroying ssbo_buf drops ro_shadow_writable_live 1 -> 0 while
+    *    xfer_buf keeps ro_shadow_live == 1; destroying xfer_buf drops
+    *    ro_shadow_live 1 -> 0. */
+   hk_sparse_va_table_fini(dev, &ssbo_buf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_device_ro_shadow_writable_put(dev);
+   hk_device_ro_shadow_put(dev);
+   simple_mtx_destroy(&ssbo_buf.ro_shadow_lock);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 1);
+
+   hk_sparse_va_table_fini(dev, &xfer_buf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   hk_device_ro_shadow_put(dev);
+   simple_mtx_destroy(&xfer_buf.ro_shadow_lock);
+   assert(p_atomic_read(&dev->ro_shadow_writable_live) == 0);
+   assert(p_atomic_read(&dev->ro_shadow_live) == 0);
+
+   destroy_test_device(dev);
 }
 
 int
@@ -2475,6 +3034,8 @@ main(void)
    test_sparse_ro_only_tile_aliasing_and_writable_negatives();
    test_image_sparse_ro_only_usage_classification();
    test_failed_bo_bind_preserves_sparse_va_table_for_ro_shadow();
+   test_lazy_storage_promotion_and_opt_img_alias_scoping();
+   test_ro_shadow_writable_usage_classification_and_isolation();
    puts("PASS: hk_sparse_alias_live exact single-VA sparse alias tracking");
    return 0;
 }

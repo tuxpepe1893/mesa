@@ -14,6 +14,7 @@
 struct hk_buffer;
 struct hk_device;
 struct hk_device_memory;
+struct hk_image;
 struct hk_sparse_bo_entry;
 struct hk_sparse_va_chunk;
 
@@ -50,7 +51,7 @@ struct hk_sparse_direct_bind {
  *
  * Lock order: buffer->ro_shadow_lock (if any) -> sparse_alias.lock.
  * sparse_alias.lock is never held across hk_device_alias_began(),
- * hk_device_ro_shadow_began(), or dev->dev.ops.bo_bind().
+ * hk_device_opt_img_alias_began(), or dev->dev.ops.bo_bind().
  */
 struct hk_sparse_alias {
    bool initialized;
@@ -71,19 +72,28 @@ struct hk_sparse_alias {
    uint32_t bo_used;
    uint64_t next_bo_epoch;
 
-   /* Sum of writable doubly-mapped BO pages (total >= 2 && rw >= 1), exact
+   /* Sum of writable doubly-mapped BO pages involving at least one non-optimal
+    * sparse binding (total >= 2 && rw >= 1 && non_opt >= 1), exact
     * direct-vs-sparse overlapping pages (total >= 1 && direct >= 1), plus
     * conservative whole-BO direct fallbacks mixing sparse and direct binds. */
    uint64_t alias_events;
+   /* Sum of writable doubly-mapped BO pages whose sparse bindings are all
+    * VK_IMAGE_TILING_OPTIMAL single-VA sparse images (total >= 2 && rw >= 1 &&
+    * non_opt == 0). Raises dev->opt_img_alias_live rather than dev->alias_live
+    * so pure-SSBO / buffer compute streams and non-sparse image barriers stay
+    * free of device-wide FLUSH_MEMORY. */
+   uint64_t opt_img_alias_events;
    /* Sum of strictly read-only doubly-mapped BO pages (total >= 2 && rw == 0)
     * created by read-only sampled sparse images (e.g. shared fallback/clear
-    * tiles). Raises dev->ro_shadow_live rather than dev->alias_live; transfer
-    * writes to read-only sparse images emit FLUSH_MEMORY explicitly. */
+    * tiles). Raises dev->sparse_ro_img_alias_live rather than dev->alias_live
+    * or dev->ro_shadow_writable_live; transfer writes to read-only sparse
+    * images self-flush explicitly via sparse_ro_xfer_write. */
    uint64_t ro_alias_events;
    /* Number of in-flight vkQueueBindSparse transactions that unbound or
     * replaced sparse VA slots and have not yet finished kernel VM_BIND. */
    uint32_t pending_unbind_txns;
    bool sparse_alias_raised;
+   bool sparse_opt_img_alias_raised;
    bool sparse_ro_alias_raised;
    bool sparse_overflow;
 };
@@ -120,8 +130,14 @@ void hk_sparse_alias_bind_ops(struct hk_device *dev,
                               uint64_t va_size_B,
                               const struct hk_sparse_alias_bind_op *ops,
                               uint32_t op_count,
-                              bool ro_only,
+                              const struct hk_image *image,
                               bool *deferred_drop);
+/* Promote a lazy-storage sparse image from sparse_ro_only == 1 to writable
+ * (0) under sparse_alias.lock on first application STORAGE_IMAGE descriptor
+ * write, upgrading any already-bound shared tiles to opt_img_alias_live or
+ * alias_live and patching live command buffers before returning. */
+void hk_sparse_alias_promote_image_rw(struct hk_device *dev,
+                                      struct hk_image *image);
 void hk_sparse_alias_commit_drop(struct hk_device *dev);
 void hk_sparse_alias_mark_overflow(struct hk_device *dev, bool had_pending_txn);
 

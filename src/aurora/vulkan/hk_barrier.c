@@ -1230,6 +1230,8 @@ hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
          return false;
    }
 
+   const bool allow_clean_images =
+      (flags & HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES) != 0;
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
       if (b->pNext != NULL ||
@@ -1237,19 +1239,24 @@ hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
           b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
-          b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+          (b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+           !allow_clean_images) ||
           !barrier_entry_is_coherent_xfer(b->srcStageMask, b->srcAccessMask,
                                           b->dstStageMask, b->dstAccessMask,
                                           flags, &has_xfer_src))
          return false;
       if ((flags & HK_COHERENT_XFER_OPTIMAL_IMG_STREAM) &&
-          (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          ((b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && !allow_clean_images) ||
            b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
            b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
            b->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
            ((b->srcStageMask & xfer_stages) != 0 &&
             (b->srcAccessMask & (VK_ACCESS_2_TRANSFER_WRITE_BIT |
                                  VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0)))
+         return false;
+      if (allow_clean_images &&
+          (b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+           b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED))
          return false;
       const bool allow_att_old_layout =
          (flags & HK_COHERENT_XFER_ALLOW_ATT_WRITE) != 0 &&
@@ -1267,14 +1274,20 @@ hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
           b->oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
       if (b->oldLayout != b->newLayout &&
           !allow_att_old_layout &&
+          !(allow_clean_images &&
+            b->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
           b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
           b->oldLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
           b->oldLayout != VK_IMAGE_LAYOUT_GENERAL &&
           b->oldLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
           b->oldLayout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL)
          return false;
-      if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-          b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+      if ((b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+           b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ||
+          (allow_clean_images && (b->srcStageMask & xfer_stages) != 0 &&
+           b->oldLayout != b->newLayout &&
+           (b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+            b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)))
          has_xfer_src = true;
    }
 

@@ -34,6 +34,7 @@ libasahi_lib_files = files(
   'agx_device.c',
   'agx_device_aurora.c',
   'agx_device_aurora.h',
+  'agx_drm_g18_staged.h',
   'agx_bytes.h',
   'agx_linker.c',
   'agx_bg_eot.c',

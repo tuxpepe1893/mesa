@@ -1665,22 +1665,24 @@ TEST_F(Optimizer, AGX3CMirrorTwoNegatedMoves)
          agx_lower_m5_alu_operands(b->shader);
 
          EXPECT_EQ(cmp->fcond, absolute ? AGX_FCOND_LT : AGX_FCOND_GT);
-         EXPECT_TRUE(agx_is_equiv(cmp->src[0], absolute ? lhs : x));
-         EXPECT_TRUE(agx_is_equiv(cmp->src[1], absolute ? rhs : y));
+         EXPECT_TRUE(agx_is_equiv(cmp->src[0], x));
+         EXPECT_EQ(cmp->src[0].neg, absolute);
+         EXPECT_FALSE(cmp->src[0].abs);
+         EXPECT_TRUE(agx_is_equiv(cmp->src[1], y));
+         EXPECT_EQ(cmp->src[1].abs, absolute);
+         EXPECT_FALSE(cmp->src[1].neg);
          unsigned moves = 0;
          agx_foreach_instr_global(b->shader, I)
             moves += I->op == AGX_OPCODE_FADD;
-         EXPECT_EQ(moves, absolute ? 2u : 0u);
+         EXPECT_EQ(moves, 0u);
       }
    }
 }
 
-/* No AGX3 ballot compare takes a source modifier. On AGX3B, where FCMP
- * natively carries .abs/.neg, a SIMD ballot of a comparison against |y| or -y
- * ballots the opposite comparison against zero and a quad ballot keeps the
- * comparison as its boolean. On AGX3C (M5 and G18G), FCMP does not fold
- * .abs/.neg comparands, so the explicit fmov stays intact and the comparison
- * fuses directly into fcmp_ballot / fcmp_quad_ballot. */
+/* No AGX3 ballot compare takes a source modifier. On both AGX3B and AGX3C
+ * (M5 and G18G), where FCMP natively carries .abs/.neg, a SIMD ballot of a
+ * comparison against |y| or -y ballots the opposite comparison against zero
+ * and a quad ballot keeps the comparison as its boolean. */
 TEST_F(Optimizer, AGX3BallotOfModifiedComparisonKeepsTheComparison)
 {
    for (enum agx_isa_encoding encoding :
@@ -1706,28 +1708,18 @@ TEST_F(Optimizer, AGX3BallotOfModifiedComparisonKeepsTheComparison)
 
             agx_index modified = negate ? agx_neg(wy) : agx_abs(wy);
             out = agx_temp(expected->shader, AGX_SIZE_32);
-            if (encoding == AGX_ISA_ENCODING_AGX3C) {
-               agx_index exp_rhs = agx_fmov(expected, modified);
-               if (quad)
-                  agx_fcmp_quad_ballot_to(expected, out, wx, exp_rhs,
-                                          AGX_FCOND_LT, false);
-               else
-                  agx_fcmp_ballot_to(expected, out, wx, exp_rhs, AGX_FCOND_LT,
-                                     false);
+            agx_temp(expected->shader, AGX_SIZE_32);
+            if (quad) {
+               cmp = agx_temp(expected->shader, AGX_SIZE_32);
+               agx_fcmp_to(expected, cmp, wx, modified, AGX_FCOND_LT, false);
+               agx_quad_ballot_to(expected, out, cmp);
             } else {
-               agx_temp(expected->shader, AGX_SIZE_32);
-               if (quad) {
-                  cmp = agx_temp(expected->shader, AGX_SIZE_32);
-                  agx_fcmp_to(expected, cmp, wx, modified, AGX_FCOND_LT, false);
-                  agx_quad_ballot_to(expected, out, cmp);
-               } else {
-                  agx_temp(expected->shader, AGX_SIZE_16);
-                  agx_index opposite = agx_temp(expected->shader, AGX_SIZE_16);
-                  agx_fcmp_to(expected, opposite, wx, modified, AGX_FCOND_LT,
-                              true);
-                  agx_icmp_ballot_to(expected, out, opposite, agx_zero(),
-                                     AGX_ICOND_UEQ, false);
-               }
+               agx_temp(expected->shader, AGX_SIZE_16);
+               agx_index opposite = agx_temp(expected->shader, AGX_SIZE_16);
+               agx_fcmp_to(expected, opposite, wx, modified, AGX_FCOND_LT,
+                           true);
+               agx_icmp_ballot_to(expected, out, opposite, agx_zero(),
+                                  AGX_ICOND_UEQ, false);
             }
             agx_unit_test(expected, out);
 
@@ -4402,8 +4394,7 @@ TEST_F(Optimizer, Agx3bFoldHalfGprIntoFmulAndFfma)
          agx_unit_test(b, res);
 
          agx_optimize_and_dce(b->shader);
-         EXPECT_EQ(I->src[0].size, shape != 2 ? AGX_SIZE_16 : AGX_SIZE_32)
-            << "g18g shape " << shape;
+         EXPECT_EQ(I->src[0].size, AGX_SIZE_16) << "g18g shape " << shape;
       }
    }
 }
@@ -5294,9 +5285,7 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
                agx3b
                   ? ((op == AGX_OPCODE_HADD && mod == 0) ||
                      (op == AGX_OPCODE_HMUL && mod != 2))
-                  : ((op == AGX_OPCODE_HADD && mod != 1) ||
-                     (op == AGX_OPCODE_HMUL && mod == 0) ||
-                     (op == AGX_OPCODE_HFMA && mod != 1));
+                  : true;
             EXPECT_EQ(I->saturate, expect_fuse);
 
             unsigned fmov_sat_count = 0;
@@ -5312,7 +5301,8 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
       }
 
       /* 2. Forward inline-immediate must NOT inline minifloats into saturating
-       * HADD/HMUL (AGX3B) or HADD/HMUL/HFMA (G18G). */
+       * HADD/HMUL on AGX3B, while G18G (AGX3C/AGX3D) encodes saturating
+       * minifloat HADD/HMUL/HFMA natively. */
       for (enum agx_opcode op :
            {AGX_OPCODE_HADD, AGX_OPCODE_HMUL, AGX_OPCODE_HFMA}) {
          if (agx3b && op == AGX_OPCODE_HFMA)
@@ -5336,8 +5326,13 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
          agx_unit_test(b, out);
 
          agx_optimize_and_dce(b->shader);
-         agx_foreach_src(I, s) {
-            EXPECT_NE(I->src[s].type, AGX_INDEX_IMMEDIATE);
+         const unsigned imm_src = op == AGX_OPCODE_HFMA ? 2 : 1;
+         if (agx3b) {
+            agx_foreach_src(I, s) {
+               EXPECT_NE(I->src[s].type, AGX_INDEX_IMMEDIATE);
+            }
+         } else {
+            EXPECT_EQ(I->src[imm_src].type, AGX_INDEX_IMMEDIATE);
          }
       }
 
@@ -5373,9 +5368,7 @@ TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
             agx_optimize_and_dce(b->shader);
 
             const bool expect_fold =
-               (agx3b && op == AGX_OPCODE_HMUL && use_abs) ||
-               (g18g && !use_abs &&
-                (op == AGX_OPCODE_HADD || op == AGX_OPCODE_HFMA));
+               (agx3b && op == AGX_OPCODE_HMUL && use_abs) || g18g;
             EXPECT_EQ(use_abs ? I->src[0].abs : I->src[0].neg, expect_fold);
          }
       }

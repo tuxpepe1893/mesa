@@ -210,7 +210,7 @@ hk_root_finish_reuse(struct hk_cmd_buffer *cmd, struct hk_device *dev,
       }
       if (unlikely(size_changed || cpu_changed)) {
          cmd->state.gfx.fs_root_checked_root = 0;
-         cmd->state.gfx.fs_root_checked_push_match = false;
+         cmd->state.gfx.fs_root_checked_push_mask = 0;
       }
       cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
       cmd->state.gfx.root_size = desc->uploaded_root_size;

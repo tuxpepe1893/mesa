@@ -141,10 +141,16 @@ struct BufferGraphEvaluator {
    uint32_t map_page_count = 32;
    uint64_t map_resource_base = UINT64_C(0x100000);
    uint64_t view_base = UINT64_C(0x100000);
+   static constexpr uint64_t root_address = UINT64_C(0x80000);
+   uint32_t push_word0 = 0;
+   uint32_t push_word1 = 0;
    std::unordered_map<uint32_t, uint32_t> extra_bitmap_words;
    bool use_handle_offset = false;
    unsigned map_reads = 0;
    unsigned tail_reads = 0;
+   unsigned mode_reads = 0;
+   unsigned size_reads = 0;
+   unsigned base_reads = 0;
    unsigned raw_reads = 0, rgba_reads = 0, texture_reads = 0;
    unsigned storage_raw_reads = 0, storage_raw_writes = 0, pbe_stores = 0;
    unsigned mem_fences = 0, pbe_fences = 0, global_atomics = 0;
@@ -272,6 +278,7 @@ struct BufferGraphEvaluator {
          def = nir_intrinsic_infos[intr->intrinsic].has_dest ? &intr->def : nullptr;
          switch (intr->intrinsic) {
          case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_local_invocation_index:
             result[0] = index;
             break;
          case nir_intrinsic_load_from_texture_handle_agx:
@@ -281,6 +288,15 @@ struct BufferGraphEvaluator {
          case nir_intrinsic_load_sysval_agx:
             result[0] = 0x10000;
             break;
+         case nir_intrinsic_load_root_agx:
+            result[0] = root_address;
+            break;
+         case nir_intrinsic_load_push_constant: {
+            const uint32_t off =
+               nir_intrinsic_base(intr) + uint32_t(scalar(intr->src[0].ssa));
+            result[0] = off == 0 ? push_word0 : push_word1;
+            break;
+         }
          case nir_intrinsic_load_vertex_id:
             result[0] = index;
             break;
@@ -332,6 +348,25 @@ struct BufferGraphEvaluator {
          case nir_intrinsic_bindless_image_agx:
             result[0] = scalar(intr->src[0].ssa);
             break;
+         case nir_intrinsic_load_global_constant_offset:
+         case nir_intrinsic_load_global_constant_bounded: {
+            const uint64_t base = scalar(intr->src[0].ssa);
+            const uint32_t off = uint32_t(scalar(intr->src[1].ssa));
+            if (intr->intrinsic == nir_intrinsic_load_global_constant_bounded) {
+               const uint32_t bound = uint32_t(scalar(intr->src[2].ssa));
+               if (off >= bound) {
+                  for (unsigned c = 0; c < intr->def.num_components; ++c)
+                     result[c] = 0;
+                  break;
+               }
+            }
+            const uint64_t addr = base + off;
+            EXPECT_GE(addr, root_address);
+            EXPECT_LT(addr, root_address + 256);
+            const uint64_t rel = addr - root_address;
+            result[0] = rel == 0 ? push_word0 : push_word1;
+            break;
+         }
          case nir_intrinsic_load_global_constant: {
             uint64_t addr = scalar(intr->src[0].ssa);
             if (addr == AGX_ZERO_PAGE_ADDRESS) {
@@ -387,15 +422,27 @@ struct BufferGraphEvaluator {
                   ++rgba_reads;
                else
                   ++raw_reads;
+            } else if (addr >= root_address && addr < root_address + 256) {
+               const uint64_t off = addr - root_address;
+               result[0] = off == 0 ? push_word0 : push_word1;
             } else {
                switch (addr - 0x10000) {
-               case AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET: result[0] = elements; break;
+               case AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET:
+                  result[0] = elements;
+                  ++size_reads;
+                  break;
                case AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET:
                   result[0] = tail;
                   ++tail_reads;
                   break;
-               case AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET: result[0] = view_base; break;
-               case AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET: result[0] = rgb32; break;
+               case AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET:
+                  result[0] = view_base;
+                  ++base_reads;
+                  break;
+               case AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET:
+                  result[0] = rgb32;
+                  ++mode_reads;
+                  break;
                case AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET: result[0] = sparse; break;
                default: ADD_FAILURE() << "Unexpected metadata " << addr;
                }
@@ -439,21 +486,47 @@ struct BufferGraphEvaluator {
       }
    }
 
-   void list(struct exec_list *nodes)
+   enum Flow { FLOW_NORMAL, FLOW_BREAK, FLOW_CONTINUE };
+
+   Flow list(struct exec_list *nodes)
    {
       foreach_list_typed(nir_cf_node, node, node, nodes) {
          if (node->type == nir_cf_node_block) {
             nir_block *block = nir_cf_node_as_block(node);
-            nir_foreach_instr(instr, block)
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_jump) {
+                  previous = block;
+                  nir_jump_type jt = nir_instr_as_jump(instr)->type;
+                  if (jt == nir_jump_break)
+                     return FLOW_BREAK;
+                  if (jt == nir_jump_continue)
+                     return FLOW_CONTINUE;
+                  ADD_FAILURE() << "Unexpected jump type " << jt;
+                  return FLOW_BREAK;
+               }
                instruction(instr);
+            }
             previous = block;
          } else if (node->type == nir_cf_node_if) {
             nir_if *nif = nir_cf_node_as_if(node);
-            list(scalar(nif->condition.ssa) ? &nif->then_list : &nif->else_list);
+            Flow f = list(scalar(nif->condition.ssa) ? &nif->then_list
+                                                     : &nif->else_list);
+            if (f != FLOW_NORMAL)
+               return f;
+         } else if (node->type == nir_cf_node_loop) {
+            nir_loop *loop = nir_cf_node_as_loop(node);
+            unsigned iters = 0;
+            while (iters++ < 1024) {
+               Flow f = list(&loop->body);
+               if (f == FLOW_BREAK)
+                  break;
+            }
+            EXPECT_LT(iters, 1024u) << "Loop did not terminate";
          } else {
             ADD_FAILURE() << "Unexpected control flow";
          }
       }
+      return FLOW_NORMAL;
    }
 };
 
@@ -3914,4 +3987,875 @@ TEST(BufferResidency, NoNullMapPreambleSpeculationAcrossChips)
          ralloc_free(b.shader);
       }
    }
+}
+
+/* On non-soft-fault targets (sparse_buffer_residency = true), ordinary
+ * bindless_image_load on RAW_LONG_* storage texel buffers must query the
+ * residency bitmap and zero unbound lanes rather than taking the raw fast path
+ * and returning unmasked scratch-page garbage, while non-long RAW_{R32,RGBA32}
+ * views remain zero-overhead. */
+TEST(BufferResidency, NonSoftFaultStorageLongImageLoadMasksUnboundPages)
+{
+   struct Case {
+      enum pipe_format fmt;
+      nir_alu_type dtype;
+      unsigned bits;
+      uint32_t long_mode;
+      uint32_t plain_raw_mode;
+      uint32_t elsize_log2;
+      unsigned words_per_texel;
+   };
+   const Case cases[] = {
+      {PIPE_FORMAT_NONE, nir_type_float32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, 4, 4},
+      {PIPE_FORMAT_R32G32B32A32_UINT, nir_type_uint32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, 4, 4},
+      {PIPE_FORMAT_R32_UINT, nir_type_uint32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_R32, 2, 1},
+      {PIPE_FORMAT_R8_UINT, nir_type_uint32, 32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8,
+       AGX_G17P_BUFFER_TEXTURE_RAW_NONE, 0, 0},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(c.fmt);
+      const uint32_t texels_per_page = AIL_PAGESIZE >> c.elsize_log2;
+      const uint32_t map =
+         (uint32_t(BufferGraphEvaluator::map_address / AIL_PAGESIZE)
+          << AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT) |
+         c.elsize_log2;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "non-sf long imageLoad");
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *coord = nir_vec4(&b, idx, zero, zero, zero);
+      nir_def *res = nir_bindless_image_load(
+         &b, 4, c.bits, handle, coord, zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = c.fmt,
+         .access = ACCESS_NON_WRITEABLE, .dest_type = c.dtype);
+      nir_store_global(&b, res, nir_imm_int64(&b, 0x200000));
+      lower_buffer_shader(b.shader, true, false, false);
+
+      /* Guaranteed non-sparse non-long raw views still bypass the bitmap. */
+      if (c.plain_raw_mode != AGX_G17P_BUFFER_TEXTURE_RAW_NONE) {
+         BufferGraphEvaluator plain;
+         plain.index = 3;
+         plain.elements = 4 * texels_per_page;
+         plain.tail = 0;
+         plain.rgb32 = c.plain_raw_mode;
+         plain.sparse = 0;
+         plain.list(&nir_shader_get_entrypoint(b.shader)->body);
+         EXPECT_EQ(plain.map_reads, 0u);
+         ASSERT_EQ(plain.outputs.size(), 1u);
+         for (unsigned ch = 0; ch < c.words_per_texel; ++ch)
+            EXPECT_EQ(plain.outputs[0][ch],
+                      BufferGraphEvaluator::raw_word(
+                         uint64_t(plain.index) * c.words_per_texel + ch));
+      }
+
+      /* Sparse RAW_LONG_* views must query the residency bitmap and zero
+       * unbound pages (page 1) while returning raw data on bound pages (0). */
+      for (uint32_t page : {0u, 1u}) {
+         BufferGraphEvaluator eval;
+         eval.index = page * texels_per_page + 4u;
+         eval.elements = 4 * texels_per_page;
+         eval.tail = 0;
+         eval.rgb32 = c.long_mode;
+         eval.sparse = map;
+         eval.bound_pages = 0x5;
+         eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+         EXPECT_EQ(eval.map_reads, 1u);
+         ASSERT_EQ(eval.outputs.size(), 1u);
+         if (page == 1) {
+            for (unsigned ch = 0; ch < 4; ++ch)
+               EXPECT_EQ(eval.outputs[0][ch], 0u);
+         } else if (c.words_per_texel > 0) {
+            for (unsigned ch = 0; ch < c.words_per_texel; ++ch)
+               EXPECT_EQ(eval.outputs[0][ch],
+                         BufferGraphEvaluator::raw_word(
+                            uint64_t(eval.index) * c.words_per_texel + ch));
+         } else {
+            const uint32_t w = BufferGraphEvaluator::raw_word(eval.index / 4);
+            const uint32_t byte = (w >> (8 * (eval.index & 3))) & 0xffu;
+            EXPECT_EQ(eval.outputs[0][0], byte);
+         }
+      }
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* Single-fetch loops whose buffer handle is loop-invariant (including handles
+ * computed inside the loop header from root/push constants) unswitch the format
+ * and sparse-residency checks outside the loop so hot raw and hardware 2D
+ * iterations execute branch-free with a single preheader metadata load. */
+TEST(BufferFormatGroups, UnswitchesSingleFetchLoopFormats)
+{
+   const uint32_t elsize_log2 = 2, texels_per_page = AIL_PAGESIZE / 4;
+   const uint32_t sparse_map =
+      (uint32_t(BufferGraphEvaluator::map_address / AIL_PAGESIZE)
+       << AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT) |
+      elsize_log2;
+
+   struct Case {
+      unsigned mask;
+      unsigned comps;
+      bool is_float;
+      bool sparse_feature;
+   };
+   const Case cases[] = {
+      {0x1, 1, false, false},
+      {0x3, 2, false, false},
+      {0x7, 3, false, false},
+      {0xf, 4, false, false},
+      {0x3, 2, true, false},
+      {0xf, 4, true, true},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "mask=" << c.mask << " float=" << c.is_float
+                   << " sparse=" << c.sparse_feature);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "loop buffer unswitch");
+      nir_def *base_idx = nir_load_vertex_id(&b);
+      nir_def *trip = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *zero_vec = nir_replicate(&b, zero, c.comps);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, c.comps, 32);
+
+      /* In-loop invariant handle chain via load_root_agx +
+       * load_global_constant_bounded (mirroring lowered UBO/root bindless
+       * descriptor indexing in Vulkan). */
+      nir_def *root = nir_load_root_agx(&b);
+      nir_def *push_idx =
+         c.is_float
+            ? nir_load_global_constant_bounded(
+                 &b, 1, 32, root, zero, nir_imm_int(&b, 256), .align_mul = 4)
+            : nir_load_global_constant_offset(&b, 1, 32, root, zero,
+                                              .align_mul = 4);
+      nir_def *clamped_idx = nir_umin(&b, push_idx, nir_imm_int(&b, 0xff));
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_ishl_imm(&b, clamped_idx, 7),
+                                .desc_set = 0);
+
+      nir_def *coord = nir_iadd(&b, base_idx, &i_phi->def);
+      nir_tex_instr *tex =
+         buffer_fetch(&b, handle, coord, zero,
+                      c.is_float ? nir_type_float32 : nir_type_uint32);
+      nir_def *val = nir_trim_vector(&b, &tex->def, c.comps);
+      nir_def *acc_next = nir_iadd(&b, &acc_phi->def, val);
+
+      nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, i_next, trip));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_phi_instr_add_src(i_phi, latch, i_next);
+      nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+      nir_phi_instr_add_src(acc_phi, pre, zero_vec);
+      nir_phi_instr_add_src(acc_phi, latch, acc_next);
+      nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, acc_next, nir_imm_int64(&b, 0x200000));
+
+      lower_buffer_shader(b.shader, c.sparse_feature, false, false);
+
+      /* Must have 3 specialized loops (raw, hw 2D, fallback). */
+      unsigned loop_count = 0;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_foreach_block(block, impl) {
+         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+         if (next && next->type == nir_cf_node_loop)
+            ++loop_count;
+      }
+      EXPECT_EQ(loop_count, 3u);
+
+      const uint32_t modes[] = {
+         AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+      };
+      for (uint32_t mode : modes) {
+         for (uint32_t elements : {0u, 5u, 16u}) {
+            BufferGraphEvaluator eval;
+            eval.index = 2;
+            eval.elements = elements;
+            eval.tail = 3;
+            eval.rgb32 = mode;
+            eval.push_word0 = 0;
+            eval.push_word1 = 6; /* 6 iterations */
+            eval.list(&impl->body);
+            ASSERT_EQ(eval.outputs.size(), 1u);
+
+            /* Verify exact per-channel sum across 6 iterations. */
+            const uint32_t one = c.is_float ? 0x3f800000u : 1u;
+            unsigned words_per_texel = 0;
+            if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32)
+               words_per_texel = 1;
+            else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32)
+               words_per_texel = 2;
+            else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)
+               words_per_texel = 3;
+            else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
+               words_per_texel = 4;
+
+            uint32_t expected[4] = {0, 0, 0, 0};
+            for (unsigned iter = 0; iter < 6; ++iter) {
+               const uint32_t coord_i = eval.index + iter;
+               const bool oob = coord_i >= elements;
+               for (unsigned ch = 0; ch < c.comps; ++ch) {
+                  uint32_t v = 0;
+                  if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_NONE) {
+                     v = BufferGraphEvaluator::texture_word(
+                        oob ? UINT32_MAX : coord_i + eval.tail, ch);
+                  } else if (!oob) {
+                     if (ch < words_per_texel)
+                        v = BufferGraphEvaluator::raw_word(
+                           uint64_t(coord_i) * words_per_texel + ch);
+                     else
+                        v = ch == 3 ? one : 0u;
+                  } else {
+                     v = (c.is_float && elements > 0 && ch == 3 &&
+                          words_per_texel < 4)
+                            ? one
+                            : 0u;
+                  }
+                  expected[ch] += v;
+               }
+            }
+            for (unsigned ch = 0; ch < c.comps; ++ch) {
+               EXPECT_EQ(eval.outputs[0][ch], expected[ch])
+                  << "mode=" << mode << " elements=" << elements
+                  << " ch=" << ch;
+            }
+
+            /* Fast-path loops read raw_mode only once before entering the loop. */
+            const bool takes_hw_fast = mode == AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+            const bool takes_raw_fast =
+               elements > 0 &&
+               ((c.mask & 0x8u)
+                   ? mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
+                : (c.mask & ~0x1u) == 0
+                   ? mode != AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+                : (c.mask & ~0x3u) == 0
+                   ? (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32 ||
+                      mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 ||
+                      mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
+                   : (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 ||
+                      mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32));
+            if (takes_raw_fast || takes_hw_fast) {
+               EXPECT_EQ(eval.mode_reads, 1u)
+                  << "mode=" << mode << " elements=" << elements;
+               EXPECT_EQ(eval.size_reads, 1u);
+               if (takes_raw_fast) {
+                  EXPECT_EQ(eval.base_reads, 1u);
+               }
+               if (takes_hw_fast) {
+                  EXPECT_EQ(eval.tail_reads, 1u);
+               }
+            }
+         }
+      }
+
+      /* Sparse RAW_NONE view must take fallback and mask unbound pages. */
+      if (c.sparse_feature) {
+         BufferGraphEvaluator eval;
+         eval.index = texels_per_page - 1u; /* crosses page 0 (bound) -> page 1 (unbound) */
+         eval.elements = 4 * texels_per_page;
+         eval.tail = 0;
+         eval.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+         eval.sparse = sparse_map;
+         eval.bound_pages = 0x1; /* only page 0 bound */
+         eval.push_word0 = 0;
+         eval.push_word1 = 3;
+         eval.list(&impl->body);
+         ASSERT_EQ(eval.outputs.size(), 1u);
+         EXPECT_EQ(eval.map_reads, 3u);
+         for (unsigned ch = 0; ch < c.comps; ++ch) {
+            EXPECT_EQ(eval.outputs[0][ch],
+                      BufferGraphEvaluator::texture_word(texels_per_page - 1u,
+                                                         ch));
+         }
+      }
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* Loops whose texture handle varies per iteration cannot unswitch format. */
+TEST(BufferFormatGroups, SkipsLoopWithVariantBufferHandle)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "variant handle loop");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+   nir_def *handle =
+      nir_bindless_image_agx(&b, nir_ishl_imm(&b, &i_phi->def, 7),
+                             .desc_set = 0);
+   nir_tex_instr *tex = buffer_fetch(&b, handle, &i_phi->def, zero);
+   nir_def *acc_next =
+      nir_iadd(&b, &acc_phi->def, nir_channel(&b, &tex->def, 0));
+   nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+   nir_push_if(&b, nir_uge_imm(&b, i_next, 4));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr_add_src(i_phi, pre, zero);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+   nir_phi_instr_add_src(acc_phi, latch, acc_next);
+   nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+   nir_pop_loop(&b, loop);
+   nir_store_global(&b, acc_next, nir_imm_int64(&b, 0x200000));
+
+   lower_buffer_shader(b.shader, false, false, false);
+
+   unsigned loop_count = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+      if (next && next->type == nir_cf_node_loop)
+         ++loop_count;
+   }
+   EXPECT_EQ(loop_count, 1u);
+   ralloc_free(b.shader);
+}
+
+/* Top-tested loops whose buffer fetch is guarded by an early exit must not
+ * hoist descriptor metadata loads into the preheader (0-trip loops may never
+ * bind the descriptor). */
+TEST(BufferFormatGroups, SkipsConditionalLoopFetch)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "top-tested loop");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *trip = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+   nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+   nir_push_if(&b, nir_uge(&b, &i_phi->def, trip));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_tex_instr *tex = buffer_fetch(&b, handle, &i_phi->def, zero);
+   nir_def *acc_next =
+      nir_iadd(&b, &acc_phi->def, nir_channel(&b, &tex->def, 0));
+   nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr_add_src(i_phi, pre, zero);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+   nir_phi_instr_add_src(acc_phi, latch, acc_next);
+   nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+   nir_pop_loop(&b, loop);
+   nir_store_global(&b, &acc_phi->def, nir_imm_int64(&b, 0x200000));
+
+   lower_buffer_shader(b.shader, false, false, false);
+
+   unsigned loop_count = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_foreach_block(block, impl) {
+      nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+      if (next && next->type == nir_cf_node_loop)
+         ++loop_count;
+   }
+   EXPECT_EQ(loop_count, 1u);
+
+   /* 0-iteration run must never touch any descriptor metadata. */
+   BufferGraphEvaluator eval;
+   eval.index = 0;
+   eval.elements = 4;
+   eval.tail = 0;
+   eval.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+   eval.push_word1 = 0;
+   eval.list(&impl->body);
+   EXPECT_EQ(eval.mode_reads, 0u);
+   EXPECT_EQ(eval.size_reads, 0u);
+   ASSERT_EQ(eval.outputs.size(), 1u);
+   EXPECT_EQ(eval.outputs[0][0], 0u);
+
+   ralloc_free(b.shader);
+}
+
+static unsigned
+count_loops(nir_shader *shader)
+{
+   unsigned loop_count = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+      nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+      if (next && next->type == nir_cf_node_loop)
+         ++loop_count;
+   }
+   return loop_count;
+}
+
+static nir_tex_instr *
+sample_2d(nir_builder *b, nir_texop op, nir_def *coord, nir_def *extra = nullptr)
+{
+   const unsigned num_srcs = extra ? 4 : 3;
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, num_srcs);
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   nir_def *tex_h = nir_bindless_image_agx(b, nir_imm_int(b, 0), .desc_set = 1);
+   nir_def *samp_h = nir_bindless_sampler_agx(
+      b, nir_imm_int(b, 32), nir_imm_intN_t(b, 28, 16), .desc_set = 1);
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+   if (extra) {
+      tex->src[3] = nir_tex_src_for_ssa(
+         op == nir_texop_txb ? nir_tex_src_bias : nir_tex_src_lod, extra);
+   }
+   nir_def_init(&tex->instr, &tex->def, op == nir_texop_lod ? 2 : 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return tex;
+}
+
+/* Loops containing barriers must not be unswitched across format branches:
+ * when lanes (or subgroups within a workgroup) take different buffer format
+ * paths, splitting a workgroup or subgroup barrier across divergent branches
+ * deadlocks the GPU. */
+TEST(BufferFormatGroups, SkipsLoopWithBarrierAndDivergentHandle)
+{
+   struct Case {
+      mesa_scope exec_scope;
+      mesa_scope mem_scope;
+      bool non_uniform_flag;
+   };
+   const Case cases[] = {
+      {SCOPE_WORKGROUP, SCOPE_WORKGROUP, true},
+      {SCOPE_WORKGROUP, SCOPE_WORKGROUP, false},
+      {SCOPE_SUBGROUP, SCOPE_SUBGROUP, true},
+      {SCOPE_NONE, SCOPE_WORKGROUP, true},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "exec=" << c.exec_scope << " mem=" << c.mem_scope
+                   << " nonuniform=" << c.non_uniform_flag);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop barrier unswitch");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *desc_idx = nir_iand_imm(&b, lane, 1);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_ishl_imm(&b, desc_idx, 7),
+                                .desc_set = 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+      nir_tex_instr *tex = buffer_fetch(&b, handle, &i_phi->def, zero);
+      tex->texture_non_uniform = c.non_uniform_flag;
+      nir_barrier(&b, .execution_scope = c.exec_scope,
+                  .memory_scope = c.mem_scope,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *acc_next =
+         nir_iadd(&b, &acc_phi->def, nir_channel(&b, &tex->def, 0));
+      nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+      nir_push_if(&b, nir_uge_imm(&b, i_next, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_phi_instr_add_src(i_phi, latch, i_next);
+      nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_phi_instr_add_src(acc_phi, latch, acc_next);
+      nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, acc_next, nir_imm_int64(&b, 0x200000));
+
+      lower_buffer_shader(b.shader, false, false, false);
+      EXPECT_EQ(count_loops(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Loops containing subgroup cross-lane operations (subgroupAdd / reduce,
+ * inclusive_scan, ballot, shuffle, vote) must not be unswitched across format
+ * branches: with a lane-divergent buffer handle, splitting the loop partitions
+ * active lanes across separate copies and produces wrong cross-lane results. */
+TEST(BufferFormatGroups, SkipsLoopWithSubgroupOpsAndDivergentHandle)
+{
+   enum SubgroupOp { OP_REDUCE, OP_SCAN, OP_BALLOT, OP_SHUFFLE, OP_VOTE };
+   for (bool non_uniform_flag : {true, false}) {
+      for (SubgroupOp op : {OP_REDUCE, OP_SCAN, OP_BALLOT, OP_SHUFFLE, OP_VOTE}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "op=" << op << " nonuniform=" << non_uniform_flag);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "loop subgroup unswitch");
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_def *lane = nir_load_local_invocation_index(&b);
+         nir_def *desc_idx = nir_iand_imm(&b, lane, 1);
+         nir_def *handle =
+            nir_bindless_image_agx(&b, nir_ishl_imm(&b, desc_idx, 7),
+                                   .desc_set = 0);
+
+         nir_block *pre = nir_cursor_current_block(b.cursor);
+         nir_loop *loop = nir_push_loop(&b);
+         nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+         nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+         nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+         nir_tex_instr *tex = buffer_fetch(&b, handle, &i_phi->def, zero);
+         tex->texture_non_uniform = non_uniform_flag;
+         nir_def *v = nir_channel(&b, &tex->def, 0);
+         nir_def *lane_val = nullptr;
+         switch (op) {
+         case OP_REDUCE:
+            lane_val = nir_reduce(&b, v, .reduction_op = nir_op_iadd);
+            break;
+         case OP_SCAN:
+            lane_val = nir_inclusive_scan(&b, v, .reduction_op = nir_op_iadd);
+            break;
+         case OP_BALLOT:
+            lane_val = nir_ballot(&b, 1, 32, nir_ine_imm(&b, v, 0));
+            break;
+         case OP_SHUFFLE:
+            lane_val = nir_shuffle(&b, v, nir_ixor(&b, lane, nir_imm_int(&b, 1)));
+            break;
+         case OP_VOTE:
+            lane_val = nir_b2i32(&b, nir_vote_any(&b, 1, nir_ine_imm(&b, v, 0)));
+            break;
+         }
+         nir_def *acc_next = nir_iadd(&b, &acc_phi->def, lane_val);
+         nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+         nir_push_if(&b, nir_uge_imm(&b, i_next, 4));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_block *latch = nir_cursor_current_block(b.cursor);
+
+         nir_phi_instr_add_src(i_phi, pre, zero);
+         nir_phi_instr_add_src(i_phi, latch, i_next);
+         nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+         nir_phi_instr_add_src(acc_phi, pre, zero);
+         nir_phi_instr_add_src(acc_phi, latch, acc_next);
+         nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+         nir_pop_loop(&b, loop);
+         nir_store_global(&b, acc_next, nir_imm_int64(&b, 0x200000));
+
+         lower_buffer_shader(b.shader, false, false, false);
+         EXPECT_EQ(count_loops(b.shader), 1u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* Fragment loops with explicit derivatives (ddx/ddy and fine/coarse variants)
+ * or implicit-LOD texture ops must not be unswitched across format branches,
+ * since splitting quads across branches breaks neighbor derivatives. An
+ * explicit-LOD texture op (txl) in the same fragment loop still unswitches. */
+TEST(BufferFormatGroups, SkipsFragmentLoopWithDerivativesOrImplicitLod)
+{
+   enum FragOp {
+      OP_DDX,
+      OP_DDY,
+      OP_DDX_FINE,
+      OP_DDY_FINE,
+      OP_DDX_COARSE,
+      OP_DDY_COARSE,
+      OP_TEX,
+      OP_TXB,
+      OP_LOD,
+      OP_TXL_SAFE,
+   };
+   const FragOp ops[] = {
+      OP_DDX,        OP_DDY,       OP_DDX_FINE, OP_DDY_FINE, OP_DDX_COARSE,
+      OP_DDY_COARSE, OP_TEX,       OP_TXB,      OP_LOD,      OP_TXL_SAFE,
+   };
+
+   for (FragOp op : ops) {
+      SCOPED_TRACE(op);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "frag loop deriv unswitch");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *zero_f = nir_imm_float(&b, 0.0f);
+      nir_def *pos = nir_load_frag_coord(&b);
+      nir_def *uv = nir_trim_vector(&b, pos, 2);
+      nir_def *desc_idx =
+         nir_iand_imm(&b, nir_f2u32(&b, nir_channel(&b, pos, 0)), 1);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_ishl_imm(&b, desc_idx, 7),
+                                .desc_set = 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+      nir_tex_instr *tex =
+         buffer_fetch(&b, handle, &i_phi->def, zero, nir_type_float32);
+      tex->texture_non_uniform = true;
+      nir_def *v = nir_channel(&b, &tex->def, 0);
+      nir_def *extra = nullptr;
+      switch (op) {
+      case OP_DDX:
+         extra = nir_ddx(&b, v);
+         break;
+      case OP_DDY:
+         extra = nir_ddy(&b, v);
+         break;
+      case OP_DDX_FINE:
+         extra = nir_ddx_fine(&b, v);
+         break;
+      case OP_DDY_FINE:
+         extra = nir_ddy_fine(&b, v);
+         break;
+      case OP_DDX_COARSE:
+         extra = nir_ddx_coarse(&b, v);
+         break;
+      case OP_DDY_COARSE:
+         extra = nir_ddy_coarse(&b, v);
+         break;
+      case OP_TEX:
+         extra = nir_channel(&b, &sample_2d(&b, nir_texop_tex, uv)->def, 0);
+         break;
+      case OP_TXB:
+         extra = nir_channel(
+            &b, &sample_2d(&b, nir_texop_txb, uv, nir_imm_float(&b, 1.5f))->def,
+            0);
+         break;
+      case OP_LOD:
+         extra = nir_channel(&b, &sample_2d(&b, nir_texop_lod, uv)->def, 0);
+         break;
+      case OP_TXL_SAFE:
+         extra =
+            nir_channel(&b, &sample_2d(&b, nir_texop_txl, uv, zero_f)->def, 0);
+         break;
+      }
+      nir_def *acc_next = nir_fadd(&b, &acc_phi->def, nir_fadd(&b, v, extra));
+      nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+      nir_push_if(&b, nir_uge_imm(&b, i_next, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_phi_instr_add_src(i_phi, latch, i_next);
+      nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+      nir_phi_instr_add_src(acc_phi, pre, zero_f);
+      nir_phi_instr_add_src(acc_phi, latch, acc_next);
+      nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, acc_next, nir_imm_int64(&b, 0x200000));
+
+      lower_buffer_shader(b.shader, false, false, false);
+      EXPECT_EQ(count_loops(b.shader), op == OP_TXL_SAFE ? 3u : 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Loops with atomic, coherent, or volatile memory accesses must not be
+ * unswitched across format branches. */
+TEST(BufferFormatGroups, SkipsLoopWithAtomicCoherentOrVolatileAccess)
+{
+   enum MemOp {
+      OP_GLOBAL_ATOMIC,
+      OP_SHARED_ATOMIC,
+      OP_COHERENT_LOAD,
+      OP_VOLATILE_STORE,
+      OP_ATOMIC_SHARED_LOAD,
+   };
+   const MemOp ops[] = {
+      OP_GLOBAL_ATOMIC,  OP_SHARED_ATOMIC,      OP_COHERENT_LOAD,
+      OP_VOLATILE_STORE, OP_ATOMIC_SHARED_LOAD,
+   };
+
+   for (MemOp op : ops) {
+      SCOPED_TRACE(op);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop mem ordering unswitch");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_ishl_imm(&b, nir_iand_imm(&b, lane, 1), 7),
+                                .desc_set = 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+      nir_tex_instr *tex = buffer_fetch(&b, handle, &i_phi->def, zero);
+      tex->texture_non_uniform = true;
+      nir_def *v = nir_channel(&b, &tex->def, 0);
+      nir_def *extra = v;
+      switch (op) {
+      case OP_GLOBAL_ATOMIC:
+         extra = nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x300000), v,
+                                   .atomic_op = nir_atomic_op_iadd);
+         break;
+      case OP_SHARED_ATOMIC:
+         extra = nir_shared_atomic(&b, 32, zero, v,
+                                   .atomic_op = nir_atomic_op_iadd);
+         break;
+      case OP_COHERENT_LOAD:
+         extra = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x300000),
+                                 .access = ACCESS_COHERENT, .align_mul = 4);
+         break;
+      case OP_VOLATILE_STORE:
+         nir_store_global(&b, v, nir_imm_int64(&b, 0x300000),
+                          .access = ACCESS_VOLATILE, .align_mul = 4);
+         break;
+      case OP_ATOMIC_SHARED_LOAD:
+         extra = nir_load_shared(&b, 1, 32, zero, .access = ACCESS_ATOMIC,
+                                 .align_mul = 4);
+         break;
+      }
+      nir_def *acc_next = nir_iadd(&b, &acc_phi->def, extra);
+      nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+      nir_push_if(&b, nir_uge_imm(&b, i_next, 4));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_phi_instr_add_src(i_phi, latch, i_next);
+      nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_phi_instr_add_src(acc_phi, latch, acc_next);
+      nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, acc_next, nir_imm_int64(&b, 0x200000));
+
+      lower_buffer_shader(b.shader, false, false, false);
+      EXPECT_EQ(count_loops(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Normal compute loops without lane-dependent, barrier, derivative, or
+ * atomic/coherent/volatile operations still unswitch cleanly and compute exact
+ * per-lane results on both raw and hardware 2D buffer paths. */
+TEST(BufferFormatGroups, UnswitchesSafeComputeLoop)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "safe compute loop unswitch");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *handle =
+      nir_bindless_image_agx(&b, nir_ishl_imm(&b, nir_iand_imm(&b, lane, 1), 7),
+                             .desc_set = 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+
+   nir_tex_instr *tex = buffer_fetch(&b, handle, &i_phi->def, zero);
+   tex->texture_non_uniform = true;
+   nir_def *acc_next =
+      nir_iadd(&b, &acc_phi->def, nir_channel(&b, &tex->def, 0));
+   nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+   nir_push_if(&b, nir_uge_imm(&b, i_next, 4));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr_add_src(i_phi, pre, zero);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_instr_insert(nir_before_block(hdr), &i_phi->instr);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+   nir_phi_instr_add_src(acc_phi, latch, acc_next);
+   nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+
+   nir_pop_loop(&b, loop);
+   nir_store_global(&b, acc_next, nir_imm_int64(&b, 0x200000));
+
+   lower_buffer_shader(b.shader, false, false, false);
+   EXPECT_EQ(count_loops(b.shader), 3u);
+
+   for (uint32_t mode : {AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+                         AGX_G17P_BUFFER_TEXTURE_RAW_NONE}) {
+      BufferGraphEvaluator eval;
+      eval.index = mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 ? 0 : 1;
+      eval.elements = 8;
+      eval.tail = 2;
+      eval.rgb32 = mode;
+      eval.list(&nir_shader_get_entrypoint(b.shader)->body);
+      ASSERT_EQ(eval.outputs.size(), 1u);
+      EXPECT_EQ(eval.mode_reads, 1u);
+      EXPECT_EQ(eval.size_reads, 1u);
+      uint32_t expected = 0;
+      for (uint32_t i = 0; i < 4; ++i) {
+         expected += mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
+                        ? BufferGraphEvaluator::raw_word(uint64_t(i) * 4)
+                        : BufferGraphEvaluator::texture_word(i + eval.tail, 0);
+      }
+      EXPECT_EQ(eval.outputs[0][0], expected);
+   }
+
+   ralloc_free(b.shader);
 }

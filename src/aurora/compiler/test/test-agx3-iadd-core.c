@@ -829,7 +829,7 @@ test_m5_imad(void)
    CHECK(!agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
    d.dest_64 = false;
    d.src_a_16 = true;
-   CHECK(!agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
+   CHECK(agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
    d.src_a_16 = false;
    d.src_c_cache = d.src_c_kill = true;
    CHECK(!agx3_imad_encode(AGX_ISA_ENCODING_AGX3C,&d,out,&len));

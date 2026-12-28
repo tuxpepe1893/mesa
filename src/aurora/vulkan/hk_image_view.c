@@ -1711,6 +1711,16 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
        (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       hk_g17p_storage_note_storage_view(dev, image);
    }
+   if (unlikely(!(view->vk.create_flags &
+                  VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+                (view->vk.create_flags &
+                 VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                image->sparse_lazy_storage_ro &&
+                __atomic_load_n(&image->sparse_ro_only,
+                                __ATOMIC_ACQUIRE) != 0)) {
+      hk_sparse_alias_promote_image_rw(dev, image);
+   }
    if (view->plane_count == 1 && view->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
        !ail_is_view_compatible(
           &image->planes[view->planes[0].image_plane].layout,

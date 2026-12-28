@@ -10,6 +10,7 @@
 #include "aurora/lib/agx_device.h"
 #include <sys/types.h>
 #include "hk_private.h"
+#include "hk_video_v4l2.h"
 #include "util/os_misc.h"
 #include "vk_physical_device.h"
 #include "vk_sync.h"
@@ -101,8 +102,11 @@ struct hk_physical_device {
       uint64_t invalidate_delta;
    } budget_sample;
 
-   struct hk_queue_family queue_families[3];
+   struct hk_queue_family queue_families[4];
    uint8_t queue_family_count;
+
+   /* Probed V4L2 M2M hardware HEVC encoder capabilities (apple-ave, etc.). */
+   struct hk_video_encode_caps video_encode;
 
    /* Kernel queue limits with DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES, zero
     * when the kernel does not report them. */

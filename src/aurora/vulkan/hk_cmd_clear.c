@@ -449,7 +449,9 @@ hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
    const uint32_t meta_tile_h_log2 = util_logbase2(meta_tile.height_el);
    const uint32_t blocksize_log2 = util_logbase2(blocksize_B);
    const enum agx_barrier barrier =
-      agx_chip_elide_app_dispatch_barrier(dev->dev.chip)
+      (agx_chip_is_agx2(dev->dev.chip) ||
+       agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) &&
+      hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
          ? AGX_BARRIER_OVERLAP
          : AGX_BARRIER_ALL;
 

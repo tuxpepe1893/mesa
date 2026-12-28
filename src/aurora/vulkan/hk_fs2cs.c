@@ -869,6 +869,7 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
       !agx_cdm_ordering_memory_scope(&dev->dev) &&
       !HK_PERF(dev, FULLCDMBARRIER) && !open_cs->pending_indirect.size &&
+      !open_cs->has_unflushed_sparse_xfer_dst &&
       open_cs->current == open_cs->weak_barrier_end;
    if (war_weak_order) {
       /* Pure WAR (earlier shader texture read -> this pass's disjoint PBE
@@ -892,9 +893,14 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
        open_cs->pending_gfx_visibility_flush ||
        open_cs->pending_image_write_flush ||
+       (open_cs->pending_xfer_visibility_flush &&
+        open_cs->has_unflushed_sparse_xfer_dst) ||
        (open_cs->pending_att_flush && !att_deferred)) {
+      const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, open_cs);
       const bool flush_mem =
-         alias_scope || open_cs->pending_gfx_visibility_alias;
+         alias_scope || open_cs->pending_gfx_visibility_alias ||
+         open_cs->has_unflushed_sparse_xfer_dst ||
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
       if (unlikely(open_cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, open_cs);
       if (hk_cdm_visibility_flush_needed(dev, open_cs, flush_mem)) {
@@ -907,7 +913,8 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
          open_cs->overlap_precomp_end = NULL;
       }
       if (!agx2 && !flush_mem)
-         hk_cdm_note_alias_site(cmd, open_cs);
+         hk_cdm_note_alias_site_flags(
+            cmd, open_cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
       open_cs->pending_att_flush = false;
       open_cs->pending_gfx_visibility_flush = false;
       open_cs->pending_gfx_visibility_alias = false;
@@ -3993,6 +4000,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
        * for RAW wait calculation, then prune all Z/S footprints before
        * hk_sync_end_rendering() commits written pass records. */
       vdm_cs->sync.att_bloom = color_att_bloom;
+      open_cs->sync.reads_images = true;
+      open_cs->sync.writes_images = true;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
                                         read_bloom, cdm_ro_stages);
@@ -4006,6 +4015,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       cmd->sync.kind_override = stream_kinds;
 
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+      if (cdm_cs) {
+         cdm_cs->sync.reads_images = true;
+         cdm_cs->sync.writes_images = true;
+      }
       bool dispatched = cdm_cs != NULL;
       uint32_t emitted = 0;
       for (uint32_t d = 0; d < draw_count && dispatched; ++d) {

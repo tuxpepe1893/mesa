@@ -746,6 +746,10 @@ instr_safe_for_clone(nir_instr *instr, bool cond_uniform,
       case nir_intrinsic_store_zs_agx:
       case nir_intrinsic_store_output:
       case nir_intrinsic_store_per_vertex_output:
+      /* AGX3 vertex output protocols (g17p_user_output_protocol /
+       * g17p_position_protocol / early_vertex_outputs) forbid duplicating
+       * static UVS stores across a versioned if/else. */
+      case nir_intrinsic_store_uvs_agx:
       case nir_intrinsic_barrier:
       case nir_intrinsic_demote:
       case nir_intrinsic_demote_if:
@@ -2208,7 +2212,8 @@ agx_nir_opt_coarse_dynamic_bounds(nir_shader *nir, bool fold_byte_offsets)
       return false;
 
    if (nir->info.stage != MESA_SHADER_COMPUTE &&
-       nir->info.stage != MESA_SHADER_FRAGMENT)
+       nir->info.stage != MESA_SHADER_FRAGMENT &&
+       nir->info.stage != MESA_SHADER_VERTEX)
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);

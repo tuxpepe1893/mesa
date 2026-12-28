@@ -436,7 +436,9 @@ struct agx_shader_info {
    uint32_t innermost_loop_ra_spill_ops;
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
+   uint32_t loop_device_loads;
    uint32_t shared_loads;
+   uint16_t remat_readonly_local_loads;
    uint32_t waits;
    uint32_t nonloop_sample_overlaps;
    uint32_t nonloop_sample_issue_dist;

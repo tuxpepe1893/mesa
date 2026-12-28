@@ -162,6 +162,9 @@ bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_pair_cond_tex(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
+bool agx_nir_opt_hoist_fanin_alu_ex(struct nir_shader *shader,
+                                    bool earliest_in_block,
+                                    bool *placed_early_out);
 bool agx_nir_has_pack_disjoint_phi_candidate(struct nir_shader *shader);
 bool agx_nir_opt_pack_disjoint_phis(struct nir_shader *shader);
 bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
@@ -217,6 +220,12 @@ bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
 bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
                                     enum agx_isa_encoding encoding,
                                     bool aggressive);
+bool agx_nir_has_hoist_before_loops_candidate(struct nir_shader *shader);
+bool agx_nir_opt_hoist_before_loops_ex(struct nir_shader *shader,
+                                       enum agx_isa_encoding encoding,
+                                       unsigned *saved_halves_out);
+bool agx_nir_opt_hoist_before_loops(struct nir_shader *shader,
+                                    enum agx_isa_encoding encoding);
 bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_sink_to_lca_for_encoding(struct nir_shader *shader,
                                           enum agx_isa_encoding encoding);
@@ -620,12 +629,13 @@ bool agx_nir_cmat_supported(struct nir_shader *s);
 /* One reusable exchange buffer, including the compact reduction path. */
 #define AGX_CMAT_WG_SHARED_BYTES 8192
 bool agx_nir_lower_cmat_dimensions(struct nir_shader *s, unsigned *sg_m,
-                                   unsigned *sg_n, bool *pairing, bool allow_pairing);
+                                   unsigned *sg_n, bool *pairing,
+                                   bool allow_pairing, bool robust_ssbo);
 bool agx_nir_lower_cmat_tensor(struct nir_shader *s, bool pairing,
                                unsigned wg_sg_m, unsigned wg_sg_n,
                                bool use_tiled16);
 bool agx_nir_lower_cmat_flexible(struct nir_shader *s, bool *pairing,
-                                 bool allow_pairing);
+                                 bool allow_pairing, bool robust_ssbo);
 
 bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool support_lod_bias,
@@ -652,6 +662,8 @@ bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);
 bool agx_nir_opt_unswitch_affine_clamps(struct nir_shader *shader);
 bool agx_nir_opt_unswitch_block_clamps(struct nir_shader *shader);
 bool agx_nir_shrink_memory_loads(struct nir_shader *nir, bool byte_offsets);
+bool agx_nir_shrink_memory_loads_ex(struct nir_shader *nir, bool byte_offsets,
+                                    bool preserve_shared);
 
 bool agx_nir_merge_global_words(struct nir_shader *shader);
 bool agx_nir_merge_global_words_ex(struct nir_shader *shader,
@@ -710,7 +722,14 @@ bool agx_nir_opt_log_sqrt(struct nir_shader *shader);
 bool agx_nir_opt_sink_varyings(struct nir_shader *shader, bool is_agx3);
 bool agx_nir_opt_coarse_dynamic_bounds(struct nir_shader *shader,
                                        bool fold_byte_offsets);
+bool agx_nir_opt_divergent_record_bounds(struct nir_shader *shader,
+                                         bool fold_byte_offsets);
+bool agx_nir_opt_divergent_record_bounds_ex(struct nir_shader *shader,
+                                            bool fold_byte_offsets,
+                                            unsigned max_records);
 bool agx_nir_opt_sqrt_threshold_guards(struct nir_shader *shader,
                                        bool allow_preamble,
                                        unsigned max_preamble_halves,
                                        uint16_t *push_count);
+bool agx_nir_opt_narrow_widening_phis(struct nir_shader *shader,
+                                      bool allow_float);

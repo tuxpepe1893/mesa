@@ -180,7 +180,8 @@ hk_CmdPreprocessGeneratedCommandsEXT(
 static bool
 hk_generated_can_overlap(const struct hk_device *dev)
 {
-   return agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+   return (agx_chip_is_agx2(dev->dev.chip) ||
+           agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) &&
           hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER);
 }
 

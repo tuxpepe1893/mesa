@@ -1254,13 +1254,13 @@ static const struct target_cfg all_targets[] = {
    {"AGX3D", AGX_ISA_ENCODING_AGX3C, true},
 };
 
-static bool
-agx3_binary_has_mnemonic(const struct agx_shader_part *part,
-                         const struct target_cfg *t,
-                         enum agx3_mnemonic wanted)
+static unsigned
+agx3_binary_count_mnemonic(const struct agx_shader_part *part,
+                           const struct target_cfg *t,
+                           enum agx3_mnemonic wanted)
 {
    if (t->enc == AGX_ISA_ENCODING_AGX2)
-      return false;
+      return 0;
 
    const bool m6 = t->emit_agx3d;
    const bool m5 = t->enc == AGX_ISA_ENCODING_AGX3C && !m6;
@@ -1271,15 +1271,24 @@ agx3_binary_has_mnemonic(const struct agx_shader_part *part,
          : (m5 ? agx3c_instr_length : agx3b_instr_length);
    const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
    uint64_t f[AGX3_MAX_FIELDS];
+   unsigned count = 0;
    for (size_t off = 0; off < part->info.main_size;) {
       int len = length_fn(code + off, part->info.main_size - off, NULL);
       if (len <= 0)
          break;
       if (agx3_decode(tbl, code + off, (unsigned)len, wanted, f) >= 0)
-         return true;
+         count++;
       off += (size_t)len;
    }
-   return false;
+   return count;
+}
+
+static bool
+agx3_binary_has_mnemonic(const struct agx_shader_part *part,
+                         const struct target_cfg *t,
+                         enum agx3_mnemonic wanted)
+{
+   return agx3_binary_count_mnemonic(part, t, wanted) > 0;
 }
 
 static void
@@ -1482,6 +1491,209 @@ test_compile_all_targets_fragment(void)
    }
 }
 
+static nir_def *
+emit_rt_switch_18arm(nir_builder *b, nir_def *mat, nir_def *sbt_ptr,
+                     nir_def *idx_ptr, nir_def *vtx_ptr, nir_def *inst_ptr,
+                     nir_def *res_ptr, nir_def *inst_off, nir_def *flag,
+                     unsigned lo, unsigned n)
+{
+   if (n == 1) {
+      const enum gl_access_qualifier ro =
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                    ACCESS_RESTRICT);
+      /* 16 arms load 32x3 header (+16..+24); 2 arms load two scalars (+16,+24). */
+      const bool narrow_hdr = (lo == 17 || lo == 18);
+      nir_def *hx, *hy, *hz;
+      if (narrow_hdr) {
+         hx = nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, sbt_ptr, 16),
+                                       .align_mul = 4);
+         hz = nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, sbt_ptr, 24),
+                                       .align_mul = 4);
+         hy = nir_imm_int(b, lo * 17);
+      } else {
+         nir_def *hdr =
+            nir_load_global_constant(b, 3, 32, nir_iadd_imm(b, sbt_ptr, 16),
+                                     .align_mul = 4);
+         hx = nir_channel(b, hdr, 0);
+         hy = nir_channel(b, hdr, 1);
+         hz = nir_channel(b, hdr, 2);
+      }
+
+      nir_def *tex16 = nir_u2u16(b, nir_ubfe_imm(b, hx, 0, 16));
+      nir_def *prim = nir_ushr_imm(b, hz, 16);
+
+      /* Dependent index load. */
+      nir_def *tri_addr =
+         nir_iadd(b, idx_ptr, nir_ishl_imm(b, nir_u2u64(b, prim), 3));
+      nir_def *tri =
+         nir_load_global(b, 4, 16, tri_addr, .access = ro, .align_mul = 8);
+
+      /* Guarded fire-and-forget residency counter atomic identical across all 18 arms. */
+      nir_push_if(b, flag);
+      nir_def *atom_addr =
+         nir_iadd(b, res_ptr, nir_ishl_imm(b, nir_u2u64(b, nir_u2u32(b, tex16)), 2));
+      nir_global_atomic(b, 32, atom_addr, nir_imm_int(b, 1),
+                        .access = ACCESS_COHERENT,
+                        .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(b, NULL);
+
+      /* Post-atomic O2W rows: 17 arms load scalar at +32; arm 18 loads 32x4 at +32. */
+      nir_def *inst_addr = nir_iadd(b, inst_ptr, nir_u2u64(b, inst_off));
+      nir_def *r0 =
+         nir_load_global(b, 4, 32, inst_addr, .access = ro, .align_mul = 16);
+      nir_def *r1 = nir_load_global(b, 4, 32, nir_iadd_imm(b, inst_addr, 16),
+                                    .access = ro, .align_mul = 16);
+      nir_def *r2x, *r2_extra;
+      if (lo == 18) {
+         nir_def *r2 =
+            nir_load_global(b, 4, 32, nir_iadd_imm(b, inst_addr, 32),
+                            .access = ro, .align_mul = 16);
+         r2x = nir_channel(b, r2, 0);
+         r2_extra = nir_fadd(b, nir_channel(b, r2, 1),
+                             nir_fadd(b, nir_channel(b, r2, 2),
+                                      nir_channel(b, r2, 3)));
+      } else {
+         r2x = nir_load_global(b, 1, 32, nir_iadd_imm(b, inst_addr, 32),
+                               .access = ro, .align_mul = 4);
+         r2_extra = nir_imm_float(b, (float)lo * 0.25f);
+      }
+
+      /* 3 vertex normal loads + transform + normalize shared across all 18 arms. */
+      nir_def *v0_addr =
+         nir_iadd(b, vtx_ptr,
+                  nir_ishl_imm(b, nir_u2u64(b, nir_u2u32(b, nir_channel(b, tri, 0))), 4));
+      nir_def *v1_addr =
+         nir_iadd(b, vtx_ptr,
+                  nir_ishl_imm(b, nir_u2u64(b, nir_u2u32(b, nir_channel(b, tri, 1))), 4));
+      nir_def *v0 =
+         nir_load_global(b, 3, 32, v0_addr, .access = ro, .align_mul = 4);
+      nir_def *v1 =
+         nir_load_global(b, 3, 32, v1_addr, .access = ro, .align_mul = 4);
+      nir_def *n0 = nir_fadd(b, nir_channel(b, v0, 0), nir_channel(b, v1, 0));
+      nir_def *n1 = nir_fadd(b, nir_channel(b, v0, 1), nir_channel(b, v1, 1));
+      nir_def *n2 = nir_fadd(b, nir_channel(b, v0, 2), nir_channel(b, v1, 2));
+
+      nir_def *wx = nir_ffma(b, n0, nir_channel(b, r0, 0),
+                             nir_ffma(b, n1, nir_channel(b, r0, 1),
+                                      nir_fmul(b, n2, nir_channel(b, r0, 2))));
+      nir_def *wy = nir_ffma(b, n0, nir_channel(b, r1, 0),
+                             nir_ffma(b, n1, nir_channel(b, r1, 1),
+                                      nir_fmul(b, n2, nir_channel(b, r1, 2))));
+      nir_def *wz = nir_ffma(b, n0, r2x, nir_imm_float(b, 0.5f));
+      nir_def *inv_len =
+         nir_frsq(b, nir_ffma(b, wx, wx, nir_ffma(b, wy, wy, nir_fmul(b, wz, wz))));
+      nir_def *shade =
+         nir_fadd(b, nir_fmul(b, nir_fadd(b, wx, nir_fadd(b, wy, wz)), inv_len),
+                  nir_u2f32(b, nir_u2u32(b, tex16)));
+
+      return nir_fadd(b, nir_fmul_imm(b, shade, 1.0f + (float)lo * 0.125f),
+                      nir_fadd(b, nir_u2f32(b, hy), r2_extra));
+   }
+
+   nir_push_if(b, nir_ult_imm(b, mat, lo + n / 2));
+   nir_def *a = emit_rt_switch_18arm(b, mat, sbt_ptr, idx_ptr, vtx_ptr, inst_ptr,
+                                     res_ptr, inst_off, flag, lo, n / 2);
+   nir_push_else(b, NULL);
+   nir_def *c =
+      emit_rt_switch_18arm(b, mat, sbt_ptr, idx_ptr, vtx_ptr, inst_ptr, res_ptr,
+                           inst_off, flag, lo + n / 2, n - n / 2);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, a, c);
+}
+
+/* End-to-end 19-arm divergent material switch (1 stub + 18 body arms):
+ * verifies that pass ordering + narrow-into-wide load slicing collapse 18
+ * guarded atomics into 1 cross-material coalesced atomic and hoist shared SBT
+ * header slices, index loads, O2W matrix rows, and vertex loads out of the
+ * switch across AGX2, AGX3B, AGX3C, and AGX3D. */
+static void
+test_compile_switch_19arm_hoist_and_coalesce(void)
+{
+   for (unsigned ti = 0; ti < ARRAY_SIZE(all_targets); ++ti) {
+      const struct target_cfg *t = &all_targets[ti];
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs_rt_switch_19arm");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *sbt_base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *vtx_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *inst_ptr = nir_load_preamble(&b, 1, 64, .base = 12);
+      nir_def *res_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *mat = nir_umod_imm(&b, gid, 19);
+      nir_def *flag = nir_ine_imm(&b, nir_iand_imm(&b, gid, 32), 0);
+      nir_def *sbt_ptr =
+         nir_iadd(&b, sbt_base, nir_ishl_imm(&b, nir_u2u64(&b, mat), 6));
+      nir_def *inst_off = nir_ishl_imm(&b, nir_iand_imm(&b, gid, 255), 6);
+
+      nir_push_if(&b, nir_ieq_imm(&b, mat, 0));
+      nir_def *stub = nir_imm_float(&b, 0.0f);
+      nir_push_else(&b, NULL);
+      nir_def *body = emit_rt_switch_18arm(&b, mat, sbt_ptr, idx_ptr, vtx_ptr,
+                                           inst_ptr, res_ptr, inst_off, flag,
+                                           1, 18);
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, stub, body);
+      nir_store_global(&b, res,
+                       nir_iadd(&b, out_ptr, nir_ishl_imm(&b, nir_u2u64(&b, gid), 2)),
+                       .write_mask = 1, .align_mul = 4);
+
+      if (t->enc != AGX_ISA_ENCODING_AGX2)
+         agx_preprocess_nir_g17p(b.shader);
+      else
+         agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = t->enc;
+      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+      if (t->emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      CHECK(ok);
+      if (ok) {
+         CHECK(part.binary != NULL && part.info.binary_size > 0);
+         CHECK(part.info.uses_global_atomics);
+         CHECK(part.info.stats.spills == 0);
+
+         if (t->enc != AGX_ISA_ENCODING_AGX2) {
+            const unsigned n_atom =
+               agx3_binary_count_mnemonic(&part, t, AGX3_MN_atomicdev);
+            const unsigned n_sred =
+               agx3_binary_count_mnemonic(&part, t, AGX3_MN_sRediadd);
+            const unsigned n_lddev =
+               agx3_binary_count_mnemonic(&part, t, AGX3_MN_lddev);
+            const unsigned n_bcast =
+               agx3_binary_count_mnemonic(&part, t, AGX3_MN_simdbcast);
+            if (getenv("AGX_TEST_STATS")) {
+               printf("[%s] cs_rt_switch_19arm: instrs=%u bytes=%u regs=%u "
+                      "spills=%u atomicdev=%u sRediadd=%u lddev=%u bcast=%u\n",
+                      t->name, part.info.stats.instrs, part.info.binary_size,
+                      part.info.nr_gprs, part.info.stats.spills, n_atom, n_sred,
+                      n_lddev, n_bcast);
+            }
+            CHECK(n_atom == 1);
+            CHECK(n_sred >= 2 && n_sred <= 4);
+            CHECK(n_bcast == 0);
+            /* 16 surviving scalar SBT .y loads + 1 surviving O2W 32x3 + 8
+             * hoisted root loads = 25 total (down from 144 before hoisting). */
+            CHECK(n_lddev <= 30);
+         }
+         free(part.binary);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1495,6 +1707,7 @@ main(void)
    test_divergent_loop_exit_single_lane_guards();
    test_compile_all_targets_compute();
    test_compile_all_targets_fragment();
+   test_compile_switch_19arm_hoist_and_coalesce();
 
    if (failures) {
       fprintf(stderr, "FAILED: %u check(s) failed\n", failures);

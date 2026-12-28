@@ -79,6 +79,10 @@ static struct {
    unsigned deep_callables;
    /* The record that the innermost of them calls is all zero. */
    bool null_record;
+   /* Narrow shared-site payload copy + pure-triangle SSA barycentrics test. */
+   bool narrow_shared;
+   /* Pure-triangle recursive continuation barycentrics spill/restore test. */
+   bool recursive_bary;
 } test;
 
 struct payload {
@@ -866,6 +870,199 @@ emit_deep_callables(nir_builder *b, mesa_shader_stage stage, unsigned which)
    }
 }
 
+static void
+emit_narrow_shared(nir_builder *b, mesa_shader_stage stage, unsigned which)
+{
+   const struct glsl_type *uvec4 = glsl_vector_type(GLSL_TYPE_UINT, 4);
+   if (stage == MESA_SHADER_RAYGEN) {
+      nir_variable *p =
+         nir_variable_create(b->shader, nir_var_shader_call_data_out, uvec4, "p");
+      nir_variable *q =
+         nir_variable_create(b->shader, nir_var_shader_call_data_out, uvec4, "q");
+      /* Trailing 16-dword dynamic local array placed after both payloads. */
+      nir_variable *trailing = nir_local_variable_create(
+         b->impl, glsl_array_type(glsl_uint_type(), 16, 0), "trailing");
+      nir_deref_instr *td = nir_build_deref_var(b, trailing);
+
+      nir_def *launch = nir_channel(b, nir_load_ray_launch_id(b), 0);
+      nir_def *acc = nir_iadd_imm(b, nir_imul_imm(b, launch, 7), 1);
+      for (unsigned i = 0; i < 16; ++i) {
+         nir_store_deref(b, nir_build_deref_array_imm(b, td, i),
+                         nir_iadd_imm(b, acc, i * 13 + 5), 0x1);
+      }
+      nir_def *zero = nir_imm_float(b, 0.0f);
+      nir_def *dir = nir_imm_vec3(b, 0.0f, 0.0f, 1.0f);
+
+      /* Two trace sites with distinct payloads (p and q) so shared-site must
+       * copy through the narrowed window. w0 is read-only input, w1 is
+       * hit-only conditional output (miss leaves raygen's pre-trace value!),
+       * w2 is dead, w3 is read-write. */
+      for (unsigned s = 0; s < 2; ++s) {
+         nir_variable *pv = s == 0 ? p : q;
+         nir_def *in0 = nir_iadd_imm(b, acc, s * 17 + 3);
+         nir_def *in1 = nir_ixor(b, acc, nir_imm_int(b, 0xabc0u + s));
+         nir_def *in2 = nir_imul_imm(b, acc, 0xdead);
+         nir_def *in3 = nir_iadd_imm(b, acc, 0x200 + s);
+         nir_store_var(b, pv, nir_vec4(b, in0, in1, in2, in3), 0xf);
+         nir_trace_ray(b, nir_imm_int64(b, 0x100000000ull),
+                       nir_imm_int(b, SpvRayFlagsOpaqueKHRMask),
+                       nir_imm_int(b, 0xff), nir_imm_int(b, 0),
+                       nir_imm_int(b, 0), nir_imm_int(b, 0),
+                       nir_vec3(b, nir_iadd_imm(b, acc, s), zero, zero),
+                       nir_imm_float(b, 0.001f), dir, nir_imm_float(b, 100.0f),
+                       &nir_build_deref_var(b, pv)->def);
+         nir_def *out = nir_load_var(b, pv);
+         acc = nir_iadd(b, nir_imul_imm(b, acc, 31),
+                        nir_ixor(b, nir_channel(b, out, 1),
+                                 nir_channel(b, out, 3)));
+      }
+      nir_def *tval = nir_load_deref(
+         b, nir_build_deref_array(b, td, nir_iand_imm(b, acc, 15)));
+      nir_store_global(b, nir_ixor(b, acc, tval),
+                       nir_imm_int64(b, (uintptr_t)&result), .align_mul = 4);
+      return;
+   }
+
+   nir_variable *in =
+      nir_variable_create(b->shader, nir_var_shader_call_data_in, uvec4, "in");
+   nir_def *pv = nir_load_var(b, in);
+   nir_def *w0 = nir_channel(b, pv, 0);
+   nir_def *w3 = nir_channel(b, pv, 3);
+
+   if (stage == MESA_SHADER_MISS) {
+      /* Miss reads w0 and w3, writes ONLY w3 (leaves w1 untouched!). */
+      nir_def *new_w3 = nir_iadd(b, nir_ixor(b, w3, nir_imm_int(b, 0x55aa)), w0);
+      nir_store_var(b, in, nir_vec4(b, w0, nir_channel(b, pv, 1),
+                                    nir_imm_int(b, 0x7777), new_w3), 0x8);
+      return;
+   }
+
+   CHECK(stage == MESA_SHADER_CLOSEST_HIT);
+   nir_variable *bary_var = nir_variable_create(
+      b->shader, nir_var_ray_hit_attrib, glsl_vector_type(GLSL_TYPE_UINT, 2),
+      "bary");
+   nir_def *bary = nir_load_var(b, bary_var);
+   nir_def *prim = nir_load_primitive_id(b);
+   nir_def *long_v = emit_long_code(b, nir_iadd(b, w0, w3), prim, 0x1235,
+                                    test.callee_length);
+   nir_def *new_w1 = nir_ixor(b, nir_channel(b, bary, 0),
+                              nir_imul_imm(b, nir_channel(b, bary, 1), 3));
+   nir_def *new_w2 = nir_imul_imm(b, prim, 99); /* dead store! */
+   nir_def *new_w3 = nir_iadd(b, long_v, new_w1);
+   nir_store_var(b, in, nir_vec4(b, w0, new_w1, new_w2, new_w3), 0xe);
+}
+
+static uint32_t
+run_narrow_shared_reference(uint32_t launch)
+{
+   uint32_t acc = launch * 7 + 1;
+   uint32_t trailing[16];
+   for (unsigned i = 0; i < 16; ++i)
+      trailing[i] = acc + i * 13 + 5;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      uint32_t w0 = acc + s * 17 + 3;
+      uint32_t w1 = acc ^ (0xabc0u + s);
+      uint32_t w3 = acc + 0x200 + s;
+      uint32_t h = scene(acc + s);
+      if (h & 1) {
+         uint32_t prim = primitive(h, 0);
+         uint32_t b0 = prim ^ 0x1357u;
+         uint32_t b1 = prim * 7u + 3u;
+         uint32_t long_v = long_code(w0 + w3, prim, 0x1235, test.callee_length);
+         w1 = b0 ^ (b1 * 3u);
+         w3 = long_v + w1;
+      } else {
+         w3 = (w3 ^ 0x55aau) + w0;
+      }
+      acc = acc * 31u + (w1 ^ w3);
+   }
+   return acc ^ trailing[acc & 15];
+}
+
+static void
+emit_recursive_bary(nir_builder *b, mesa_shader_stage stage)
+{
+   const struct glsl_type *uvec2 = glsl_vector_type(GLSL_TYPE_UINT, 2);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *dir = nir_imm_vec3(b, 0.0f, 0.0f, 1.0f);
+
+   if (stage == MESA_SHADER_RAYGEN) {
+      nir_variable *p =
+         nir_variable_create(b->shader, nir_var_shader_call_data_out, uvec2, "p");
+      nir_def *launch = nir_channel(b, nir_load_ray_launch_id(b), 0);
+      nir_def *seed = nir_iadd_imm(b, nir_imul_imm(b, launch, 11), 3);
+      nir_store_var(b, p, nir_vec2(b, nir_imm_int(b, 0), seed), 0x3);
+      nir_trace_ray(b, nir_imm_int64(b, 0x100000000ull),
+                    nir_imm_int(b, SpvRayFlagsOpaqueKHRMask),
+                    nir_imm_int(b, 0xff), nir_imm_int(b, 0),
+                    nir_imm_int(b, 0), nir_imm_int(b, 0),
+                    nir_vec3(b, seed, zero, zero),
+                    nir_imm_float(b, 0.001f), dir, nir_imm_float(b, 100.0f),
+                    &nir_build_deref_var(b, p)->def);
+      nir_def *out = nir_load_var(b, p);
+      nir_store_global(b, nir_channel(b, out, 1),
+                       nir_imm_int64(b, (uintptr_t)&result), .align_mul = 4);
+      return;
+   }
+
+   nir_variable *in =
+      nir_variable_create(b->shader, nir_var_shader_call_data_in, uvec2, "in");
+   nir_def *pv = nir_load_var(b, in);
+   nir_def *depth = nir_channel(b, pv, 0);
+   nir_def *val = nir_channel(b, pv, 1);
+
+   if (stage == MESA_SHADER_MISS) {
+      nir_store_var(b, in, nir_vec2(b, depth, nir_ixor(b, val, nir_imm_int(b, 0x4242))),
+                    0x2);
+      return;
+   }
+
+   CHECK(stage == MESA_SHADER_CLOSEST_HIT);
+   nir_variable *bary_var = nir_variable_create(
+      b->shader, nir_var_ray_hit_attrib, uvec2, "bary");
+   nir_def *bary = nir_load_var(b, bary_var);
+   nir_def *b0 = nir_channel(b, bary, 0);
+   nir_def *b1 = nir_channel(b, bary, 1);
+
+   nir_variable *sub =
+      nir_variable_create(b->shader, nir_var_shader_call_data_out, uvec2, "sub");
+   nir_push_if(b, nir_ieq_imm(b, depth, 0));
+   nir_store_var(b, sub, nir_vec2(b, nir_imm_int(b, 1), nir_iadd_imm(b, val, 19)),
+                 0x3);
+   nir_trace_ray(b, nir_imm_int64(b, 0x100000000ull),
+                 nir_imm_int(b, SpvRayFlagsOpaqueKHRMask),
+                 nir_imm_int(b, 0xff), nir_imm_int(b, 0),
+                 nir_imm_int(b, 0), nir_imm_int(b, 0),
+                 nir_vec3(b, nir_iadd_imm(b, val, 19), zero, zero),
+                 nir_imm_float(b, 0.001f), dir, nir_imm_float(b, 100.0f),
+                 &nir_build_deref_var(b, sub)->def);
+   nir_def *child = nir_channel(b, nir_load_var(b, sub), 1);
+   /* Use parent's barycentrics AFTER nested trace (must survive spill!). */
+   nir_def *rec_res = nir_iadd(b, nir_imul_imm(b, b0, 5),
+                               nir_ixor(b, b1, child));
+   nir_push_else(b, NULL);
+   nir_def *leaf_res = nir_ixor(b, b0, nir_iadd(b, b1, val));
+   nir_pop_if(b, NULL);
+   nir_store_var(b, in, nir_vec2(b, depth, nir_if_phi(b, rec_res, leaf_res)), 0x2);
+}
+
+static uint32_t
+run_recursive_bary_trace(uint32_t depth, uint32_t val)
+{
+   uint32_t h = scene(val);
+   if (!(h & 1))
+      return val ^ 0x4242u;
+   uint32_t prim = primitive(h, 0);
+   uint32_t b0 = prim ^ 0x1357u;
+   uint32_t b1 = prim * 7u + 3u;
+   if (depth == 0) {
+      uint32_t child = run_recursive_bary_trace(1, val + 19u);
+      return b0 * 5u + (b1 ^ child);
+   }
+   return b0 ^ (b1 + val);
+}
+
 VkResult __wrap_vk_pipeline_shader_stage_to_nir(
    struct vk_device *dev, VkPipelineCreateFlags2KHR flags,
    const VkPipelineShaderStageCreateInfo *stage,
@@ -881,7 +1078,11 @@ __wrap_vk_pipeline_shader_stage_to_nir(
 {
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->stage);
    nir_builder b = nir_builder_init_simple_shader(stage, nir_options, "stage");
-   if (test.deep_callables)
+   if (test.narrow_shared)
+      emit_narrow_shared(&b, stage, info->pName[0] - '0');
+   else if (test.recursive_bary)
+      emit_recursive_bary(&b, stage);
+   else if (test.deep_callables)
       emit_deep_callables(&b, stage, info->pName[0] - '0');
    else if (test.callables)
       emit_callables(&b, stage, info->pName[0] - '0');
@@ -980,6 +1181,13 @@ run_ray_query(struct interp *s, nir_intrinsic_instr *intr, nir_const_value *dest
          dest[0].u32 = committed ? s->committed_primitive
                                  : primitive(s->scene, s->candidate);
          break;
+      case nir_ray_query_value_intersection_barycentrics: {
+         const uint32_t p = committed ? s->committed_primitive
+                                      : primitive(s->scene, s->candidate);
+         dest[0].u32 = p ^ 0x1357u;
+         dest[1].u32 = p * 7u + 3u;
+         break;
+      }
       case nir_ray_query_value_intersection_t:
          dest[0].f32 = committed && !s->committed ? 100.0f : 1.0f;
          break;
@@ -1671,6 +1879,191 @@ check_shared_boxes(void)
    }
 }
 
+/* Verify shared-site payload window narrowing, conditional copy-back
+ * soundness, and zero-scratch SSA triangle barycentrics end-to-end. */
+static void
+check_narrow_shared_site(void)
+{
+   static const uint32_t code[5] = {SpvMagicNumber, 0x00010400, 0, 1, 0};
+
+   memset(&test, 0, sizeof(test));
+   test.narrow_shared = true;
+   test.callee_length = 12000;
+
+   VkShaderModule module;
+   const VkShaderModuleCreateInfo module_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(code), .pCode = code,
+   };
+   CHECK(vk_common_CreateShaderModule(hk_device_to_handle(&dev), &module_info,
+                                      NULL, &module) == VK_SUCCESS);
+   const uint32_t none = VK_SHADER_UNUSED_KHR;
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      STAGE(RAYGEN, "0"), STAGE(CLOSEST_HIT, "0"), STAGE(MISS, "0"),
+   };
+   const VkRayTracingShaderGroupCreateInfoKHR groups[] = {
+      GROUP(GENERAL, 0, none, none, none),
+      GROUP(TRIANGLES_HIT_GROUP, none, 1, none, none),
+      GROUP(GENERAL, 2, none, none, none),
+   };
+   const VkRayTracingPipelineCreateInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+      .stageCount = ARRAY_SIZE(stages), .pStages = stages,
+      .groupCount = ARRAY_SIZE(groups), .pGroups = groups,
+      .maxPipelineRayRecursionDepth = 1,
+      .layout = vk_pipeline_layout_to_handle(layout),
+   };
+   VkPipeline handle;
+   kernel = NULL;
+   CHECK(hk_CreateRayTracingPipelinesKHR(hk_device_to_handle(&dev), VK_NULL_HANDLE,
+                                         VK_NULL_HANDLE, 1, &info, NULL,
+                                         &handle) == VK_SUCCESS);
+   CHECK(kernel);
+   nir_validate_shader(kernel, "narrow shared site");
+
+   /* Shared site must activate (1 trace), barycentrics must NEVER be written
+    * to scratch, and window must NOT duplicate the 64 B trailing local array. */
+   unsigned traces = 0, bary_stores = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(kernel)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_rq_initialize)
+            traces++;
+         if (intr->intrinsic == nir_intrinsic_rq_load &&
+             nir_intrinsic_ray_query_value(intr) ==
+                nir_ray_query_value_intersection_barycentrics) {
+            nir_foreach_use(u, &intr->def) {
+               nir_instr *parent = nir_src_use_instr(u);
+               if (parent->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(parent)->intrinsic ==
+                      nir_intrinsic_store_scratch)
+                  bary_stores++;
+            }
+         }
+      }
+   }
+   CHECK(traces == 1);
+   CHECK(bary_stores == 0);
+
+   struct hk_ray_tracing_pipeline *pipeline =
+      hk_ray_tracing_pipeline_from_handle(handle);
+   /* Without narrowing, window alone is 96 B (two payloads + 64 B trailing
+    * array, stack_size >= 240 B); narrowed window is 16 B (stack_size <= 160 B). */
+   CHECK(pipeline->stack_size <= 160);
+
+   uint8_t records[ARRAY_SIZE(groups)][64] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(groups); ++i)
+      memcpy(records[i], &pipeline->groups[i].handle,
+             sizeof(pipeline->groups[i].handle));
+   const VkTraceRaysIndirectCommand2KHR command = {
+      .raygenShaderRecordAddress = (uintptr_t)records[0],
+      .raygenShaderRecordSize = 64,
+      .missShaderBindingTableAddress = (uintptr_t)records[2],
+      .missShaderBindingTableSize = 64,
+      .missShaderBindingTableStride = 64,
+      .hitShaderBindingTableAddress = (uintptr_t)records[1],
+      .hitShaderBindingTableSize = 64,
+      .hitShaderBindingTableStride = 64,
+      .width = 1024, .height = 4, .depth = 1,
+   };
+
+   struct interp *s = create_interp();
+   for (unsigned x = 0; x < 64; ++x) {
+      const uint32_t expected = run_narrow_shared_reference(x);
+      run_launch(s, &command, x);
+      if (result != expected) {
+         fprintf(stderr, "launch %u: %08x, expected %08x (narrow shared, chip %u)\n",
+                 x, result, expected, dev.dev.chip);
+         ++failures;
+         break;
+      }
+   }
+   destroy_interp(s);
+
+   ralloc_free(kernel);
+   pipeline->base.ops->destroy(&dev.vk, &pipeline->base, NULL);
+   vk_common_DestroyShaderModule(hk_device_to_handle(&dev), module, NULL);
+}
+
+/* Verify pure-triangle recursive closest-hit in continuation mode preserves
+ * parent barycentrics across a nested trace that hits a different triangle. */
+static void
+check_recursive_barycentrics(void)
+{
+   static const uint32_t code[5] = {SpvMagicNumber, 0x00010400, 0, 1, 0};
+
+   memset(&test, 0, sizeof(test));
+   test.recursive_bary = true;
+
+   VkShaderModule module;
+   const VkShaderModuleCreateInfo module_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(code), .pCode = code,
+   };
+   CHECK(vk_common_CreateShaderModule(hk_device_to_handle(&dev), &module_info,
+                                      NULL, &module) == VK_SUCCESS);
+   const uint32_t none = VK_SHADER_UNUSED_KHR;
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      STAGE(RAYGEN, "0"), STAGE(CLOSEST_HIT, "0"), STAGE(MISS, "0"),
+   };
+   const VkRayTracingShaderGroupCreateInfoKHR groups[] = {
+      GROUP(GENERAL, 0, none, none, none),
+      GROUP(TRIANGLES_HIT_GROUP, none, 1, none, none),
+      GROUP(GENERAL, 2, none, none, none),
+   };
+   const VkRayTracingPipelineCreateInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+      .stageCount = ARRAY_SIZE(stages), .pStages = stages,
+      .groupCount = ARRAY_SIZE(groups), .pGroups = groups,
+      .maxPipelineRayRecursionDepth = 4,
+      .layout = vk_pipeline_layout_to_handle(layout),
+   };
+   VkPipeline handle;
+   kernel = NULL;
+   CHECK(hk_CreateRayTracingPipelinesKHR(hk_device_to_handle(&dev), VK_NULL_HANDLE,
+                                         VK_NULL_HANDLE, 1, &info, NULL,
+                                         &handle) == VK_SUCCESS);
+   CHECK(kernel);
+   nir_validate_shader(kernel, "recursive barycentrics");
+
+   struct hk_ray_tracing_pipeline *pipeline =
+      hk_ray_tracing_pipeline_from_handle(handle);
+   uint8_t records[ARRAY_SIZE(groups)][64] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(groups); ++i)
+      memcpy(records[i], &pipeline->groups[i].handle,
+             sizeof(pipeline->groups[i].handle));
+   const VkTraceRaysIndirectCommand2KHR command = {
+      .raygenShaderRecordAddress = (uintptr_t)records[0],
+      .raygenShaderRecordSize = 64,
+      .missShaderBindingTableAddress = (uintptr_t)records[2],
+      .missShaderBindingTableSize = 64,
+      .missShaderBindingTableStride = 64,
+      .hitShaderBindingTableAddress = (uintptr_t)records[1],
+      .hitShaderBindingTableSize = 64,
+      .hitShaderBindingTableStride = 64,
+      .width = 1024, .height = 4, .depth = 1,
+   };
+
+   struct interp *s = create_interp();
+   for (unsigned x = 0; x < 64; ++x) {
+      const uint32_t expected = run_recursive_bary_trace(0, x * 11u + 3u);
+      run_launch(s, &command, x);
+      if (result != expected) {
+         fprintf(stderr, "launch %u: %08x, expected %08x (recursive bary, chip %u)\n",
+                 x, result, expected, dev.dev.chip);
+         ++failures;
+         break;
+      }
+   }
+   destroy_interp(s);
+
+   ralloc_free(kernel);
+   pipeline->base.ops->destroy(&dev.vk, &pipeline->base, NULL);
+   vk_common_DestroyShaderModule(hk_device_to_handle(&dev), module, NULL);
+}
+
 static void VKAPI_CALL
 get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *props)
 {
@@ -1737,6 +2130,8 @@ main(void)
 
       check_locals();
       check_shared_boxes();
+      check_narrow_shared_site();
+      check_recursive_barycentrics();
 
       for (unsigned null_record = 0; null_record < 2; ++null_record) {
          check_callables(1, null_record);

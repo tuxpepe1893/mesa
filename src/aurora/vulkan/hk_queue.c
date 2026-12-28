@@ -46,6 +46,7 @@
 #include "hk_physical_device.h"
 #include "hk_query_pool.h"
 #include "hk_sparse.h"
+#include "hk_video.h"
 #include "vk_enum_to_str.h"
 
 #include <errno.h>
@@ -3235,7 +3236,7 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
             b->dev, b->alias_table, b->va->size_B, b->alias_ops.data,
             util_dynarray_num_elements(&b->alias_ops,
                                        struct hk_sparse_alias_bind_op),
-            b->image != NULL && b->image->sparse_ro_only,
+            b->image,
             &deferred_alias_drop);
       }
 
@@ -4153,10 +4154,11 @@ hk_QueueWaitIdle(VkQueue _queue)
    if (vk_device_is_lost(&dev->vk))
       return vk_device_check_status_after_wait(&dev->vk);
 
-   if (!vk_queue_has_immediate_submit(&queue->vk) ||
+   if (queue->is_video_encode || !vk_queue_has_immediate_submit(&queue->vk) ||
        vk_queue_is_emulated(&queue->vk) || !queue->drm.syncobj) {
       VkResult res = vk_common_QueueWaitIdle(_queue);
-      if (res == VK_SUCCESS && dev->host_qcopy_enabled) {
+      if (res == VK_SUCCESS && dev->host_qcopy_enabled &&
+          !queue->is_video_encode) {
          struct vk_queue *real =
             queue->vk.real_queue ? queue->vk.real_queue : &queue->vk;
          hk_host_qcopy_worker_wait_idle(dev,
@@ -4281,6 +4283,8 @@ hk_sibling_eligible(struct hk_device *dev, const struct hk_queue *queue,
 
          /* A zero barrier names every command of earlier ioctls. */
          const struct hk_sync_resolved *r = resolved++;
+         if (r->ta_split)
+            return false;
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             if ((r->prior[sq] && r->prior[sq] <= base[sq]) ||
                 r->barrier[sq] == 0)
@@ -4501,7 +4505,8 @@ hk_queue_host_writes_need_flush(struct hk_device *dev, struct hk_queue *queue,
 
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-      if (other != queue && !vk_queue_is_emulated(iter) &&
+      if (other != queue && !other->is_video_encode &&
+          !vk_queue_is_emulated(iter) &&
           hk_queue_maybe_in_flight(
              dev, other, p_atomic_read_u64(&other->drm.timeline_value)))
          return true;
@@ -4803,6 +4808,9 @@ hk_host_qcopy_other_work_idle(struct hk_device *dev,
          if (queued)
             return false;
       }
+
+      if (queue->is_video_encode)
+         continue;
 
       const uint64_t submitted = p_atomic_read_u64(&queue->drm.timeline_value);
       if (submitted > p_atomic_read_u64(&queue->drm.signalled_value)) {
@@ -5132,6 +5140,8 @@ hk_device_unflushed_bda_seq(struct hk_device *dev,
    uint64_t max_seq = 0;
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (q->is_video_encode)
+         continue;
       const uint64_t seq =
          __atomic_load_n(&q->host_qcopy.unpublished_bda_seq, __ATOMIC_ACQUIRE);
       if (seq > max_seq)
@@ -6329,7 +6339,8 @@ hk_device_wait_host_qcopy_idle(struct hk_device *dev)
 
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
-      hk_host_qcopy_worker_wait_idle(dev, queue);
+      if (!queue->is_video_encode)
+         hk_host_qcopy_worker_wait_idle(dev, queue);
    }
 }
 
@@ -7286,6 +7297,8 @@ hk_device_has_unpublished_qcopy_cdm(struct hk_device *dev,
       return false;
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (q->is_video_encode)
+         continue;
       if (__atomic_load_n(&q->host_qcopy.unpublished_dst_write_cdm,
                           __ATOMIC_ACQUIRE) != 0)
          return true;
@@ -7317,6 +7330,8 @@ hk_device_has_active_events(struct hk_device *dev)
    bool any = false;
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (q->is_video_encode)
+         continue;
       const uint64_t pt = p_atomic_read(&q->drm.last_event_point);
       if (!pt)
          continue;
@@ -8703,7 +8718,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_render_res
-                      ? sizeof(struct drm_asahi_cmd_render_g18)
+                      ? sizeof(struct agx_drm_cmd_render_g18_staged)
                       : sizeof(struct drm_asahi_cmd_render_staged));
                if (unlikely(cs->fused_copy != NULL))
                   has_fused_copy_candidates = true;
@@ -8737,7 +8752,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_compute_res
                       ? sizeof(struct drm_asahi_cmd_compute_g18)
-                      : sizeof(struct drm_asahi_cmd_compute_with_prior));
+                      : queue->sync.compute_ta_barriers
+                           ? sizeof(struct drm_asahi_cmd_compute_with_ta_prior)
+                           : sizeof(struct drm_asahi_cmd_compute_with_prior));
                if (native_attachments) {
                   est_payload_bytes +=
                      sizeof(struct drm_asahi_cmd_header) +
@@ -9038,8 +9055,11 @@ check_ts_aliases:
          }
          const size_t cdm_est =
             sizeof(struct drm_asahi_cmd_header) +
-            (has_g18_compute_res ? sizeof(struct drm_asahi_cmd_compute_g18)
-                                 : sizeof(struct drm_asahi_cmd_compute_with_prior));
+            (has_g18_compute_res
+                ? sizeof(struct drm_asahi_cmd_compute_g18)
+                : queue->sync.compute_ta_barriers
+                     ? sizeof(struct drm_asahi_cmd_compute_with_ta_prior)
+                     : sizeof(struct drm_asahi_cmd_compute_with_prior));
          VkResult mat_res = hk_queue_materialize_ts_aliases(
             dev, queue, submit, &mat_submit, mat_mask, stream_count,
             &strip_mask, &strip_mask_heap, &fb_reasons, stripped_qcopy,
@@ -9694,7 +9714,7 @@ check_ts_aliases:
          if (vk_queue_is_emulated(iter))
             continue;
          const struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-         if (other != queue && other != as)
+         if (other != queue && other != as && !other->is_video_encode)
             other_non_emulated_queues++;
       }
    }
@@ -10440,7 +10460,8 @@ check_ts_aliases:
    uint64_t submit_flushed_cdm_ord = 0;
    const bool sib_rewrite = sib_remap || sib_target != 0;
    const bool agx3_note_cdm_cover =
-      sib_target == 0 && agx_chip_agx3_path(dev->dev.chip) &&
+      sib_target == 0 &&
+      (agx_chip_agx3_path(dev->dev.chip) || dev->dev.aurora_v2 != NULL) &&
       !queue->sync.serialize && queue->sync.exact_prior;
    /* flush_sstt runs with vdm_barrier = BARRIER_NONE / prior_vdm = 0, so it
     * does not cover prior renders and must not advance ta_cdm_cover. */
@@ -10868,6 +10889,28 @@ check_ts_aliases:
                nr_cdm++;
                continue;
             }
+            if (sync->ta_split && queue->sync.compute_ta_barriers &&
+                queue->sync.exact_prior && !queue->sync.serialize &&
+                sib_target == 0) {
+               const uint64_t fs_ord = hk_drm_render_prefix(
+                  kq_base[HK_SYNC_VDM], header.vdm_barrier, cmd.prior_vdm);
+               const uint64_t ta_ord = hk_drm_render_prefix(
+                  kq_base[HK_SYNC_VDM], sync->barrier_ta[HK_SYNC_VDM],
+                  ta_command_prior[HK_SYNC_VDM]);
+               if (ta_ord > fs_ord) {
+                  assert(ta_ord <= kq_base[HK_SYNC_VDM] + nr_vdm);
+                  struct drm_asahi_cmd_compute_with_ta_prior cmd_ta = {
+                     .base = cmd,
+                     .prior_vdm_ta = ta_ord,
+                  };
+                  header.size = sizeof(cmd_ta);
+                  util_dynarray_append(payload, header);
+                  util_dynarray_append_array(payload, uint8_t, &cmd_ta,
+                                             header.size);
+                  nr_cdm++;
+                  continue;
+               }
+            }
             util_dynarray_append(payload, header);
             util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
             nr_cdm++;
@@ -11029,18 +11072,21 @@ check_ts_aliases:
                (sync->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE ||
                 sync->prior[HK_SYNC_VDM] != 0);
 
-            /* HAL300 (M5 and G18G without G18_RESOURCES scratch payload): the
+            /* HAL300/HAL400 (M5 and G18G; on drm/aurora G18G scratch renders
+             * also carry stage prefixes in agx_drm_cmd_render_g18_staged): the
              * vertex half's own render and compute prefixes, when they are
              * narrower than the whole render's, so its tiling can overlap the
              * fragment/compute work only its fragment half depends on.
              * Supersedes the single-subqueue forms below. */
+            const bool g18_staged_cap =
+               !g18_render_scratch || dev->dev.aurora_v2 != NULL;
             const bool cdm_stage_split =
                sync->ta_split &&
                (sync->barrier_ta[HK_SYNC_CDM] != sync->barrier[HK_SYNC_CDM] ||
                 sync->prior_ta[HK_SYNC_CDM] != sync->prior[HK_SYNC_CDM] ||
                 ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
             bool m5_staged_v2 =
-               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               agx_chip_hal300_path(dev->dev.chip) && g18_staged_cap &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                !m5_frag_barriers_only &&
                (dev->dev.params.features &
@@ -11048,29 +11094,31 @@ check_ts_aliases:
                sync->ta_split;
             bool stage_prefixes =
                !m5_staged_v2 && !m5_frag_barriers_only &&
-               agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
+               agx_chip_hal300_path(dev->dev.chip) && g18_staged_cap &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
                sync->ta_split;
 
-            /* Native HAL200: a render whose vertex half depends on less
-             * compute work than its fragment half (image-only producers
-             * ordered by image barriers, fragment-only destinations) goes as
-             * a staged render: the kernel orders its tiling kick after the
-             * narrower prefixes alone, so its vertex work overlaps compute
-             * work that only its fragment half waits for. Every other render
-             * keeps the forms below, which the kernel can publish directly.
+            /* Native AGX3 (Classic/HAL200) and AGX2 on drm/aurora: a render
+             * whose vertex half depends on less compute work than its fragment
+             * half (image-only producers ordered by image barriers,
+             * fragment-only destinations) goes as a staged render: the kernel
+             * orders its tiling kick after the narrower prefixes alone, so its
+             * vertex work overlaps compute work that only its fragment half
+             * waits for. Every other render keeps the forms below, which the
+             * kernel can publish directly.
              */
+            const bool non_hal300_staged_cap =
+               agx_chip_native_agx3(dev->dev.chip) ||
+               (dev->dev.aurora_v2 != NULL &&
+                !agx_chip_hal300_path(dev->dev.chip));
             bool g17p_staged =
-               agx_chip_native_agx3(dev->dev.chip) &&
+               non_hal300_staged_cap &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-               sync->ta_split &&
-               (sync->barrier_ta[HK_SYNC_CDM] !=
-                   sync->barrier[HK_SYNC_CDM] ||
-                ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
+               cdm_stage_split;
 
             /* The render's vertex half depends on no earlier render while its
              * fragment half does (hk_sync: every render dependency targets
@@ -11126,7 +11174,8 @@ check_ts_aliases:
             const bool partial_ordered =
                queue->sync.load_hazard_frag || g17p_no_overflow;
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
-            if (agx_chip_agx3_path(dev->dev.chip) &&
+            if ((agx_chip_agx3_path(dev->dev.chip) ||
+                 dev->dev.aurora_v2 != NULL) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -11151,7 +11200,7 @@ check_ts_aliases:
                };
                if (hk_drm_agx3_resolve_tiling_prefix(
                       dev->dev.params.features,
-                      agx_chip_native_agx3(dev->dev.chip), sync->ta_split,
+                      non_hal300_staged_cap, sync->ta_split,
                       cdm_stage_split, partial_ordered,
                       queue->sync.load_hazard_frag,
                       queue->sync.ta_waits_previous, cs->m5_vertex_tps,
@@ -11209,11 +11258,15 @@ check_ts_aliases:
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_with_ray_query) == 448);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
+            STATIC_ASSERT(sizeof(struct agx_drm_cmd_render_g18_staged) == 560);
             if (g18_render_scratch) {
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
                 * accept the 528-byte payload carrying the versioned resource
                 * suffix, preserving exact prior ordinals when
-                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised. */
+                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS is also advertised.
+                * On drm/aurora, staged G18 scratch renders append the 32-byte
+                * stage-prefix block (560 bytes total) so tiling overlap stays
+                * active on scratch-bearing renders too. */
                struct drm_asahi_g18_render_resources g18_res =
                   cs->g18_render_resources;
                g18_res.version = 1u;
@@ -11238,24 +11291,52 @@ check_ts_aliases:
                      g18_res.tile_staging_16[t] = 0u;
                   }
                }
-               struct drm_asahi_cmd_render_g18 g18_cmd;
                struct drm_asahi_cmd_header g18_header = header;
-               if (!hk_drm_render_command_g18_pack_priors(
-                      dev->dev.params.features, &cmd.legacy,
-                      queue->sync.exact_prior ? cmd.prior_vdm : 0,
-                      queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
-                      &g18_cmd, &g18_header.size)) {
-                  assert(!"G18 graphics scratch render pack failed");
-                  hk_queue_reset_submit_payload(queue);
-                  hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
-                  free(syncs_heap);
-                  return vk_device_set_lost(
-                     &dev->vk,
-                     "Borealis G18 graphics scratch render pack failed");
+               if (m5_staged_v2 || stage_prefixes) {
+                  const struct drm_asahi_render_stage_prefixes sp = {
+                     .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
+                     .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
+                     .ta_vdm_barrier = ta_vdm_barrier,
+                     .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
+                  };
+                  struct agx_drm_cmd_render_g18_staged g18_staged_cmd;
+                  if (!hk_drm_render_command_g18_pack_staged(
+                         dev->dev.params.features, &cmd.legacy,
+                         queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                         queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
+                         &sp, &g18_staged_cmd, &g18_header.size)) {
+                     assert(!"G18 staged graphics scratch render pack failed");
+                     hk_queue_reset_submit_payload(queue);
+                     hk_cmd_pending_end(dev, pending, queue,
+                                        VK_ERROR_DEVICE_LOST);
+                     free(syncs_heap);
+                     return vk_device_set_lost(
+                        &dev->vk,
+                        "Borealis G18 staged graphics scratch render pack failed");
+                  }
+                  util_dynarray_append(payload, g18_header);
+                  util_dynarray_append_array(payload, uint8_t, &g18_staged_cmd,
+                                             g18_header.size);
+               } else {
+                  struct drm_asahi_cmd_render_g18 g18_cmd;
+                  if (!hk_drm_render_command_g18_pack_priors(
+                         dev->dev.params.features, &cmd.legacy,
+                         queue->sync.exact_prior ? cmd.prior_vdm : 0,
+                         queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
+                         &g18_cmd, &g18_header.size)) {
+                     assert(!"G18 graphics scratch render pack failed");
+                     hk_queue_reset_submit_payload(queue);
+                     hk_cmd_pending_end(dev, pending, queue,
+                                        VK_ERROR_DEVICE_LOST);
+                     free(syncs_heap);
+                     return vk_device_set_lost(
+                        &dev->vk,
+                        "Borealis G18 graphics scratch render pack failed");
+                  }
+                  util_dynarray_append(payload, g18_header);
+                  util_dynarray_append_array(payload, uint8_t, &g18_cmd,
+                                             g18_header.size);
                }
-               util_dynarray_append(payload, g18_header);
-               util_dynarray_append_array(payload, uint8_t, &g18_cmd,
-                                          g18_header.size);
                nr_vdm++;
                continue;
             }
@@ -11477,7 +11558,7 @@ check_ts_aliases:
                      continue;
                   struct hk_queue *other =
                      container_of(iter, struct hk_queue, vk);
-                  if (other == queue || other == as)
+                  if (other == queue || other == as || other->is_video_encode)
                      continue;
                   const uint64_t pt = other->drm.submitted_timeline_value;
                   if (p_atomic_read(&other->drm.id) != UINT32_MAX &&
@@ -11557,7 +11638,8 @@ check_ts_aliases:
             if (vk_queue_is_emulated(iter))
                continue;
             struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-            if (other == queue || other == as || !other->drm.packed_atomic_point)
+            if (other == queue || other == as || other->is_video_encode ||
+                !other->drm.packed_atomic_point)
                continue;
             const uint64_t pt = other->drm.packed_atomic_point;
             uint64_t done = 0;
@@ -12151,7 +12233,7 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
       if (vk_queue_is_emulated(iter))
          continue;
       struct hk_queue *other = container_of(iter, struct hk_queue, vk);
-      if (other == queue || other == as)
+      if (other == queue || other == as || other->is_video_encode)
          continue;
       has_other_queue = true;
       if (hk_other_queue_in_flight(dev, other))
@@ -17572,6 +17654,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             run_vdm_tail_req_vtx_indirect |= first->sync.kind;
          run_vdm_tail_req_vtx_indirect |=
             cmds[i]->sync.req_vtx_indirect[HK_SYNC_VDM].prior;
+         const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+         if (cmds[i]->sync.req_cdm_vdm_ta.cut == first)
+            run_vdm_tail_req[comp_k] |= first->sync.kind;
+         run_vdm_tail_req[comp_k] |= cmds[i]->sync.req_cdm_vdm_ta.prior;
       }
       if (first_post) {
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -17738,6 +17824,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                }
                tmp_vdm_tail_req_vtx_indirect |=
                   cmds[t]->sync.req_vtx_indirect[HK_SYNC_VDM].prior;
+               tmp_vdm_tail_req[util_logbase2(HK_SYNC_COMPUTE)] |=
+                  cmds[t]->sync.req_cdm_vdm_ta.prior;
                if (run_post > 0 &&
                    (cmds[t]->sync.req_vtx_indirect[HK_SYNC_CDM].prior &
                     (HK_SYNC_GFX | HK_SYNC_GFX_MEM))) {
@@ -17882,6 +17970,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                run_vdm_tail_req_vtx_indirect |= bs->sync.kind;
             run_vdm_tail_req_vtx_indirect |=
                cmds[b]->sync.req_vtx_indirect[HK_SYNC_VDM].prior;
+            const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+            if (cmds[b]->sync.req_cdm_vdm_ta.cut == bs)
+               run_vdm_tail_req[comp_k] |= bs->sync.kind;
+            run_vdm_tail_req[comp_k] |= cmds[b]->sync.req_cdm_vdm_ta.prior;
          }
          if (bs_pre)
             run_pre++;
@@ -18222,6 +18314,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
        * wait for, with the chains between them (hk_render_pack_add_ex()). */
       uint16_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
       uint16_t carried_req_vtx_indirect[HK_SYNC_NUM_SQ] = {0};
+      uint16_t carried_req_cdm_vdm_ta = 0;
       unsigned n_pre = 0, n_post = 0, n_stamps = 0;
       struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
       struct agx_timestamp_req lead_req = {0};
@@ -18267,6 +18360,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
                carried_req_vtx_indirect[sq] |=
                   p->cmd.sync.req_vtx_indirect[sq].prior;
+            carried_req_cdm_vdm_ta |= p->cmd.sync.req_cdm_vdm_ta.prior;
             continue;
          }
          if (list_is_empty(&source->control_streams))
@@ -18306,6 +18400,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
                carried_req_vtx_indirect[sq] |=
                   p->cmd.sync.req_vtx_indirect[sq].prior;
+            carried_req_cdm_vdm_ta |= p->cmd.sync.req_cdm_vdm_ta.prior;
             continue;
          }
          const struct hk_cs *pre = NULL, *post = NULL;
@@ -18382,6 +18477,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_vb = pre->sync.vtx_vb;
             dst->sync.vtx_ubo = pre->sync.vtx_ubo;
             dst->sync.vtx_indirect = pre->sync.vtx_indirect;
+            dst->sync.reads_images = pre->sync.reads_images;
+            dst->sync.writes_images = pre->sync.writes_images;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
             dst->sync.indirect_vdm_pre_gfx = pre->sync.indirect_vdm_pre_gfx;
@@ -18411,6 +18508,24 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                           UINT64_MAX);
                }
             }
+            dst->sync.dep_cdm_vdm_ta.prior = pre->sync.dep_cdm_vdm_ta.prior;
+            dst->sync.dep_cdm_vdm_ta.rpack_vdm_img_bloom =
+               pre->sync.dep_cdm_vdm_ta.rpack_vdm_img_bloom;
+            if (carried_req_cdm_vdm_ta && (pre_carry & HK_SYNC_COMPUTE)) {
+               const bool ta_consumer =
+                  (dst->sync.kind & HK_SYNC_COMPUTE) != 0 &&
+                  !(dst->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) &&
+                  !dst->sync.brl_transition && !dst->sync.heap_reset_only;
+               if (ta_consumer) {
+                  hk_sync_dep_merge_prior(&dst->sync.dep_cdm_vdm_ta,
+                                          carried_req_cdm_vdm_ta, UINT64_MAX);
+               } else {
+                  hk_sync_dep_merge_prior(&dst->sync.dep[HK_SYNC_VDM],
+                                          carried_req_cdm_vdm_ta, UINT64_MAX);
+                  hk_sync_dep_merge_prior(&dst->sync.dep_ta[HK_SYNC_VDM],
+                                          carried_req_cdm_vdm_ta, UINT64_MAX);
+               }
+            }
             struct hk_cs *cut =
                hk_render_pack_pre_cdm_cut(&p->cmd, pre, last_cdm);
             /* A hoisted pre stream cannot wait for a moved post stream. */
@@ -18433,6 +18548,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.kind = post->sync.kind;
             dst->sync.heap_slot = post->sync.heap_slot;
             dst->sync.heap_reset_only = post->sync.heap_reset_only;
+            dst->sync.reads_images = post->sync.reads_images;
+            dst->sync.writes_images = post->sync.writes_images;
             dst->sync.xfer_img_bloom = post->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = post->sync.dep[sq].prior;
@@ -18452,6 +18569,15 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                         &dst->sync.dep_ta[sq],
                         post->sync.dep_ta[sq].cut->sync.kind, UINT64_MAX);
                }
+            }
+            dst->sync.dep_cdm_vdm_ta.prior = post->sync.dep_cdm_vdm_ta.prior;
+            dst->sync.dep_cdm_vdm_ta.rpack_vdm_img_bloom =
+               post->sync.dep_cdm_vdm_ta.rpack_vdm_img_bloom;
+            if (m == 0 && item_multi && post->sync.dep_cdm_vdm_ta.cut &&
+                post->sync.dep_cdm_vdm_ta.cut != item) {
+               hk_sync_dep_merge_prior(&dst->sync.dep_cdm_vdm_ta,
+                                       post->sync.dep_cdm_vdm_ta.cut->sync.kind,
+                                       UINT64_MAX);
             }
             /* Reserve space for all hoisted pre streams and the render.
              * The final list below assigns the actual sequence numbers. */
@@ -18552,6 +18678,20 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   } else if (sq == HK_SYNC_VDM && shared_head_vdm &&
                              ireq->cut == item) {
                      carried_req_vtx_indirect[sq] |= shared_head_vdm->sync.kind;
+                  }
+               }
+            }
+            {
+               const struct hk_sync_dep *tareq = &source->sync.req_cdm_vdm_ta;
+               carried_req_cdm_vdm_ta |= p->cmd.sync.req_cdm_vdm_ta.prior;
+               if (m == 0 && run->first_after_head && tareq->cut) {
+                  if (tareq->cut == shared_head_vdm ||
+                      tareq->cut == shared_head_pre) {
+                     carried_req_cdm_vdm_ta |= tareq->cut->sync.kind;
+                     hk_sync_dep_merge_prior(&p->cmd.sync.req_cdm_vdm_ta,
+                                             tareq->cut->sync.kind, UINT64_MAX);
+                  } else if (shared_head_vdm && tareq->cut == item) {
+                     carried_req_cdm_vdm_ta |= shared_head_vdm->sync.kind;
                   }
                }
             }
@@ -18685,6 +18825,13 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                        p->lead_stamp_cs->sync.seq)) {
                   p->cmd.sync.req[k][HK_SYNC_CDM].cut = p->lead_stamp_cs;
                }
+            }
+            const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+            if (p->cmd.sync.req_cdm_vdm_ta.cut == &p->cs &&
+                (!p->cmd.sync.req[comp_k][HK_SYNC_CDM].cut ||
+                 p->cmd.sync.req[comp_k][HK_SYNC_CDM].cut->sync.seq <
+                    p->lead_stamp_cs->sync.seq)) {
+               p->cmd.sync.req[comp_k][HK_SYNC_CDM].cut = p->lead_stamp_cs;
             }
          }
       }
@@ -20343,9 +20490,12 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          if (unlikely(p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0))
             hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
                                                submit->command_buffer_count);
-         if (unlikely(p_atomic_read(&dev->ro_shadow_live) != 0))
+         if (unlikely(p_atomic_read(&dev->ro_shadow_writable_live) != 0))
             hk_submit_patch_ro_shadow_sites(dev, submit->command_buffers,
                                             submit->command_buffer_count);
+         if (unlikely(p_atomic_read(&dev->opt_img_alias_live) != 0))
+            hk_submit_patch_opt_img_alias_sites(dev, submit->command_buffers,
+                                                submit->command_buffer_count);
       }
    }
 
@@ -20626,10 +20776,10 @@ hk_device_quiesce_lost_submissions(struct hk_device *dev)
     * and sync implementations referenced by deferred/threaded submissions.
     */
    vk_foreach_queue(queue, &dev->vk) {
+      struct hk_queue *hq = container_of(queue, struct hk_queue, vk);
       vk_queue_wait_lost_submissions(queue);
-      if (dev->host_qcopy_enabled)
-         hk_host_qcopy_worker_wait_idle(dev,
-                                        container_of(queue, struct hk_queue, vk));
+      if (dev->host_qcopy_enabled && !hq->is_video_encode)
+         hk_host_qcopy_worker_wait_idle(dev, hq);
    }
 }
 
@@ -20893,7 +21043,8 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
    vk_foreach_queue(iter, &dev->vk) {
       if (iter == &queue->vk)
          break;
-      if (!vk_queue_is_emulated(iter))
+      const struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (!vk_queue_is_emulated(iter) && !q->is_video_encode)
          independent++;
    }
    if (independent < hk_queue_independent_budget(dev))
@@ -20909,6 +21060,8 @@ hk_queue_share(struct hk_device *dev, struct hk_queue *queue)
       if (vk_queue_is_emulated(iter))
          continue;
       const struct hk_queue *real = container_of(iter, struct hk_queue, vk);
+      if (real->is_video_encode)
+         continue;
       if (!single_kernel_queue &&
           (real->drm.virt_ring_idx != queue->drm.virt_ring_idx ||
            real->vk.flags != queue->vk.flags))
@@ -21057,6 +21210,25 @@ hk_queue_create(struct hk_device *dev,
       return result;
    }
 
+   const bool is_video =
+      !kick &&
+      (pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
+       VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
+   if (is_video) {
+      queue->is_video_encode = true;
+      p_atomic_set(&queue->drm.id, UINT32_MAX);
+      queue->vk.driver_submit = hk_video_queue_submit;
+      result = vk_queue_enable_submit_thread(&queue->vk);
+      if (result != VK_SUCCESS) {
+         vk_queue_finish(&queue->vk);
+         vk_free(&dev->vk.alloc, queue);
+         return result;
+      }
+      if (out)
+         *out = queue;
+      return VK_SUCCESS;
+   }
+
    queue->vk.driver_submit = hk_queue_submit;
    queue->vk.wait_sparse_bind_inputs = hk_queue_wait_sparse_bind_inputs;
    hk_g17p_storage_queue_init(dev, queue, kick);
@@ -21085,6 +21257,10 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.exact_prior =
       !queue->sync.serialize &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) != 0;
+   queue->sync.compute_ta_barriers =
+      queue->sync.exact_prior &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS) != 0 &&
+      !(dev->dev.params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES);
 
    p_atomic_set(&queue->drm.id, UINT32_MAX);
    for (unsigned i = 0; i < HK_QUEUE_SIBLINGS_MAX; ++i)
@@ -21226,6 +21402,12 @@ hk_queue_init_kick(struct hk_device *dev, enum drm_asahi_priority priority,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
+   if (queue->is_video_encode) {
+      vk_queue_finish(&queue->vk);
+      vk_free(&dev->vk.alloc, queue);
+      return;
+   }
+
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
    hk_g17p_storage_queue_finish(dev, queue);

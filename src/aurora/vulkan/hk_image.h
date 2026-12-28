@@ -157,13 +157,23 @@ struct hk_image {
     * internally for meta operations). */
    bool app_attachment;
 
-   /* True when the application's image and stencil usages are a non-empty
-    * subset of TRANSFER_SRC | TRANSFER_DST | SAMPLED (captured before
-    * hk_image_init() augments vk.usage with internal meta bits). Such a sparse
-    * image can never be written by shaders, render-pass attachments, or host
-    * image copies—only by TRANSFER_DST commands, which explicitly flush to
-    * memory (hk_cmd_finish_sparse_ro_xfer_write()). */
-   bool sparse_ro_only;
+   /* Atomic 0/1: 1 while this sparse image is tracked as read-only for
+    * shader/attachment/host writes. Starts at 1 when the application's image
+    * and stencil usages are a non-empty subset of
+    * TRANSFER_SRC | TRANSFER_DST | SAMPLED (before hk_image_init() augments
+    * vk.usage with internal meta bits), OR when sparse_lazy_storage_ro is true
+    * (single-VA sparse image adding only STORAGE_BIT, until the first
+    * application VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor is written).
+    * While 1, TRANSFER_DST commands explicitly flush to memory
+    * (hk_cmd_finish_sparse_ro_xfer_write()). */
+   uint32_t sparse_ro_only;
+
+   /* True when this single-VA sparse image requested STORAGE_BIT alongside
+    * TRANSFER_SRC | TRANSFER_DST | SAMPLED (no attachment or host-transfer
+    * usage) and starts in sparse_ro_only == 1 until the first application
+    * VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor promotes its bound tiles via
+    * hk_sparse_alias_promote_image_rw(). */
+   bool sparse_lazy_storage_ro;
 
    /* True if this image is a linear shader image (VK_IMAGE_TILING_LINEAR or
     * linear DRM modifier with SAMPLED or STORAGE usage). */
@@ -281,7 +291,8 @@ hk_image_single_va_sparse(const struct hk_device *dev,
 static inline bool
 hk_image_is_sparse_ro_only(const struct hk_image *image)
 {
-   return image && image->sparse_ro_only &&
+   return image &&
+          __atomic_load_n(&image->sparse_ro_only, __ATOMIC_ACQUIRE) != 0 &&
           (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
 }
 

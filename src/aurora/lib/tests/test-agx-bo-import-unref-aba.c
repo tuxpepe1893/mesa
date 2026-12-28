@@ -423,21 +423,21 @@ test_make_shared_export_import_and_unexported_cache(void)
    p_atomic_uint64_t live = {0}, cached = {0};
    FILE *backing = init_device(&dev, &live, &cached);
 
-   /* 1. Unexported AGX_BO_SHAREABLE BO still enters bo_cache cleanly on last
-    * unref and can be reused without deadlock. */
+   /* 1. Unexported AGX_BO_SHAREABLE BO bypasses bo_cache and frees immediately
+    * on last unref; a subsequent AGX_BO_SHAREABLE allocation comes fresh from
+    * the kernel. */
    struct agx_bo *bo = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
                                      AGX_BO_SHAREABLE, "shareable");
    CHECK(bo != NULL);
-   const uint32_t orig_handle = bo->handle;
    agx_bo_unreference(&dev, bo);
-   CHECK(dev.bo_cache.size == AIL_PAGESIZE);
-   CHECK(p_atomic_read(&kernel.free_calls) == 0);
+   CHECK(dev.bo_cache.size == 0);
+   CHECK(p_atomic_read(&kernel.free_calls) == 1);
 
    const uint32_t allocs_before = p_atomic_read(&kernel.alloc_calls);
    bo = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_SHAREABLE,
-                      "reused-shareable");
-   CHECK(bo != NULL && bo->handle == orig_handle);
-   CHECK(p_atomic_read(&kernel.alloc_calls) == allocs_before);
+                      "fresh-shareable");
+   CHECK(bo != NULL);
+   CHECK(p_atomic_read(&kernel.alloc_calls) == allocs_before + 1);
 
    /* 2. Exporting transitions bo to AGX_BO_SHARED; importing the exported fd
     * bumps refcnt on the same BO, and dropping both refs frees it instead of
@@ -455,10 +455,10 @@ test_make_shared_export_import_and_unexported_cache(void)
 
    agx_bo_unreference(&dev, imp);
    CHECK(p_atomic_read(&bo->refcnt) == 1);
-   CHECK(p_atomic_read(&kernel.free_calls) == 0);
+   CHECK(p_atomic_read(&kernel.free_calls) == 1);
 
    agx_bo_unreference(&dev, bo);
-   CHECK(p_atomic_read(&kernel.free_calls) == 1);
+   CHECK(p_atomic_read(&kernel.free_calls) == 2);
    CHECK(dev.bo_cache.size == 0);
 
    finish_device(&dev, backing);

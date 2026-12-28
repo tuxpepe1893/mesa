@@ -346,7 +346,42 @@ hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd)
       util_post_flush_fence();
    p_atomic_set(&cmd->alias_patched, 1);
    p_atomic_set(&cmd->ro_shadow_patched, 1);
+   p_atomic_set(&cmd->opt_img_alias_patched, 1);
    if (p_atomic_read(&cmd->pack_gen))
+      p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
+}
+
+/* Writes only the HK_ALIAS_SITE_OPT_IMG patch sites (barriers/stream ends
+ * following writes that may target a VK_IMAGE_TILING_OPTIMAL sparse image),
+ * leaving pure-SSBO and non-sparse image barriers untouched and keeping cmd
+ * registered so a later device-wide alias transition still upgrades them. */
+static void
+hk_cmd_buffer_patch_opt_img_alias_sites(struct hk_cmd_buffer *cmd)
+{
+   if (p_atomic_read(&cmd->alias_patched) ||
+       p_atomic_read(&cmd->opt_img_alias_patched) ||
+       !cmd->has_opt_img_alias_sites || !cmd->alias_sites.size)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   bool wrote = false;
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
+      if (!(site->flags & HK_ALIAS_SITE_OPT_IMG))
+         continue;
+      __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
+      if (cached)
+         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
+      wrote = true;
+   }
+
+   if (wrote) {
+      __sync_synchronize();
+      if (util_has_cache_ops())
+         util_post_flush_fence();
+   }
+   p_atomic_set(&cmd->opt_img_alias_patched, 1);
+   if (wrote && p_atomic_read(&cmd->pack_gen))
       p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
 }
 
@@ -443,8 +478,12 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
                       (cmd->linear_img_deferred_ro_tex &&
                        p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0);
    if (!scope) {
-      if (cmd->has_ro_shadow_sites && p_atomic_read(&dev->ro_shadow_live) != 0)
+      if (cmd->has_ro_shadow_sites &&
+          p_atomic_read(&dev->ro_shadow_writable_live) != 0)
          hk_cmd_buffer_patch_ro_shadow_sites(cmd);
+      if (cmd->has_opt_img_alias_sites &&
+          p_atomic_read(&dev->opt_img_alias_live) != 0)
+         hk_cmd_buffer_patch_opt_img_alias_sites(cmd);
       list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
       p_atomic_set(&cmd->alias_registered, 1);
    }
@@ -471,7 +510,9 @@ hk_cmd_buffer_reset_alias_sites(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->alias_sites);
    p_atomic_set(&cmd->alias_patched, 0);
    p_atomic_set(&cmd->ro_shadow_patched, 0);
+   p_atomic_set(&cmd->opt_img_alias_patched, 0);
    cmd->has_ro_shadow_sites = false;
+   cmd->has_opt_img_alias_sites = false;
    cmd->linear_img_deferred_ro_tex = false;
 }
 
@@ -556,6 +597,37 @@ hk_device_ro_shadow_began(struct hk_device *dev)
    }
 }
 
+unsigned
+hk_device_patch_opt_img_alias_sites(struct hk_device *dev)
+{
+   unsigned patched = 0;
+   simple_mtx_lock(&dev->host_alias.cmd_lock);
+   if (!list_is_empty(&dev->host_alias.cmd_buffers)) {
+      u_rwlock_wrlock(&dev->host_alias.patch_lock);
+      list_for_each_entry(struct hk_cmd_buffer, cmd,
+                          &dev->host_alias.cmd_buffers, alias_link) {
+         if (!cmd->has_opt_img_alias_sites ||
+             p_atomic_read(&cmd->alias_patched) ||
+             p_atomic_read(&cmd->opt_img_alias_patched))
+            continue;
+         hk_cmd_buffer_patch_opt_img_alias_sites(cmd);
+         patched++;
+      }
+      u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+   }
+   simple_mtx_unlock(&dev->host_alias.cmd_lock);
+   return patched;
+}
+
+void
+hk_device_opt_img_alias_began(struct hk_device *dev)
+{
+   const unsigned patched = hk_device_patch_opt_img_alias_sites(dev);
+   if (dev->host_alias.trace) {
+      fprintf(stderr, "M5_HOST_ALIAS opt-img-alias-began patched=%u\n", patched);
+   }
+}
+
 void
 hk_device_alias_began(struct hk_device *dev, enum hk_alias_cause cause)
 {
@@ -635,6 +707,30 @@ hk_submit_patch_ro_shadow_sites(struct hk_device *dev,
       struct hk_cmd_buffer *cmd = (void *)cmds[i];
       if (cmd->has_ro_shadow_sites)
          hk_cmd_buffer_patch_ro_shadow_sites(cmd);
+   }
+   u_rwlock_wrunlock(&dev->host_alias.patch_lock);
+}
+
+void
+hk_submit_patch_opt_img_alias_sites(struct hk_device *dev,
+                                    struct vk_command_buffer *const *cmds,
+                                    unsigned count)
+{
+   bool unpatched = false;
+   for (unsigned i = 0; i < count && !unpatched; ++i) {
+      const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
+      unpatched = cmd->has_opt_img_alias_sites && cmd->alias_sites.size &&
+                  !p_atomic_read(&cmd->alias_patched) &&
+                  !p_atomic_read(&cmd->opt_img_alias_patched);
+   }
+   if (!unpatched)
+      return;
+
+   u_rwlock_wrlock(&dev->host_alias.patch_lock);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = (void *)cmds[i];
+      if (cmd->has_opt_img_alias_sites)
+         hk_cmd_buffer_patch_opt_img_alias_sites(cmd);
    }
    u_rwlock_wrunlock(&dev->host_alias.patch_lock);
 }
@@ -1938,6 +2034,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_as_build_pending_clear(&cmd->as_build_pending);
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
+   util_dynarray_clear(&cmd->video_ops);
+   memset(&cmd->video, 0, sizeof(cmd->video));
 }
 
 static void
@@ -1982,6 +2080,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->oq_segments);
    util_dynarray_fini(&cmd->oq_merges);
    util_dynarray_fini(&cmd->oq_merged_available);
+   util_dynarray_fini(&cmd->video_ops);
    hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
@@ -2026,6 +2125,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   cmd->video_ops = UTIL_DYNARRAY_INIT;
    hk_as_build_pending_init(&cmd->as_build_pending);
    hk_g17p_storage_cmd_init(&cmd->g17p_storage);
    list_inithead(&cmd->alias_link);
@@ -3035,6 +3135,9 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       return VK_SUCCESS;
    }
 
+   if (hk_cmd_buffer_is_video(cmd))
+      return VK_SUCCESS;
+
    cmd->state.compute_pair_simultaneous =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
 
@@ -3130,18 +3233,24 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
          const bool indirect_geom_merge =
             agx_chip_indirect_geometry_flush(dev->dev.chip) &&
             cs->has_indirect_groups;
-         const bool ro_shadow_merge = cs->reads_ro_shadow;
+         const bool ro_shadow_merge =
+            cs->reads_ro_shadow &&
+            (last->may_write_ro_shadow_buf ||
+             last->has_unflushed_sparse_xfer_dst);
          if (!g18 && (dep_on_last || indirect_geom_merge || ro_shadow_merge) &&
              last->stats.cmds > 0 && cs->stats.cmds > 0) {
             const bool alias_scope = hk_cmd_alias_scope(cmd);
+            const bool last_opt_img = hk_cs_has_opt_img_alias_writes(cmd, last);
             const bool flush_mem =
-               alias_scope || indirect_geom_merge || ro_shadow_merge;
+               alias_scope || indirect_geom_merge || ro_shadow_merge ||
+               (hk_cdm_opt_img_alias_active(dev) && last_opt_img);
             if (hk_cdm_visibility_flush_needed(dev, last, flush_mem)) {
                hk_cdm_ensure_flush_space(cmd, last);
                if (!vk_command_buffer_has_error(&cmd->vk)) {
                   hk_cdm_visibility_flush(dev, last, flush_mem);
                   if (!flush_mem)
-                     hk_cdm_note_alias_site(cmd, last);
+                     hk_cdm_note_alias_site_flags(
+                        cmd, last, last_opt_img ? HK_ALIAS_SITE_OPT_IMG : 0);
                }
             }
          }
@@ -3362,6 +3471,9 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
               (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev)));
    const bool has_g18_compute_res =
       dev && agx_g18_compute_resources(&dev->dev);
+   const bool has_compute_ta_barriers =
+      dev && !has_g18_compute_res &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS) != 0;
    const bool has_g18_render_res =
       dev && agx_g18_graphics_scratch(&dev->dev);
    const bool has_render_res =
@@ -3393,7 +3505,7 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             flags |= HK_CMD_SUBMIT_HAS_COVER_CONSUMERS;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
-            (has_g18_render_res ? sizeof(struct drm_asahi_cmd_render_g18)
+            (has_g18_render_res ? sizeof(struct agx_drm_cmd_render_g18_staged)
                                 : sizeof(struct drm_asahi_cmd_render_staged));
          if (fragment_attachments) {
             const uint32_t att_cnt =
@@ -3423,8 +3535,11 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             summary.has_cs_scratch = true;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
-            (has_g18_compute_res ? sizeof(struct drm_asahi_cmd_compute_g18)
-                                 : sizeof(struct drm_asahi_cmd_compute_with_prior));
+            (has_g18_compute_res
+                ? sizeof(struct drm_asahi_cmd_compute_g18)
+                : (has_compute_ta_barriers
+                      ? sizeof(struct drm_asahi_cmd_compute_with_ta_prior)
+                      : sizeof(struct drm_asahi_cmd_compute_with_prior)));
          if (native_attachments) {
             summary.est_payload_bytes +=
                sizeof(struct drm_asahi_cmd_header) +
@@ -3459,7 +3574,9 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          rm |= HK_SYNC_GFX_FRAG;
       if (sq == HK_SYNC_VDM && cmd->sync.frag_img_barrier_vtx_max_vdm)
          rm |= HK_SYNC_GFX_IMG;
-      if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_frag_count)
+      if (sq == HK_SYNC_CDM &&
+          (cmd->sync.cdm_ro_img_barrier_frag_count ||
+           cmd->sync.cdm_ro_img_barrier_exec_count))
          rm |= HK_SYNC_GFX_FRAG;
       if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_vtx_count)
          rm |= HK_SYNC_GFX_IMG;
@@ -3508,11 +3625,22 @@ static bool
 hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   return hk_cmd_alias_scope(cmd) ||
-          (dev->host_alias.dynamic &&
-           p_atomic_read(&dev->ro_shadow_live) != 0) ||
-          (!dev->host_alias.dynamic &&
-           p_atomic_read(&dev->va_alias_resources) != 0);
+   if (hk_cmd_alias_scope(cmd) ||
+       (!dev->host_alias.dynamic &&
+        p_atomic_read(&dev->va_alias_resources) != 0))
+      return true;
+   if (!dev->host_alias.dynamic)
+      return false;
+
+   /* If no explicit write class was recorded (e.g. callers setting
+    * HK_RENDER_STORES_PENDING directly), fail closed to both classes. */
+   const uint8_t cls =
+      cmd->state.render_stores & (HK_RENDER_STORES_BUF | HK_RENDER_STORES_IMG);
+   const bool may_write_buf = !cls || (cls & HK_RENDER_STORES_BUF) != 0;
+   const bool may_write_img = !cls || (cls & HK_RENDER_STORES_IMG) != 0;
+   return (may_write_buf &&
+           p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
+          (may_write_img && p_atomic_read(&dev->opt_img_alias_live) != 0);
 }
 
 /*
@@ -3539,6 +3667,7 @@ hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
@@ -3688,6 +3817,10 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_log_record_error(cmd);
+      return vk_command_buffer_end(&cmd->vk);
+   }
    hk_fs2cs_release_end(cmd);
    hk_copy_pending_drain(cmd);
 
@@ -3791,7 +3924,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
          if (((dev->host_alias.dynamic &&
                (agx_chip_g17_m5(dev->dev.chip) ||
                 (agx_chip_is_agx3d(dev->dev.chip) &&
-                 p_atomic_read(&dev->ro_shadow_live) != 0))) ||
+                 cs->may_write_ro_shadow_buf &&
+                 p_atomic_read(&dev->ro_shadow_writable_live) != 0))) ||
               cmd->state.host_event ||
               (hk_cdm_host_flush_needed(dev) &&
                p_atomic_read_relaxed(&dev->has_timestamp_query_pool) &&
@@ -3806,7 +3940,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
                     !hk_cdm_visible_completion(dev) &&
                     cs->current == cs->strong_flush_end &&
                     cs->current != cs->memory_flush_end) {
-            hk_cdm_note_alias_site_flags(cmd, cs, HK_ALIAS_SITE_RO_SHADOW);
+            hk_cdm_note_alias_site_flags(
+               cmd, cs,
+               cs->may_write_ro_shadow_buf ? HK_ALIAS_SITE_RO_SHADOW : 0);
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
@@ -4567,7 +4703,7 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
 
    /* A deferred clear was recorded before the dependency: it belongs to
     * the first scope like any other earlier work. Disjoint kept-VDM clears in
-    * strict attachment-only layouts on non-aliased images cannot be touched by
+    * storage-hidden layouts on non-aliased images cannot be touched by
     * per-image metadata init/decompression of unrelated images and stay
     * deferred (with carried_across_draw armed once the transition stream opens). */
    if (ax03 || cmd->g17p_storage.barrier_buf_alias_flush)
@@ -4672,8 +4808,13 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool saved_retain = cmd->state.deferred_clear_compute_retain;
-   if (!cmd->g17p_storage.barrier_buf_alias_flush)
+   const bool saved_bloom_valid = cmd->state.deferred_clear_compute_bloom_valid;
+   const uint64_t saved_bloom = cmd->state.deferred_clear_compute_bloom;
+   if (!cmd->g17p_storage.barrier_buf_alias_flush) {
       cmd->state.deferred_clear_compute_retain = true;
+      cmd->state.deferred_clear_compute_bloom_valid = true;
+      cmd->state.deferred_clear_compute_bloom = 0;
+   }
 
    /* The clears get streams of their own, which wait on the transition's
     * requirement alone. */
@@ -4755,7 +4896,10 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
    if (cs && (had_batch || dst_kinds || ax03_decoded)) {
-      const bool need_mem = (dst_kinds || ax03_decoded) && alias_scope;
+      const bool need_mem =
+         (dst_kinds || ax03_decoded) &&
+         (alias_scope || (hk_cdm_opt_img_alias_active(dev) &&
+                          hk_cs_has_opt_img_alias_writes(cmd, cs)));
       if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
          hk_cdm_ensure_flush_space(cmd, cs);
          hk_cdm_visibility_flush(dev, cs, need_mem);
@@ -4771,6 +4915,8 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    cmd->render_pack.tail_open = false;
    cmd->render_pack.tail_why = "layout transition work";
    cmd->state.deferred_clear_compute_retain = saved_retain;
+   cmd->state.deferred_clear_compute_bloom_valid = saved_bloom_valid;
+   cmd->state.deferred_clear_compute_bloom = saved_bloom;
 }
 
 /* An empty-source UNDEFINED -> TRANSFER_DST_OPTIMAL image layout transition
@@ -4840,7 +4986,8 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    if (!hk_dependency_is_xfer_only(dep) &&
        (!agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
         cmd->state.cs.cdm_stream_has_images || hk_cmd_alias_scope(cmd) ||
-        (cs && !cs->has_unflushed_xfer_write) ||
+        (cs && (!cs->has_unflushed_xfer_write ||
+                cs->has_unflushed_sparse_xfer_dst)) ||
         (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
          !hk_dependency_is_coherent_xfer_barrier_ex(
             dep, !hk_cs_has_unflushed_fs2cs(dev, cs)
@@ -5173,6 +5320,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (hk_cmd_buffer_is_video(cmd))
+      return;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    /* Everything below tells barriers apart by their scopes, and a stage it does
@@ -5366,17 +5515,18 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cmd_buffer_end_compute(cmd);
 
       hk_cmd_buffer_end_graphics(cmd);
-      /* On serialized AGX2 queues, the submit wire header preserves full
-       * prefix ordering on both engines; record the barrier's exact stage
-       * classes so queue->sync.stage_overlap can keep fragment-only
-       * dependencies out of the tiling prefix. G18G records the dependency
-       * like the native chips below. Any other chip here keeps the
+      /* G18G and AGX2 on drm/aurora (hk_sync_image_class() == true) record the
+       * full per-barrier dependency graph like the native AGX3 chips below. On
+       * legacy serialized drm/asahi AGX2 queues, the submit wire header
+       * preserves full prefix ordering on both engines; record the barrier's
+       * exact stage classes so queue->sync.stage_overlap can keep fragment-only
+       * dependencies out of the tiling prefix. Any other chip here keeps the
        * conservative HK_SYNC_ALL barrier. */
       uint16_t init_dst;
       hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
-      if (agx_chip_is_agx3d(dev->dev.chip)) {
+      if (hk_sync_image_class(cmd)) {
          hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                        hk_sync_image_class(cmd));
       } else if (agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -5396,10 +5546,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             if (open_cs->pending_xfer_visibility_flush &&
                 open_cs->current == open_cs->strong_flush_end) {
                const bool alias_scope = hk_cmd_alias_scope(cmd);
+               const bool opt_img_writes =
+                  hk_cs_has_opt_img_alias_writes(cmd, open_cs);
+               const bool flush_mem =
+                  alias_scope || open_cs->has_unflushed_sparse_xfer_dst ||
+                  (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
                hk_cdm_ensure_flush_space(cmd, open_cs);
-               hk_cdm_visibility_flush(dev, open_cs, alias_scope);
-               if (!alias_scope && open_cs->current != open_cs->memory_flush_end)
-                  hk_cdm_note_alias_site(cmd, open_cs);
+               hk_cdm_visibility_flush(dev, open_cs, flush_mem);
+               if (!flush_mem && open_cs->current != open_cs->memory_flush_end)
+                  hk_cdm_note_alias_site_flags(
+                     cmd, open_cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
             }
             open_cs->pending_xfer_visibility_flush = false;
             open_cs->pending_xfer_chain = false;
@@ -5490,6 +5646,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool reads_only =
       cs && !exec_only && !init && !chains_fetch && !chains_cdm &&
       !cs->unflushed_avail && !cs->has_unflushed_xfer_write &&
+      !cs->has_unflushed_sparse_xfer_dst &&
       !cs->pending_xfer_visibility_flush && !cs->imm_writes.size &&
       !cmd->copy_pending.batch.count && !cmd->tiled_upload_pending.count &&
       !cmd->state.as_build_recording &&
@@ -5579,11 +5736,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        cs && !cs->has_unflushed_xfer_image_write &&
        !cs->has_unflushed_tiled_upload && !alias_scope &&
        no_linear_image_alias);
+   const bool coherent_buf_xfer_open =
+      cs &&
+      (cs->pending_xfer_requires_global_store ||
+       (cs->has_unflushed_xfer_buffer_only &&
+        !cs->pending_xfer_visibility_flush)) &&
+      coherent_xfer_images_ok;
    const bool xfer_blocks_weak =
+      (cs && cs->has_unflushed_sparse_xfer_dst) ||
       (cs && cs->has_unflushed_xfer_write &&
-       !(cs->pending_xfer_requires_global_store &&
-         coherent_xfer_images_ok &&
-         !(src_kinds & HK_SYNC_XFER))) ||
+       !(coherent_buf_xfer_open && !(src_kinds & HK_SYNC_XFER))) ||
       xfer_forgets_to_gfx;
    bool buffer_only_with_images = false;
    if (cmd->state.cs.cdm_stream_has_images &&
@@ -5787,6 +5949,32 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool one_address_xfer =
       cs && cs->one_address_cmds == cs->stats.cmds &&
       hk_copy_pending_barrier_keeps(pDependencyInfo);
+   const bool opt_img_alias = hk_cdm_opt_img_alias_active(dev);
+   const bool stream_opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+   bool barrier_may_cover_sparse_img =
+      chains_cdm || chains_fetch || pDependencyInfo->memoryBarrierCount > 0 ||
+      (cs &&
+       ((cs->pending_image_write_flush &&
+         (cs->pending_img_flush_bloom == 0 ||
+          cs->pending_img_flush_bloom == UINT64_MAX)) ||
+        cs->pending_xfer_visibility_flush || cs->pending_att_flush ||
+        cs->pending_gfx_visibility_flush));
+   if (!barrier_may_cover_sparse_img) {
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+         VK_FROM_HANDLE(hk_image, img,
+                        pDependencyInfo->pImageMemoryBarriers[i].image);
+         if (!img ||
+             (img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
+            barrier_may_cover_sparse_img = true;
+            break;
+         }
+      }
+   }
+   const bool stream_opt_img_covers =
+      stream_opt_img_writes && barrier_may_cover_sparse_img;
+   const bool stream_opt_img_alias = opt_img_alias && stream_opt_img_covers;
+   const uint32_t opt_img_site_flag =
+      stream_opt_img_covers ? HK_ALIAS_SITE_OPT_IMG : 0;
    bool keeps_record = false;
    bool deferred_gfx_vis = false;
    bool coherent_xfer_deferred = false;
@@ -5796,7 +5984,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (hk_cdm_visibility_flush_needed(dev, cs, false))
          cs->pending_att_flush = true;
       else
-         hk_cdm_note_alias_site(cmd, cs);
+         hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
    } else if (xfer_chain) {
       /* The deferred first link left the uploads before it free to overlap
        * the next one, which this link orders after them. Order the chain like
@@ -5807,9 +5995,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * record, as for a single such dependency below. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (coherent_xfer_images_ok &&
+      const bool xfer_alias = alias_scope || stream_opt_img_alias ||
+                              cs->has_unflushed_sparse_xfer_dst;
+      if (coherent_xfer_images_ok && !cs->has_unflushed_sparse_xfer_dst &&
           agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
-          (!alias_scope || one_address_xfer) && !init &&
+          (!xfer_alias || one_address_xfer) && !init &&
           cs->current == cs->weak_barrier_end) {
          /* Dispatches that only load from storage buffers may go on skipping
           * the flush if they already could, unless this link also makes the
@@ -5817,19 +6007,23 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          if (!cs->pending_xfer_requires_global_store || !exec_only)
             cs->pending_xfer_chain = true;
          cs->pending_xfer_requires_global_store = true;
-         cs->pending_xfer_one_address |= alias_scope;
+         cs->pending_xfer_one_address |= xfer_alias;
          if (cmd->state.cs.cdm_stream_has_images) {
             cs->pending_image_write_flush = true;
             cs->pending_img_flush_bloom |= dirty_img_bloom;
             if (dev->host_alias.dynamic)
                cmd->linear_img_deferred_ro_tex = true;
          }
-      } else if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-         hk_cdm_ensure_flush_space(cmd, cs);
-         hk_cdm_visibility_flush(dev, cs, alias_scope);
+         if (!xfer_alias)
+            hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
+      } else {
+         if (hk_cdm_visibility_flush_needed(dev, cs, xfer_alias)) {
+            hk_cdm_ensure_flush_space(cmd, cs);
+            hk_cdm_visibility_flush(dev, cs, xfer_alias);
+         }
+         if (!xfer_alias)
+            hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
       }
-      if (!alias_scope)
-         hk_cdm_note_alias_site(cmd, cs);
    } else if (cs &&
        (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only) &&
        weak_only && weak_alias_ok && weak_scope_ok &&
@@ -5853,57 +6047,97 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->anatomy_bar_reads_only++;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (pure_ssbo_weak && !no_cache_flush &&
-          (cs->current == cs->weak_barrier_end ||
-           cs->current == cs->link_weak_end)) {
-         cs->pending_ssbo_barrier_end = cs->current;
-         cs->pending_ssbo_image_flush = true;
-         if (defer_optimal_image_writes) {
-            const bool has_mem_or_buf_bar =
-               pDependencyInfo->memoryBarrierCount > 0 ||
-               pDependencyInfo->bufferMemoryBarrierCount > 0;
-            const uint64_t flush_bloom =
-               cs->unflushed_avail
-                  ? UINT64_MAX
-                  : (has_mem_or_buf_bar ? dirty_img_bloom
-                                        : (dirty_img_bloom & bar_imgs_bloom));
-            if (flush_bloom != 0) {
-               cs->pending_image_write_flush = true;
-               cs->pending_img_flush_bloom |= flush_bloom;
+      if (pure_ssbo_weak && !no_cache_flush) {
+         if (cs->current == cs->weak_barrier_end ||
+             cs->current == cs->link_weak_end) {
+            cs->pending_ssbo_barrier_end = cs->current;
+            cs->pending_ssbo_image_flush = true;
+            if (defer_optimal_image_writes) {
+               const bool has_mem_or_buf_bar =
+                  pDependencyInfo->memoryBarrierCount > 0 ||
+                  pDependencyInfo->bufferMemoryBarrierCount > 0;
+               const uint64_t flush_bloom =
+                  cs->unflushed_avail
+                     ? UINT64_MAX
+                     : (has_mem_or_buf_bar ? dirty_img_bloom
+                                           : (dirty_img_bloom & bar_imgs_bloom));
+               if (flush_bloom != 0) {
+                  cs->pending_image_write_flush = true;
+                  cs->pending_img_flush_bloom |= flush_bloom;
+               }
             }
+            if (hk_dependency_covers_indirect_read(pDependencyInfo))
+               cs->pending_indirect_arg_flush = true;
+            if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
+               cs->pending_memory_read_flush = true;
          }
-         if (hk_dependency_covers_indirect_read(pDependencyInfo))
-            cs->pending_indirect_arg_flush = true;
-         if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
-            cs->pending_memory_read_flush = true;
+         /* If optimal-image sparse aliasing is active and an earlier sparse
+          * optimal image write is still pending a memory-scoped flush
+          * (including behind an intervening plain strong flush from a
+          * non-sparse image barrier) and this barrier covers it, keep
+          * pending_image_write_flush armed so pure-SSBO dispatches stay weak
+          * while any image reader or stream close emits FLUSH_MEMORY. */
+         if (stream_opt_img_alias) {
+            cs->pending_image_write_flush = true;
+            cs->pending_img_flush_bloom = UINT64_MAX;
+         }
       }
       if (pure_ssbo_weak &&
           (buffer_only_with_images || defer_optimal_image_writes ||
+           (cs && cs->has_unflushed_xfer_write) ||
            ((allow_non_compute_image_layout || allow_clean_vis_image_layout ||
              allow_clean_undef_images) &&
             pDependencyInfo->imageMemoryBarrierCount > 0)) &&
           !no_cache_flush && dev->host_alias.dynamic)
          cmd->linear_img_deferred_ro_tex = true;
-      if (!no_cache_flush)
-         hk_cdm_note_alias_site(cmd, cs);
+      if (!no_cache_flush) {
+         /* When pure_ssbo_weak deferred sparse optimal-image writes onto
+          * pending_image_write_flush, the materialized flush (not this weak
+          * barrier) carries HK_ALIAS_SITE_OPT_IMG. Otherwise (for example,
+          * a covering barrier after a non-sparse image barrier while
+          * opt_img_alias_live == 0), tag this barrier so late promotion still
+          * upgrades it to FLUSH_MEMORY. */
+         hk_cdm_note_alias_site_flags(
+            cmd, cs,
+            (pure_ssbo_weak && cs->pending_image_write_flush)
+               ? 0
+               : opt_img_site_flag);
+      }
    } else if (cs && cs->has_unflushed_xfer_write &&
-              !HK_PERF(dev, FULLCDMBARRIER) &&
-              hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
-              !cmd->state.as_build_recording && !cs->as_build &&
-              !cmd->copy_pending.batch.count && !cs->imm_writes.size &&
+              !HK_PERF(dev, FULLCDMBARRIER) && hk_cdm_flush_recorded(dev) &&
+              !init && !gfx_open && !cmd->state.as_build_recording &&
+              !cs->as_build && !cmd->copy_pending.batch.count &&
+              !cs->imm_writes.size &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->strong_flush_end) &&
-              !(pDependencyInfo->imageMemoryBarrierCount == 0 &&
-                !fs2cs_stream &&
-                coherent_xfer_images_ok &&
+              !((pDependencyInfo->imageMemoryBarrierCount == 0 ||
+                 (cs->has_unflushed_xfer_buffer_only &&
+                  !cs->has_unflushed_xfer_image_write &&
+                  !cs->has_unflushed_tiled_upload && !cs->unflushed_avail &&
+                  no_linear_image_alias && all_layout_imgs_clean &&
+                  all_vis_imgs_clean && all_undef_imgs_safe_clean)) &&
+                !fs2cs_stream && coherent_xfer_images_ok &&
                 agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
+                !stream_opt_img_alias && !cs->has_unflushed_sparse_xfer_dst &&
                 hk_dependency_is_coherent_xfer_barrier_ex(
                    pDependencyInfo,
                    HK_COHERENT_XFER_ALLOW_ATT_WRITE |
                       HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
+                      (cs->has_unflushed_xfer_buffer_only &&
+                       !cs->has_unflushed_tiled_upload
+                          ? HK_COHERENT_XFER_ALLOW_MEMORY_READ
+                          : 0) |
                       (cmd->state.cs.cdm_stream_has_images
                           ? HK_COHERENT_XFER_OPTIMAL_IMG_STREAM
+                          : 0) |
+                      (cs->has_unflushed_xfer_buffer_only &&
+                       !cs->has_unflushed_xfer_image_write &&
+                       !cs->has_unflushed_tiled_upload &&
+                       !cs->unflushed_avail && no_linear_image_alias &&
+                       all_layout_imgs_clean && all_vis_imgs_clean &&
+                       all_undef_imgs_safe_clean
+                          ? HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES
                           : 0))) &&
               hk_dependency_is_deferrable_xfer_visibility(pDependencyInfo)) {
       /* Defer a TRANSFER_WRITE -> non-TRANSFER visibility barrier across
@@ -5922,29 +6156,38 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
       }
-      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope))
+      const bool xfer_need_mem = alias_scope || stream_opt_img_alias ||
+                                 cs->has_unflushed_sparse_xfer_dst;
+      if (hk_cdm_visibility_flush_needed(dev, cs, xfer_need_mem))
          cs->pending_xfer_visibility_flush = true;
-      else if (!alias_scope)
-         hk_cdm_note_alias_site(cmd, cs);
+      else if (!xfer_need_mem)
+         hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
    } else if (cs && cs->has_unflushed_xfer_write &&
-              !fs2cs_stream &&
+              !cs->has_unflushed_sparse_xfer_dst && !fs2cs_stream &&
               coherent_xfer_images_ok &&
               agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
-              (!alias_scope || one_address_xfer) &&
-              !HK_PERF(dev, FULLCDMBARRIER) &&
-              hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
-              !cmd->state.as_build_recording && !cs->as_build &&
-              !cs->imm_writes.size &&
+              (!(alias_scope || stream_opt_img_alias) || one_address_xfer) &&
+              !HK_PERF(dev, FULLCDMBARRIER) && hk_cdm_flush_recorded(dev) &&
+              !init && !gfx_open && !cmd->state.as_build_recording &&
+              !cs->as_build && !cs->imm_writes.size &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->strong_flush_end) &&
               hk_dependency_is_coherent_xfer_barrier_ex(
                  pDependencyInfo,
-                 (!alias_scope
+                 (!(alias_scope || stream_opt_img_alias)
                      ? (HK_COHERENT_XFER_ALLOW_ATT_WRITE |
                         HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
                         (!cs->has_unflushed_tiled_upload
                             ? HK_COHERENT_XFER_ALLOW_MEMORY_READ
+                            : 0) |
+                        (cs->has_unflushed_xfer_buffer_only &&
+                         !cs->has_unflushed_xfer_image_write &&
+                         !cs->has_unflushed_tiled_upload &&
+                         !cs->unflushed_avail && no_linear_image_alias &&
+                         all_layout_imgs_clean && all_vis_imgs_clean &&
+                         all_undef_imgs_safe_clean
+                            ? HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES
                             : 0))
                      : 0) |
                     (cmd->state.cs.cdm_stream_has_images
@@ -5971,10 +6214,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * site, which would turn it into that flush at submission. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+      const bool xfer_alias = alias_scope || stream_opt_img_alias;
+      if (hk_cdm_visibility_flush_needed(dev, cs, xfer_alias)) {
          cs->pending_xfer_visibility_flush = true;
          cs->pending_xfer_requires_global_store = true;
-         cs->pending_xfer_one_address |= alias_scope;
+         cs->pending_xfer_one_address |= xfer_alias;
          if (hk_dependency_covers_indirect_read(pDependencyInfo))
             cs->pending_indirect_arg_flush = true;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
@@ -5994,16 +6238,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             }
             if (dev->host_alias.dynamic)
                cmd->linear_img_deferred_ro_tex = true;
+         } else if (pDependencyInfo->imageMemoryBarrierCount > 0 &&
+                    dev->host_alias.dynamic) {
+            cmd->linear_img_deferred_ro_tex = true;
          }
          coherent_xfer_deferred = true;
       }
-      if (!alias_scope)
-         hk_cdm_note_alias_site(cmd, cs);
+      if (!xfer_alias)
+         hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
+              !cs->has_unflushed_sparse_xfer_dst &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-              !chain_links &&
-              pDependencyInfo->imageMemoryBarrierCount == 0 &&
+              !chain_links && pDependencyInfo->imageMemoryBarrierCount == 0 &&
               !hk_sync_xfer_pending(&cmd->sync) &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               !hk_sync_dependency_has_cdm_fetch(pDependencyInfo) &&
@@ -6028,7 +6275,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !cmd->state.as_build_recording && !cs->as_build &&
               !cmd->copy_pending.batch.count &&
               !cmd->tiled_upload_pending.count && !cs->imm_writes.size &&
-              !cs->has_unflushed_xfer_write && !xfer_forgets_to_gfx &&
+              !cs->has_unflushed_xfer_write &&
+              !cs->has_unflushed_sparse_xfer_dst && !xfer_forgets_to_gfx &&
               !chains_fetch && !chains_cdm &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               !hk_dependency_has_host_dst_stage(pDependencyInfo) &&
@@ -6050,11 +6298,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * event/pass/fs2cs boundary, materializes the flush before that consumer
        * runs. */
       deferred_gfx_vis = true;
-      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+      const bool gfx_vis_need_mem = alias_scope || stream_opt_img_alias;
+      if (hk_cdm_visibility_flush_needed(dev, cs, gfx_vis_need_mem)) {
          cs->pending_gfx_visibility_flush = true;
          cs->pending_gfx_visibility_alias |= alias_scope;
-      } else if (!alias_scope) {
-         hk_cdm_note_alias_site(cmd, cs);
+      } else if (!gfx_vis_need_mem) {
+         hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
       }
    } else if (cs && cs == cmd->current_cs.cs &&
               agx_chip_is_agx3_single_die(dev->dev.chip) &&
@@ -6063,14 +6312,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !cs->g18_dispatch_sealed && !alias_scope && !init && !gfx_open &&
               !fs2cs_stream && !chains_fetch && !chains_cdm &&
               !cs->unflushed_avail && !cs->pending_gfx_visibility_flush &&
-              !xfer_active_in_cs && !cmd->state.as_build_recording &&
-              !cs->as_build &&
+              !cs->has_unflushed_sparse_xfer_dst &&
+              (!xfer_active_in_cs ||
+               (!cs->has_unflushed_xfer_write &&
+                !cs->pending_xfer_visibility_flush && !cs->imm_writes.size &&
+                !cmd->tiled_upload_pending.count && !xfer_forgets_to_gfx &&
+                cmd->copy_pending.batch.count &&
+                hk_copy_pending_barrier_keeps(pDependencyInfo))) &&
+              !cmd->state.as_build_recording && !cs->as_build &&
               (!cmd->state.cs.cdm_stream_has_images ||
                (cmd->state.cs.cdm_stream_optimal_images_only &&
                 no_linear_image_alias)) &&
               !(src_kinds & HK_SYNC_COMPUTE) &&
-              (src_kinds & HK_SYNC_GFX) && (src_kinds & HK_SYNC_XFER) &&
-              dst_kinds &&
+              (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER)) && dst_kinds &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               !hk_dependency_has_host_dst_stage(pDependencyInfo) &&
               !hk_dependency_has_qf_transfer_or_pnext(pDependencyInfo) &&
@@ -6080,12 +6334,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               hk_dependency_is_non_cdm_src_only(
                  pDependencyInfo, allow_clean_undef_images,
                  allow_clean_vis_image_layout, allow_clean_non_undef_layout)) {
-      /* Every barrier entry names strictly non-CDM producer stages combining
-       * graphics and transfer (pure graphics already skips the CDM flush below
-       * when !fs2cs_stream, while standalone transfer-only barriers without a
-       * graphics or compute producer stay conservative) while no graphics,
-       * FS2CS, or transfer work is active in this open CDM stream (!gfx_open
-       * && !fs2cs_stream && !xfer_active_in_cs). Prior closed VDM/transfer
+      /* Every barrier entry names strictly non-CDM producer stages (graphics,
+       * transfer, or both) while no graphics, FS2CS, or emitted transfer work
+       * is active in this open CDM stream (!gfx_open && !fs2cs_stream &&
+       * !xfer_active_in_cs, or only an unemitted copy_pending batch kept open
+       * across a pure transfer-to-transfer barrier). Prior closed VDM/transfer
        * streams are already flushed and ordered by
        * hk_sync_pipeline_barrier_info(), and any image layout transition in
        * this dependency was verified clean against cdm_dirty_img_bloom. Keep
@@ -6104,13 +6357,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
           dev->host_alias.dynamic)
          cmd->linear_img_deferred_ro_tex = true;
       hk_cdm_note_alias_site(cmd, cs);
-   } else if (cs &&
-              ((((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
-                               (fs2cs_stream ? HK_SYNC_GFX : 0))) ||
-                 chains_fetch) &&
-                dst_kinds) ||
-               chains_cdm)) {
-      const bool flush_mem = alias_scope || chains_cdm_host;
+   } else if (cs && ((((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                                     (fs2cs_stream ? HK_SYNC_GFX : 0))) ||
+                       chains_fetch) &&
+                      dst_kinds) ||
+                     chains_cdm)) {
+      const bool flush_mem = alias_scope || chains_cdm_host ||
+                             stream_opt_img_alias ||
+                             cs->has_unflushed_sparse_xfer_dst;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
@@ -6132,7 +6386,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cmd->state.cs.cdm_stream_has_as_build = false;
       }
       if (!flush_mem)
-         hk_cdm_note_alias_site(cmd, cs);
+         hk_cdm_note_alias_site_flags(cmd, cs, opt_img_site_flag);
    }
 
    /* On G15 with native Mode-1 GROUPS_MODE (agx_dev_native_indirect_groups()),
@@ -8438,7 +8692,8 @@ hk_g17p_graphics_uniform_ranges(
             .size_halfs = 2 * linked->host_unif.n_out,
             .address = root_ptr + hk_root_descriptor_offset(host_unif),
          };
-      } else if (hk_cmd_uses_blend_constant(cmd)) {
+      } else if (!(linked && linked->g17p_blend_const_from_root) &&
+                 hk_cmd_uses_blend_constant(cmd)) {
          /* The non-monolithic blend epilog reads the four constants from
           * the base selected by its linked key. It is half4 for the standard
           * ABI and moves beyond the main shader footprint when HAL200 native
@@ -11601,6 +11856,7 @@ hk_agx3_fragment_root(struct hk_cmd_buffer *cmd, const struct hk_shader *s)
       verify || !gfx->root_cpu_cached || !gfx->fs_root_cpu_cached;
    return hk_agx3_fragment_root_select(gfx, s->info.agx3_root_reads,
                                        s->info.agx3_dynbuf_reads,
+                                       s->info.agx3_push_read_dwords,
                                        s->root_descriptor_size, true,
                                        use_shadow);
 }
@@ -13704,7 +13960,8 @@ hk_lazy_twin_dgc_fs_ioto_prepare(
          .size_halfs = 2 * linked->host_unif.n_out,
          .address = twin_base_root + hk_root_descriptor_offset(host_unif),
       };
-   } else if (site->fs.uses_blend_constant) {
+   } else if (!linked->g17p_blend_const_from_root &&
+              site->fs.uses_blend_constant) {
       const uint16_t blend_base = linked->g17p_blend_constant_base
                                      ? linked->g17p_blend_constant_base
                                      : AGX_ABI_FUNI_BLEND_R;
@@ -15111,6 +15368,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
    if (!agx_chip_agx3_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_FRAGMENT || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || !hk_cmd_uses_blend_constant(cmd) ||
+       (linked && linked->g17p_blend_const_from_root) ||
        !hk_root_blend_const_only_dirty(desc))
       return 0;
 
@@ -15403,7 +15661,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
             .size_halfs = 2 * linked->host_unif.n_out,
             .address = root_ptr + hk_root_descriptor_offset(host_unif),
          };
-      } else if (site->fs.uses_blend_constant) {
+      } else if (!linked->g17p_blend_const_from_root &&
+                 site->fs.uses_blend_constant) {
          const uint16_t blend_base = linked->g17p_blend_constant_base
                                         ? linked->g17p_blend_constant_base
                                         : AGX_ABI_FUNI_BLEND_R;
@@ -16065,9 +16324,13 @@ hk_g18_emit_indirect_launch(
       .local_size = {1, 1, 1},
       .dimensions = 3,
    };
+   const bool sparse_xfer_dst = cmd->sync.xfer_dst.sparse_unmapped_dst ||
+                                cmd->state.sparse_xfer_dst_recording;
    const bool flush_mem =
       hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
-      (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
+      sparse_xfer_dst || hk_cdm_opt_img_alias_active(dev) ||
+      (dev->host_alias.dynamic &&
+       p_atomic_read(&dev->ro_shadow_writable_live) != 0);
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
    if (!agx3_g17g_native_compute_dispatch_append_ex(launch, &dummy_3d, 5,
                                                     flush_mem, &tmpl_sink) ||
@@ -16178,6 +16441,8 @@ hk_g18_emit_indirect_launch(
    exec_cs->current = (uint8_t *)exec_cs->current + sizeof(tmpl);
    exec_cs->stats.cmds = 1;
    exec_cs->g18_dispatch_sealed = true;
+   if (sparse_xfer_dst)
+      exec_cs->sparse_xfer_dst_end_flush = true;
    if (target == &cmd->current_cs.pre_gfx && cmd->state.pre_gfx_reads_ro_shadow)
       exec_cs->reads_ro_shadow = true;
 
@@ -16329,16 +16594,26 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          cs->strong_flush_end = NULL;
       }
       const bool will_seal = cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES;
+      const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+      const bool launch_ro_shadow_buf =
+         hk_libagx_may_write_ro_shadow_buf(cmd, idx);
+      const bool ro_shadow_buf_writes =
+         cs->may_write_ro_shadow_buf || launch_ro_shadow_buf;
+      const bool sparse_xfer_dst = cs->has_unflushed_sparse_xfer_dst ||
+                                   cmd->sync.xfer_dst.sparse_unmapped_dst ||
+                                   cmd->state.sparse_xfer_dst_recording;
       const bool flush_mem =
          hk_cmd_alias_scope(cmd) || cmd->state.sparse_ro_xfer_write ||
-         (will_seal && dev->host_alias.dynamic &&
-          p_atomic_read(&dev->ro_shadow_live) != 0) ||
+         (will_seal && sparse_xfer_dst) ||
+         (will_seal && hk_cdm_opt_img_alias_active(dev) && opt_img_writes) ||
+         (will_seal && dev->host_alias.dynamic && ro_shadow_buf_writes &&
+          p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
          (will_seal && cs->pending_gfx_visibility_alias) ||
          (will_seal && hk_cdm_visible_completion(dev) &&
           ((overlap && cs == cmd->current_cs.pre_gfx &&
             cmd->state.pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE) ||
            cs->pending_dgc_prep_flush || cs->pending_indirect_vdm_flush ||
-           cs->pending_robust_index_flush ||
+           cs->pending_robust_index_flush || cs->pre_gfx_needs_end_flush ||
            cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE));
       const bool appended = indirect
          ? (ind_local
@@ -16370,6 +16645,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end =
          (overlap && !will_seal) ? after_launch : NULL;
+      cs->query_copy_end = NULL;
       if (overlap && !will_seal && cs == cmd->current_cs.pre_gfx &&
           cmd->state.pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE) {
          cs->pending_pre_gfx_overlap_class = cmd->state.pre_gfx_overlap_class;
@@ -16377,14 +16653,25 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          cs->pending_dgc_prep_flush = false;
          cs->pending_indirect_vdm_flush = false;
          cs->pending_robust_index_flush = false;
+         cs->pending_opt_img_alias_flush = false;
+         cs->pre_gfx_needs_end_flush = false;
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      }
+      if (flush_mem) {
+         cs->has_unflushed_sparse_xfer_dst = false;
+         cs->may_write_ro_shadow_buf = false;
+         if (will_seal && sparse_xfer_dst)
+            cs->sparse_xfer_dst_end_flush = true;
+      } else if (launch_ro_shadow_buf) {
+         cs->may_write_ro_shadow_buf = true;
       }
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &prog_res);
       if (will_seal) {
          if (!flush_mem && dev->host_alias.dynamic) {
             hk_cdm_note_alias_site_word(
                cmd, cs, (uint32_t *)(after_launch - AGX3_CDM_BARRIER_SIZE),
-               HK_ALIAS_SITE_RO_SHADOW);
+               (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
+                  (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
          }
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
          if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
@@ -17714,11 +18001,14 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    bool replaced_with_fills = false;
    if (cmd->current_cs.cs) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      const bool flush_mem =
+         hk_cmd_alias_scope(cmd) ||
+         (hk_cdm_opt_img_alias_active(dev) &&
+          hk_cs_has_opt_img_alias_writes(cmd, cmd->current_cs.cs));
       if (hk_cdm_visibility_flush_needed(dev, cmd->current_cs.cs,
-                                         alias_scope)) {
+                                         flush_mem)) {
          hk_cdm_ensure_flush_space(cmd, cmd->current_cs.cs);
-         hk_cdm_visibility_flush(dev, cmd->current_cs.cs, alias_scope);
+         hk_cdm_visibility_flush(dev, cmd->current_cs.cs, flush_mem);
       }
       /* Clear-only render passes read no application images, so they do not
        * need deferred compute->read-only image waits. */
@@ -18166,12 +18456,12 @@ hk_deferred_clear_image_is_non_aliased(const struct hk_image *image)
 }
 
 bool
-hk_deferred_clear_can_retain_across_compute(const struct hk_cmd_buffer *cmd,
-                                            const struct hk_deferred_clear *e)
+hk_deferred_clear_can_retain_across_compute_bloom(
+   const struct hk_cmd_buffer *cmd, const struct hk_deferred_clear *e,
+   uint64_t cs_access_bloom)
 {
-   if (!cmd || !e || !e->vdm_cs || !e->image || !e->att_layout_only ||
-       e->non_att_visible || e->image->vk.mip_levels != 1 ||
-       e->image->vk.array_layers != 1)
+   if (!cmd || !e || !e->vdm_cs || !e->image ||
+       e->image->vk.mip_levels != 1 || e->image->vk.array_layers != 1)
       return false;
 
    if (e->image->g17p_storage_decomp && !e->layout_hidden)
@@ -18181,7 +18471,35 @@ hk_deferred_clear_can_retain_across_compute(const struct hk_cmd_buffer *cmd,
        e->vdm_cs->timestamp.vtx_end.handle)
       return false;
 
-   return hk_deferred_clear_image_is_non_aliased(e->image);
+   if (!hk_deferred_clear_image_is_non_aliased(e->image))
+      return false;
+
+   /* Strict attachment-only layout not exposed to non-attachment stages:
+    * no compute descriptor can legally access this image. */
+   if (e->att_layout_only && !e->non_att_visible)
+      return true;
+
+   /* Kept clear-only graphics VDM in a storage-hidden layout (such as
+    * SHADER_READ_ONLY_OPTIMAL after a VkRenderPass finalLayout transition)
+    * on a non-aliasable optimal image may stay deferred across a primary
+    * compute dispatch whose exact descriptor image bloom is provably disjoint
+    * from this image. */
+   if (!e->from_gfx || !e->layout_hidden ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (e->image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+       __atomic_load_n(&e->image->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+       cs_access_bloom == UINT64_MAX)
+      return false;
+
+   const uint64_t bloom = hk_image_att_bloom(&e->image->vk);
+   return bloom != 0 && bloom != UINT64_MAX && (cs_access_bloom & bloom) == 0;
+}
+
+bool
+hk_deferred_clear_can_retain_across_compute(const struct hk_cmd_buffer *cmd,
+                                            const struct hk_deferred_clear *e)
+{
+   return hk_deferred_clear_can_retain_across_compute_bloom(cmd, e, UINT64_MAX);
 }
 
 /* Mark pending deferred clears whose writes a pipeline barrier made visible
@@ -18769,11 +19087,14 @@ hk_flush_deferred_clear_gfx_batch_end(
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (cmd->current_cs.cs) {
-      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      const bool flush_mem =
+         hk_cmd_alias_scope(cmd) ||
+         (hk_cdm_opt_img_alias_active(dev) &&
+          hk_cs_has_opt_img_alias_writes(cmd, cmd->current_cs.cs));
       if (hk_cdm_visibility_flush_needed(dev, cmd->current_cs.cs,
-                                         alias_scope)) {
+                                         flush_mem)) {
          hk_cdm_ensure_flush_space(cmd, cmd->current_cs.cs);
-         hk_cdm_visibility_flush(dev, cmd->current_cs.cs, alias_scope);
+         hk_cdm_visibility_flush(dev, cmd->current_cs.cs, flush_mem);
       }
    }
 
@@ -19644,12 +19965,16 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
          cs->overlap_precomp_end = NULL;
       }
       const bool alias_scope = hk_cmd_alias_scope(cmd);
-      if (cs && hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+      const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+      const bool flush_mem =
+         alias_scope || (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+      if (cs && hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
          hk_cdm_ensure_flush_space(cmd, cs);
-         hk_cdm_visibility_flush(dev, cs, alias_scope);
+         hk_cdm_visibility_flush(dev, cs, flush_mem);
       }
-      if (cs && !alias_scope)
-         hk_cdm_note_alias_site(cmd, cs);
+      if (cs && !flush_mem)
+         hk_cdm_note_alias_site_flags(
+            cmd, cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
       if (any_xfer)
          hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_ALL);
       if (any_gfx)
@@ -19793,10 +20118,11 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
       return;
 
    const unsigned count = cmd->state.deferred_clear_count;
+   const uint64_t cs_bloom = hk_deferred_clear_active_compute_bloom(cmd);
    bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
    for (unsigned i = 0; i < count; ++i) {
-      if (!hk_deferred_clear_can_retain_across_compute(
-             cmd, &cmd->state.deferred_clear[i]))
+      if (!hk_deferred_clear_can_retain_across_compute_bloom(
+             cmd, &cmd->state.deferred_clear[i], cs_bloom))
          flush[i] = true;
    }
 
@@ -19869,8 +20195,8 @@ hk_flush_deferred_clears_for_barrier_init(struct hk_cmd_buffer *cmd,
    const unsigned count = cmd->state.deferred_clear_count;
    bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
    for (unsigned k = 0; k < count; ++k) {
-      if (!hk_deferred_clear_can_retain_across_compute(
-             cmd, &cmd->state.deferred_clear[k]))
+      if (!hk_deferred_clear_can_retain_across_compute_bloom(
+             cmd, &cmd->state.deferred_clear[k], 0))
          flush[k] = true;
    }
 

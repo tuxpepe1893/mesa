@@ -641,9 +641,9 @@ agx3_imad_encode_g18g(enum agx_isa_encoding encoding,
       !d->addend_is_immediate && !d->negate_addend &&
       (d->no_addend || d->src_c_16);
    const bool g17_half_product = m5 &&
-      !d->dest_16 && !d->dest_64 && (d->src_a_16 || d->no_addend) &&
-      d->multiplier_is_register && d->multiplier_16 &&
-      !d->src_c_16 && !d->src_c_64 && !d->src_c_sign_extend &&
+      !d->dest_16 && !d->dest_64 &&
+      (d->src_a_16 || (d->multiplier_is_register && d->multiplier_16)) &&
+      !d->src_c_64 && !d->src_c_sign_extend &&
       !d->addend_is_immediate;
    /* G17G 32x32->64 `imadd64` (f10=3, f60=85): register multiplier with an
     * immediate (0 for addend-free) or 64-bit register addend; f28/f43 set
@@ -703,7 +703,7 @@ agx3_imad_encode_g18g(enum agx_isa_encoding encoding,
          return false;
       if ((d->src_a_16 || d->multiplier_16) && d->addend_is_immediate)
          return false;
-      if (d->multiplier_16 && !d->no_addend &&
+      if (!m5 && d->multiplier_16 && !d->no_addend &&
           (d->src_c_16 || d->src_c_64))
          return false;
    }

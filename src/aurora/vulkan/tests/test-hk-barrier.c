@@ -3223,6 +3223,93 @@ test_non_cdm_src_only_and_att_mem_write_barriers(void)
          hk_dependency_is_non_cdm_src_only(&non_cdm_dep, true, true, true), 0);
 }
 
+static void
+test_coherent_xfer_allow_clean_images(void)
+{
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+
+   check("coherent_xfer: TRANSFER_SRC_OPTIMAL rejected without ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                     HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC),
+         0);
+   check("coherent_xfer: TRANSFER_SRC_OPTIMAL admitted with ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES),
+         1);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   ib.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   ib.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   ib.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   check("coherent_xfer: TRANSFER_SRC_OPTIMAL oldLayout admitted with ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
+                     HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES),
+         1);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   ib.srcAccessMask = 0;
+   ib.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+   ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   check("coherent_xfer: UNDEFINED rejected under OPTIMAL_IMG_STREAM without ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_OPTIMAL_IMG_STREAM),
+         0);
+   check("coherent_xfer: UNDEFINED admitted under OPTIMAL_IMG_STREAM with ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_OPTIMAL_IMG_STREAM |
+                     HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES),
+         1);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+   check("coherent_xfer: PREINITIALIZED rejected even with ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES),
+         0);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
+   check("coherent_xfer: ZERO_INITIALIZED_EXT rejected even with ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES),
+         0);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   check("coherent_xfer: newLayout UNDEFINED rejected even with ALLOW_CLEAN_IMAGES",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES),
+         0);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   ib.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   ib.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   check("coherent_xfer: TRANSFER_DST write still rejected under OPTIMAL_IMG_STREAM",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_OPTIMAL_IMG_STREAM |
+                     HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES),
+         0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3268,6 +3355,7 @@ main(int argc, char **argv)
    test_buffer_barrier_all_gfx_and_conditional_indirect();
    test_conditional_rendering_and_clean_image_flags();
    test_non_cdm_src_only_and_att_mem_write_barriers();
+   test_coherent_xfer_allow_clean_images();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

@@ -211,6 +211,7 @@ struct ra_ctx {
    struct agx3c_late_read_state *agx3c_late_read;
    uint32_t block_seq;
    bool has_late_read_cool;
+   bool has_vec8;
 };
 
 #define AGX3C_LATE_READ_MAX_ENTRIES  16u
@@ -376,7 +377,8 @@ agx3c_late_read_retire_range(struct agx3c_late_read_state *st, unsigned base,
 static bool
 agx3c_mov_can_coalesce(const agx_instr *I)
 {
-   return I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && !I->dest[0].memory &&
+   return I->op == AGX_OPCODE_MOV && !I->agx3_inline_stage &&
+          I->nr_dests == 1 && !I->dest[0].memory &&
           I->nr_srcs >= 1 && I->src[0].type == AGX_INDEX_NORMAL &&
           !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
           I->dest[0].size == I->src[0].size;
@@ -1116,6 +1118,36 @@ region_has_bank_constrained_value(const struct ra_ctx *rctx, unsigned base,
    return false;
 }
 
+static bool
+region_has_pending_async(const struct ra_ctx *rctx, unsigned base,
+                         unsigned size)
+{
+   if (!rctx->pending_async || !rctx->shader->key ||
+       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
+      return false;
+   if (rctx->touched_async &&
+       util_dynarray_num_elements(rctx->touched_async, unsigned) == 0)
+      return false;
+
+   const unsigned end = MIN2(base + size, rctx->bound[RA_GPR]);
+   for (unsigned reg = reserved_size(rctx->shader); reg < end;) {
+      if (!BITSET_TEST(rctx->used_regs[RA_GPR], reg)) {
+         ++reg;
+         continue;
+      }
+
+      unsigned ssa = rctx->reg_to_ssa[reg];
+      unsigned width = rctx->ncomps[ssa];
+      assert(width && rctx->ssa_to_reg[ssa] == reg);
+      if (reg + width > base && BITSET_TEST(rctx->pending_async, ssa))
+         return true;
+
+      reg += width;
+   }
+
+   return false;
+}
+
 /*
  * Search the register file for the best contiguous aligned region of the given
  * size to evict when shuffling registers. The region must not contain any
@@ -1188,13 +1220,17 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
             continue;
 
          unsigned moves = util_bitcount(occ);
-         if (!invert && rctx->agx3c_late_read && rctx->has_late_read_cool) {
-            for (unsigned k = 0; k < size; ++k) {
-               if (rctx->late_read_seq[base + k]) {
-                  moves += 1024u;
-                  break;
+         if (!invert) {
+            if (rctx->agx3c_late_read && rctx->has_late_read_cool) {
+               for (unsigned k = 0; k < size; ++k) {
+                  if (rctx->late_read_seq[base + k]) {
+                     moves += 1024u;
+                     break;
+                  }
                }
             }
+            if (region_has_pending_async(rctx, base, size))
+               moves += 1024u;
          }
          if ((moves < best_moves) ^ invert) {
             best_moves = moves;
@@ -1231,13 +1267,17 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
        * requires at least one free register.
        */
       if (any_free) {
-         if (!invert && rctx->agx3c_late_read && rctx->has_late_read_cool) {
-            for (unsigned k = 0; k < size; ++k) {
-               if (rctx->late_read_seq[base + k]) {
-                  moves += 1024u;
-                  break;
+         if (!invert) {
+            if (rctx->agx3c_late_read && rctx->has_late_read_cool) {
+               for (unsigned k = 0; k < size; ++k) {
+                  if (rctx->late_read_seq[base + k]) {
+                     moves += 1024u;
+                     break;
+                  }
                }
             }
+            if (region_has_pending_async(rctx, base, size))
+               moves += 1024u;
          }
          if ((moves < best_moves) ^ invert) {
             best_moves = moves;
@@ -2232,18 +2272,21 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
    const bool check_phi_targets =
       phi_targets && BITSET_TEST_COUNT(phi_targets, first_reg, count);
    const bool has_coread = rctx->g17p_coread && rctx->g17p_coread[ssa].nr > 0;
+   const bool check_vec4_split =
+      count <= 4 && rctx->has_vec8 &&
+      g17p_align8_block_is_empty(rctx, first_reg);
    uint32_t best_spill = g17p_late_read_recency(rctx, first_reg, count);
-   if (!has_coread && !check_phi_targets && !best_spill)
+   if (!has_coread && !check_phi_targets && !best_spill && !check_vec4_split)
       return first_reg;
 
    uint32_t best_cost =
       has_coread ? g17p_coread_bank_cost(rctx, ssa, first_reg) : 0;
    bool best_hits_phi = check_phi_targets;
-   if (best_cost == 0 && !best_hits_phi && !best_spill)
+   if (best_cost == 0 && !best_hits_phi && !best_spill && !check_vec4_split)
       return first_reg;
 
    unsigned best_reg = first_reg;
-   bool best_splits_vec4 = count <= 4 && g17p_align8_block_is_empty(rctx, first_reg);
+   bool best_splits_vec4 = check_vec4_split;
    const unsigned start = ALIGN_POT(lo, align);
    const unsigned hwm_limit = MIN2(limit, *rctx->count[RA_GPR]);
 
@@ -2255,7 +2298,8 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
       uint32_t c = has_coread ? g17p_coread_bank_cost(rctx, ssa, cand) : 0;
       uint32_t sp = g17p_late_read_recency(rctx, cand, count);
       bool hits_phi = phi_targets && BITSET_TEST_COUNT(phi_targets, cand, count);
-      bool splits_vec4 = count <= 4 && g17p_align8_block_is_empty(rctx, cand);
+      bool splits_vec4 =
+         count <= 4 && rctx->has_vec8 && g17p_align8_block_is_empty(rctx, cand);
       /* Never steal an enclosing loop-header phi target for a bank-conflict
        * detour: breaking loop-phi coalescing inserts permanent mov1 copies on
        * every loop iteration. Prefer registers not recently read by a pending
@@ -2315,7 +2359,8 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
       uint32_t c = has_coread ? g17p_coread_bank_cost(rctx, ssa, cand) : 0;
       uint32_t sp = g17p_late_read_recency(rctx, cand, count);
       bool hits_phi = phi_targets && BITSET_TEST_COUNT(phi_targets, cand, count);
-      bool splits_vec4 = count <= 4 && g17p_align8_block_is_empty(rctx, cand);
+      bool splits_vec4 =
+         count <= 4 && rctx->has_vec8 && g17p_align8_block_is_empty(rctx, cand);
       bool better = false;
       if (best_hits_phi != hits_phi) {
          better = !hits_phi;
@@ -2421,7 +2466,9 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
 
       if (cls == RA_GPR &&
           (rctx->g17p_coread || rctx->loop_phi_targets ||
-           rctx->has_late_read_cool)) {
+           rctx->has_late_read_cool ||
+           (rctx->has_vec8 && count <= 4 &&
+            g17p_align8_block_is_empty(rctx, reg)))) {
          const unsigned lo = high_bank ? G17P_LOW_BANK_HALVES : minimum;
          const unsigned hi =
             high_bank ? MIN2(*rctx->count[cls], limit) : limit;
@@ -4159,6 +4206,17 @@ agx_ra_assign_local(struct ra_ctx *rctx)
 
          unsigned trail = rctx->ncomps[I->src[0].value] - (I->nr_dests * width);
          BITSET_CLEAR_COUNT(used_regs_gpr, reg + (I->nr_dests * width), trail);
+
+         if (rctx->pending_async && rctx->shader->key &&
+             agx_isa_is_agx3(rctx->shader->key->dev.encoding) &&
+             I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+             BITSET_TEST(rctx->pending_async, I->src[0].value)) {
+            BITSET_CLEAR(rctx->pending_async, I->src[0].value);
+            agx_foreach_ssa_dest(I, d) {
+               if (!I->dest[d].memory)
+                  mark_pending_async(rctx, I->dest[d].value);
+            }
+         }
 
          agx_set_sources(rctx, I);
          agx_set_dests(rctx, I);
@@ -6437,6 +6495,7 @@ agx_ra(agx_context *ctx)
    bool any_enter_query_m5 = false;
    bool any_mem = false;
    bool any_agx3b_ret_atomic = false;
+   bool has_vec8 = false;
 
    const unsigned tile_gpr_limit = agx3_tile_store_bank(ctx);
 
@@ -6579,6 +6638,11 @@ agx_ra(agx_context *ctx)
             } else if (I->src[0].type == AGX_INDEX_NORMAL) {
                BITSET_SET(texture_gpr, I->src[0].value);
             }
+         } else if (I->op == AGX_OPCODE_ZS_EMIT_AGX3 &&
+                    I->src[0].type == AGX_INDEX_NORMAL) {
+            /* G18G depth/stencil export stages src[0] via agx3_stage_copy_kill
+             * with kill=false (agx3_tex_stage_copy, 7-bit source < 128). */
+            BITSET_SET(texture_gpr, I->src[0].value);
          }
       }
 
@@ -6785,9 +6849,10 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* AGX3B inline-staged CONVERT, unary float, IADD, and IMAD encode their
-       * GPR sources in halves 0..191 (whereas staged BITOP/FCMPSEL/ICMPSEL/FMA
-       * reach the full 256-half file). Bound those sources in RA. */
+      /* AGX3B inline-staged CONVERT, unary float, IADD, IMAD, shifts, and
+       * MOV encode their GPR sources in halves 0..191 (whereas staged
+       * BITOP/FCMPSEL/ICMPSEL/FMA reach the full 256-half file). Bound those
+       * sources in RA. */
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->agx3_inline_stage &&
           (I->op == AGX_OPCODE_CONVERT || I->op == AGX_OPCODE_FLOOR ||
@@ -6795,7 +6860,9 @@ agx_ra(agx_context *ctx)
            I->op == AGX_OPCODE_ROUNDEVEN || I->op == AGX_OPCODE_LOG2 ||
            I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_RSQRT ||
            I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_IADD ||
-           I->op == AGX_OPCODE_IMAD)) {
+           I->op == AGX_OPCODE_IMAD || I->op == AGX_OPCODE_MOV ||
+           I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+           I->op == AGX_OPCODE_ASR)) {
          agx_foreach_ssa_src(I, s) {
             BITSET_SET(log2_gpr, I->src[s].value);
             if (split_source[I->src[s].value])
@@ -6836,6 +6903,8 @@ agx_ra(agx_context *ctx)
          classes[v] = ra_class_for_index(I->dest[d]);
          if (classes[v] == RA_MEM)
             any_mem = true;
+         else if (ncomps[v] >= 8)
+            has_vec8 = true;
 
          max_ncomps = MAX2(max_ncomps, ncomps[v]);
       }
@@ -7162,6 +7231,7 @@ agx_ra(agx_context *ctx)
          .g17p_has_loop = g17p_has_loop,
          .any_bank_constrained = any_bank_constrained,
          .agx3c_late_read = agx3c_late_read,
+         .has_vec8 = is_agx3 && !ctx->is_preamble && !any_mem && has_vec8,
          .bound[RA_GPR] = max_regs,
          .bound[RA_MEM] = mem_bound,
          .count[RA_GPR] = &reg_count,
@@ -7323,7 +7393,8 @@ agx_ra(agx_context *ctx)
 
       /* Coalesced moves can be removed */
       case AGX_OPCODE_MOV:
-         if (I->src[0].type == AGX_INDEX_REGISTER &&
+         if (!I->agx3_inline_stage &&
+             I->src[0].type == AGX_INDEX_REGISTER &&
              I->dest[0].size == I->src[0].size &&
              I->src[0].value == I->dest[0].value &&
              I->src[0].memory == I->dest[0].memory &&

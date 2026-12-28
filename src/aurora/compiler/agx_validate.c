@@ -137,7 +137,11 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                           (s == 7 && I->dim == AGX_DIM_3D &&
                            src.size == AGX_SIZE_32))) ||
                         (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-                         s == 1 && agx3b_has_level_word(I))))))) {
+                         ((s == 1 && agx3b_has_level_word(I)) ||
+                          (I->agx3_split_coords && I->shadow &&
+                           I->dim != AGX_DIM_3D &&
+                           (!I->offset || I->offset_xyz > 0) &&
+                           s == 5)))))))) {
             /* AGX3B/AGX3C direct immediate staging (`clr` / `ldimm`) carries an
              * arbitrary 32-bit raw bit pattern in `src.value`. */
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&

@@ -747,6 +747,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       enum agx_bo_flags flags = 0;
       if (handle_types)
          flags |= AGX_BO_SHAREABLE;
+      if (!(flags & AGX_BO_SHAREABLE) && !wsi_alloc && dedicated_info &&
+          dedicated_info->image != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
+         if (ded_img->vk.usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR)
+            flags |= AGX_BO_SHAREABLE;
+      }
       /* A failed WSI export must not leave pinned backing in the BO cache.
        * Successful exports already acquire AGX_BO_SHARED. */
       if (!dev->dev.is_virtio && wsi_alloc)
@@ -763,7 +769,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * uncached, and so does capture/replay memory, which only capture
        * tools ask for. */
       if (agx_has_gpu_cached_binds(&dev->dev) && !handle_types && !wsi_alloc &&
-          !capture_replay &&
+          !(flags & AGX_BO_SHAREABLE) && !capture_replay &&
           (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          flags |= AGX_BO_GPU_CACHED;

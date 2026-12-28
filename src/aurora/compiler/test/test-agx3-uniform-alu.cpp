@@ -80,10 +80,20 @@ TEST(AGX3UniformALU, PackedUniformLoadPointerBoundaries)
       }
       ralloc_free(mem);
    }
-   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
       AGX_OPCODE_DEVICE_STORE, 1, 448, AGX_SIZE_64));
-   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
       AGX_OPCODE_ATOMIC, 1, 448, AGX_SIZE_64));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 508, AGX_SIZE_64));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_ATOMIC, 1, 508, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 450, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_ATOMIC, 1, 510, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 512, AGX_SIZE_64));
 }
 
 static uint32_t
@@ -4581,8 +4591,9 @@ TEST(AGX3UniformALU, Agx3bHighUniformStoreAtomicAndLateFloatPromotion)
       ralloc_free(mem);
    }
 
-   /* 3. g17p_rodata_hint suppresses late AGX3B float promotion so split
-    *    inline-blend recompiles never alter the main rodata layout. */
+   /* 3. Under g17p_rodata_hint, late AGX3B/AGX3C float promotion skips
+    *    constants absent from the hint table so inline-blend recompiles never
+    *    alter the main rodata layout. */
    {
       void *mem = ralloc_context(NULL);
       uint16_t hint_tbl[2] = {0, 0};
@@ -4604,6 +4615,96 @@ TEST(AGX3UniformALU, Agx3bHighUniformStoreAtomicAndLateFloatPromotion)
       agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c);
       agx_opt_promote_m5_float_constants(b->shader);
       EXPECT_EQ(add->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(b->shader->out->rodata.size_16, 0u);
+      EXPECT_EQ(b->shader->out->push_count, 16u);
+      ralloc_free(mem);
+   }
+
+   /* 4. Under g17p_rodata_hint, late promotion reuses matching hint slots
+    *    after an ordinary-round prefix while preserving the prefix verbatim
+    *    and leaving non-matching constants unpromoted. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc == AGX_ISA_ENCODING_AGX3C ? "AGX3C" : "AGX3B");
+      void *mem = ralloc_context(NULL);
+      uint32_t words[2] = {fui(0.25f), fui(0.125f)};
+      uint16_t hint_tbl[4];
+      memcpy(hint_tbl, words, sizeof(hint_tbl));
+
+      agx_shader_key key = {};
+      key.dev.encoding = enc;
+      key.dev.chip =
+         enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+      key.promote_constants = true;
+      key.g17p_rodata_hint = hint_tbl;
+      key.g17p_rodata_hint_base = 16;
+      key.g17p_rodata_hint_size_16 = 4;
+
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c1 = agx_mov_imm(b, 32, fui(0.25f));
+      agx_instr *mul = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c1);
+      agx_opt_promote_constants(b->shader);
+      ASSERT_EQ(mul->src[1].type, AGX_INDEX_UNIFORM);
+      ASSERT_EQ(mul->src[1].value, 16u);
+      ASSERT_EQ(b->shader->out->rodata.size_16, 2u);
+
+      agx_index c2 = agx_mov_imm(b, 32, fui(0.125f));
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c2);
+      agx_index c3 = agx_mov_imm(b, 32, fui(0.375f));
+      agx_instr *miss =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c3);
+      agx_opt_promote_m5_float_constants(b->shader);
+
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 18u);
+      EXPECT_EQ(miss->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(b->shader->out->rodata.base_uniform, 16u);
+      EXPECT_EQ(b->shader->out->rodata.size_16, 4u);
+      EXPECT_EQ(b->shader->out->push_count, 20u);
+      EXPECT_EQ(memcmp(b->shader->rodata, hint_tbl, sizeof(hint_tbl)), 0);
+      ralloc_free(mem);
+   }
+
+   /* 5. Under g17p_rodata_hint with empty ordinary-round rodata and
+    *    push_count <= hint_base, late promotion still promotes matching hint
+    *    entries at hint_base and copies the hint prefix verbatim. */
+   {
+      void *mem = ralloc_context(NULL);
+      uint32_t words[2] = {fui(0.25f), fui(0.125f)};
+      uint16_t hint_tbl[4];
+      memcpy(hint_tbl, words, sizeof(hint_tbl));
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.promote_constants = true;
+      key.g17p_rodata_hint = hint_tbl;
+      key.g17p_rodata_hint_base = 16;
+      key.g17p_rodata_hint_size_16 = 4;
+
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 14;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c2 = agx_mov_imm(b, 32, fui(0.125f));
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c2);
+      agx_opt_promote_m5_float_constants(b->shader);
+
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 18u);
+      EXPECT_EQ(b->shader->out->rodata.base_uniform, 16u);
+      EXPECT_EQ(b->shader->out->rodata.size_16, 4u);
+      EXPECT_EQ(b->shader->out->push_count, 20u);
+      EXPECT_EQ(memcmp(b->shader->rodata, hint_tbl, sizeof(hint_tbl)), 0);
       ralloc_free(mem);
    }
 }

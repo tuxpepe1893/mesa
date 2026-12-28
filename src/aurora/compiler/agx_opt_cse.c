@@ -672,18 +672,11 @@ use_accepts_negated_diff(const agx_context *ctx, const agx_instr *user,
    if (user->dest[0].size != expected_size || user->round_toward_zero)
       return false;
 
-   /* Post-legalization AGX3 packing rejects .neg on HMUL, AGX3B HADD,
-    * AGX3C saturated HADD, and AGX3B saturated HFMA. */
-   if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding)) {
-      const enum agx_isa_encoding enc = ctx->key->dev.encoding;
-      if (user->op == AGX_OPCODE_HMUL)
-         return false;
-      if (user->op == AGX_OPCODE_HADD &&
-          (enc == AGX_ISA_ENCODING_AGX3B ||
-           (user->saturate && !ctx->key->dev.emit_agx3d)))
-         return false;
-      if (user->op == AGX_OPCODE_HFMA && user->saturate &&
-          enc == AGX_ISA_ENCODING_AGX3B)
+   /* Post-legalization AGX3B packing rejects .neg on HMUL, HADD, and
+    * saturated HFMA. AGX3C (M5 and G18G) encodes .neg natively on all three. */
+   if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      if (user->op == AGX_OPCODE_HMUL || user->op == AGX_OPCODE_HADD ||
+          (user->op == AGX_OPCODE_HFMA && user->saturate))
          return false;
    }
 

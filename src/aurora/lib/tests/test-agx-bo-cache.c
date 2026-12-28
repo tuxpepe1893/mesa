@@ -2020,13 +2020,12 @@ test_cache_eviction_handle_reuse(void)
    dev.aurora_v2 = &v2;
    mock.alloc_va = true;
 
-   /* Make a shareable put evict an older, never-exported BO while the
-    * cache is full. The caller must drop its own map lock first. */
-   struct agx_bo *a =
-      agx_bo_create(&dev, 128 * MIB, 0, AGX_BO_SHAREABLE, "a");
+   /* Evict an older cached BO while the cache is full and verify immediate
+    * kernel handle reuse on the evicted handle works with both cache and map
+    * locks dropped. */
+   struct agx_bo *a = agx_bo_create(&dev, 128 * MIB, 0, 0, "a");
    struct agx_bo *b = agx_bo_create(&dev, 128 * MIB, 0, 0, "b");
-   struct agx_bo *c =
-      agx_bo_create(&dev, AIL_PAGESIZE, 0, AGX_BO_SHAREABLE, "c");
+   struct agx_bo *c = agx_bo_create(&dev, AIL_PAGESIZE, 0, 0, "c");
    assert(a && b && c && agx_bo_map(a));
    const uint32_t handle = a->handle;
    agx_bo_unreference(&dev, a);
@@ -2045,6 +2044,55 @@ test_cache_eviction_handle_reuse(void)
    mock.check_cache_detach = false;
    mock.expect_bo_map_locked = true;
    agx_bo_unreference(&dev, a);
+   finish_mock_device(&dev);
+}
+
+static void
+test_shareable_bo_not_cached(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.expect_bo_map_locked = true;
+
+   const size_t sz = 4 * MIB;
+   struct agx_bo *sh =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE, "shareable");
+   assert(sh != NULL);
+   const uint32_t h_sh = sh->handle;
+
+   /* Unreferencing an unexported AGX_BO_SHAREABLE BO must free it immediately
+    * under bo_map_lock rather than caching an unpurgeable BO. */
+   agx_bo_unreference(&dev, sh);
+   assert(dev.bo_cache.size == 0);
+   assert(mock.total_freed == 1);
+   assert(mock.freed_count == 1 && mock.freed_handles[0] == h_sh);
+   assert(mock.dontneed_calls == 0);
+   assert(!agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE));
+
+   /* A subsequent AGX_BO_SHAREABLE allocation must miss the cache and call
+    * bo_alloc directly. */
+   const unsigned allocs_before = mock.alloc_calls;
+   struct agx_bo *sh2 = agx_bo_create(&dev, sz, AIL_PAGESIZE,
+                                      AGX_BO_SHAREABLE | AGX_BO_WRITEBACK,
+                                      "shareable-wb");
+   assert(sh2 != NULL);
+   assert(mock.alloc_calls == allocs_before + 1);
+   assert(dev.bo_cache.hits == 0);
+   agx_bo_unreference(&dev, sh2);
+   assert(dev.bo_cache.size == 0);
+   assert(mock.total_freed == 2);
+
+   /* Private BOs of the same size remain cache-eligible. */
+   struct agx_bo *priv = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "private");
+   assert(priv != NULL);
+   const uint32_t h_priv = priv->handle;
+   agx_bo_unreference(&dev, priv);
+   assert(dev.bo_cache.size == sz);
+   assert(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, 0));
+   struct agx_bo *reused = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "reused");
+   assert(reused && reused->handle == h_priv);
+   agx_bo_unreference(&dev, reused);
+
    finish_mock_device(&dev);
 }
 
@@ -2494,12 +2542,18 @@ test_aurora_v2_bo_madvise(void)
    struct agx_bo *p1 = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "p1");
    assert(b1 && sh && p1);
    const uint32_t h1 = b1->handle;
+   const uint32_t hsh = sh->handle;
 
+   mock.freed_count = 0;
    agx_bo_unreference(&dev, b1);
    agx_bo_unreference(&dev, sh);
+   /* Shareable BOs bypass bo_cache and are freed immediately rather than
+    * sitting unpurgeable in the cache. */
+   assert(mock.freed_count == 1 && mock.freed_handles[0] == hsh);
+   assert(dev.bo_cache.size == sz);
+   assert(!agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE));
    simple_mtx_lock(&dev.bo_cache.lock);
    b1->cached_ns -= INT64_C(500) * 1000 * 1000;
-   sh->cached_ns -= INT64_C(500) * 1000 * 1000;
    simple_mtx_unlock(&dev.bo_cache.lock);
    agx_bo_unreference(&dev, p1);
 
@@ -2507,7 +2561,6 @@ test_aurora_v2_bo_madvise(void)
    assert(ctx.last_handle == h1);
    assert(ctx.last_madv == DRM_AURORA_GEM_MADV_DONTNEED);
    assert(b1->purgeable);
-   assert(!sh->purgeable);
    assert(dev.bo_cache.madvise == 1);
 
    /* WILLNEED with retained == 1 reuses the cached BO. */
@@ -3518,6 +3571,7 @@ main(int argc, char **argv)
    test_aurora_v2_bo_free_unbind_failure_quarantine();
    test_aurora_v2_bo_cache_hot_path_zero_unbinds();
    test_cache_eviction_handle_reuse();
+   test_shareable_bo_not_cached();
    test_aurora_v2_bo_free_list_batching_and_fallback();
    test_stock_asahi_bo_free_no_bo_range_unbind();
    test_aurora_v2_gpu_cached_alias_binds_and_publish();

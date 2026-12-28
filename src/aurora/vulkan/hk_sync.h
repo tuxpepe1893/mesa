@@ -650,6 +650,7 @@ struct hk_sync_xfer_dst {
    bool valid;
    bool device_address;
    bool img_bloom_known;
+   bool sparse_unmapped_dst;
 };
 
 #define HK_SYNC_RECENT_VDM_ATT 64
@@ -815,6 +816,12 @@ struct hk_sync_vdm_att {
    bool atts_exact;
    /* The render was of kind HK_SYNC_GFX_MEM when it was submitted. */
    bool writes_memory;
+   /* The render ran a real (non-null) fragment shader or meta fragment pass. */
+   bool has_fs;
+   /* Safe for a buffer-only compute stream to wait on this render's TA stage
+    * alone: no fragment shader, no external memory writes, exact attachments,
+    * no queries/timestamps/aliases/transitions. */
+   bool ta_demote_safe;
    struct hk_sync_att_list written_atts;
 };
 
@@ -868,8 +875,18 @@ struct hk_sync_stream {
     * memory had no buffer binding at record time. Upgraded to HK_SYNC_GFX_MEM
     * at submit if hk_device::buffer_alias_mem_gen advanced since recording. */
    bool alias_image_render;
+   /* Render stream executed a non-null fragment shader (or meta/transfer
+    * fragment work). */
+   bool has_fs;
+   /* Compute stream reads or writes any VkImage (or conservatively could via
+    * ray traversal, transfer, or meta work). */
+   bool reads_images;
+   bool writes_images;
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   /* For a compute stream: direct VDM dependency recorded by a TA-only
+    * graphics->compute barrier (e.g. VERTEX_SHADER -> COMPUTE_SHADER). */
+   struct hk_sync_dep dep_cdm_vdm_ta;
 
    /* For a render: what its vertex (tiling) half needs, a subset of dep
     * without the fragment-only requirements (HK_SYNC_GFX_FRAG). Tile
@@ -907,8 +924,8 @@ struct hk_sync_stream {
    bool vtx_ind_checked;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
-   uint16_t vtx_vb_def_mask;
-   uint16_t vtx_ind_def_mask;
+   uint32_t vtx_vb_def_mask;
+   uint32_t vtx_ind_def_mask;
    uint32_t vtx_images_epoch;
    uint32_t vtx_mem_epoch;
    uint32_t vtx_vb_epoch;
@@ -943,6 +960,13 @@ struct hk_sync_stream {
    uint32_t cdm_pure_opt_img_cmds;
    uint8_t cdm_write_img_dims;
    bool cdm_pure_opt_img_poisoned;
+   /* Exact CDM image access bloom tracking (reads + writes): when
+    * cdm_img_access_cmds == cs->stats.cmds, every launch in this CDM stream
+    * recorded its accessed-image bloom in cdm_img_access_bloom; otherwise
+    * any unrecorded launch (meta, transfer, FS2CS, AS build, RT) makes the
+    * effective bloom UINT64_MAX. */
+   uint32_t cdm_img_access_cmds;
+   uint64_t cdm_img_access_bloom;
    /* For a render: its vertex half takes every HK_SYNC_GFX_IMG wait, never
     * narrowed by excl_atts: set by hk_sync_vertex_images() and
     * hk_sync_vertex_exec() (memory writes, transform feedback, software
@@ -1175,11 +1199,19 @@ struct hk_sync_cdm_ro_img_barrier {
    /* Exact non-aliased single-plane GPU VA when this slot tracks one image,
     * or 0 when multiple images collided/coalesced into this slot. */
    uint64_t img_va;
+   /* For explicit COMPUTE -> graphics shader-read image barriers
+    * (has_gfx_exec == true): union of effective cdm_img_access_bloom across
+    * unwaited in-CB CDM streams up to cdm_cut (or UINT64_MAX if unknown),
+    * plus img_bloom. Used to preserve Vulkan WAR/WAW execution ordering when
+    * a later render writes an attachment that compute read or wrote. 0 for
+    * omitting-gfx heuristic entries (no graphics execution scope). */
+   uint64_t war_bloom;
    uint16_t cdm_prior;
    uint8_t pending_stages;
+   bool has_gfx_exec;
 };
 
-#define HK_SYNC_MAX_DEF_BUF_BARRIERS 16
+#define HK_SYNC_MAX_DEF_BUF_BARRIERS 32
 
 #define HK_SYNC_DEF_BUF_VB       (1u << 0)
 #define HK_SYNC_DEF_BUF_INDIRECT (1u << 1)
@@ -1214,6 +1246,11 @@ struct hk_sync_state {
     * (hk_sync_stream::vtx_indirect), kept separate from HK_SYNC_GFX_INDIRECT
     * (which tracks ALL_GRAPHICS -> indirect compute dispatch chains). */
    struct hk_sync_dep req_vtx_indirect[HK_SYNC_NUM_SQ];
+   /* Direct VDM TA-only requirement for compute streams from barriers whose
+    * graphics source scope is strictly pre-raster/vertex-input (e.g.
+    * VERTEX_SHADER -> COMPUTE_SHADER). Chained VDM writers and CDM writers
+    * stay in req[HK_SYNC_IDX_COMPUTE]. */
+   struct hk_sync_dep req_cdm_vdm_ta;
 
    /* A self-dependency has both scopes inside the current pass instance.
     * Software graphics stages execute on CDM, so it must order those streams
@@ -1416,25 +1453,39 @@ struct hk_sync_state {
    /* Monotonic generation incremented whenever frag_img_barriers[] or
     * cdm_ro_img_barriers[] changes, for O(1) draw-time memoization. */
    uint32_t def_img_barrier_gen;
-   /* Bounded deferred table for compute-write -> read-only layout transitions
-    * whose dstStageMask omits graphics stages. Entries stay deferred until a
-    * draw's read_img_bloom or vertex image bloom matches
-    * (hk_sync_frag_images() / hk_sync_vertex_images*()), a meta/out-of-pass
-    * render runs, a later barrier covers their pending stages or transitions
-    * the image out of read-only layout, the table overflows, or
-    * hk_sync_fold_cdm_ro_img_barriers() folds them at command-buffer end. */
+   /* Bounded deferred table for compute -> graphics read-only image barriers
+    * (both explicit COMPUTE -> FRAG/PRE_RASTER shader-read image barriers and
+    * compute-write -> read-only layout transitions whose dstStageMask omits
+    * graphics stages). Entries stay deferred until a draw's read_img_bloom or
+    * vertex image bloom matches (hk_sync_frag_images() /
+    * hk_sync_vertex_images*()), a render conflicts on attachments or writes
+    * external memory, a meta/out-of-pass render or query runs, a later barrier
+    * covers their pending stages or chains through them, the table overflows,
+    * or hk_sync_fold_cdm_ro_img_barriers() folds them at command-buffer end. */
    uint8_t cdm_ro_img_barrier_count;
    uint8_t cdm_ro_img_barrier_frag_count;
    uint8_t cdm_ro_img_barrier_vtx_count;
+   uint8_t cdm_ro_img_barrier_exec_count;
+   uint8_t cdm_ro_img_barrier_frag_exec_count;
    uint16_t cdm_ro_img_barrier_prior;
    uint16_t cdm_ro_img_barrier_frag_prior;
    uint16_t cdm_ro_img_barrier_vtx_prior;
+   uint16_t cdm_ro_img_barrier_exec_prior;
+   uint16_t cdm_ro_img_barrier_frag_exec_prior;
    uint64_t cdm_ro_img_barrier_bloom;
    uint64_t cdm_ro_img_barrier_frag_bloom;
    uint64_t cdm_ro_img_barrier_vtx_bloom;
    struct hk_cs *cdm_ro_img_barrier_max_cdm;
    struct hk_cs *cdm_ro_img_barrier_frag_max_cdm;
    struct hk_cs *cdm_ro_img_barrier_vtx_max_cdm;
+   struct hk_cs *cdm_ro_img_barrier_exec_max_cdm;
+   struct hk_cs *cdm_ro_img_barrier_frag_exec_max_cdm;
+   /* Bloom of images with an in-CB layout transition while compute work was
+    * pending, plus the latest CDM stream present when recorded, so deferred
+    * COMPUTE -> graphics read-only image barriers still check WAR against
+    * attachment-optimal renders after an intervening layout transition. */
+   uint64_t cdm_att_transition_bloom;
+   struct hk_cs *cdm_att_transition_cdm;
    /* Bloom of images transitioned via a VkImageMemoryBarrier2 whose own
     * stages did not force an unnarrowed GFX -> GFX_FRAG VDM wait (e.g.,
     * srcStageMask = NONE or attachment-only paired with a color-attachment
@@ -1506,8 +1557,8 @@ struct hk_sync_state {
     * targeting vertex/index input and/or indirect/conditional-render reads.
     * Entries live in def_buf_barriers[] at the tail. */
    uint8_t def_buf_barrier_count;
-   uint16_t def_buf_barrier_vb_mask;
-   uint16_t def_buf_barrier_ind_mask;
+   uint32_t def_buf_barrier_vb_mask;
+   uint32_t def_buf_barrier_ind_mask;
    uint32_t def_buf_barrier_gen;
 
    /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
@@ -1574,6 +1625,9 @@ struct hk_sync_queue {
    /* Tiling that names any render waits for the previous render of the queue
     * (agx_aurora_v2_tiling_waits_previous()). */
    bool ta_waits_previous;
+   /* Kernel accepts prior_vdm_ta on compute commands
+    * (DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS) and exact priors are active. */
+   bool compute_ta_barriers;
 
    uint32_t recent_next, recent_count;
    uint32_t recent_vdm_att_next, recent_vdm_att_count;
@@ -1599,6 +1653,7 @@ struct hk_sync_queue {
    uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail_vtx_indirect[HK_SYNC_NUM_SQ];
+   uint64_t tail_cdm_vdm_ta;
    uint64_t tail_buf_mem_linear_img[HK_SYNC_NUM_SQ];
    uint64_t last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
    /* G17P: the largest render ordinal known to have finished before the tiling
@@ -2513,6 +2568,7 @@ struct hk_sync_vdm_pre_state {
    uint64_t last_abs[HK_SYNC_NUM_KINDS];
    uint64_t tail[HK_SYNC_NUM_KINDS];
    uint64_t tail_vtx_indirect;
+   uint64_t tail_cdm_vdm_ta;
    uint64_t tail_buf_mem_linear_img;
    uint64_t heap_slot[HK_HEAP_SLOTS];
    uint64_t recent_vdm_att_evicted;
@@ -2527,6 +2583,7 @@ hk_sync_capture_vdm_pre_state(const struct hk_sync_queue *q,
       out->tail[k] = q->tail[k][HK_SYNC_VDM];
    }
    out->tail_vtx_indirect = q->tail_vtx_indirect[HK_SYNC_VDM];
+   out->tail_cdm_vdm_ta = q->tail_cdm_vdm_ta;
    out->tail_buf_mem_linear_img = q->tail_buf_mem_linear_img[HK_SYNC_VDM];
    for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
       out->heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_VDM];

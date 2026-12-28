@@ -182,6 +182,10 @@ hk_files = files(
   'hk_sync.h',
   'hk_tess_batch.c',
   'hk_tess_batch.h',
+  'hk_video.c',
+  'hk_video.h',
+  'hk_video_v4l2.c',
+  'hk_video_v4l2.h',
   'hk_wsi.c',
   'hk_wsi.h'
 )
@@ -1918,6 +1922,14 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_shader_opt_flags', executable('hk_shader_opt_flags_test',
+    files('tests/test-hk-shader-opt-flags.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_fold_passthrough_gs', executable('hk_fold_passthrough_gs_test',
     files('tests/test-hk-fold-passthrough-gs.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2405,6 +2417,15 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+  test('hk_fs_epilog_uniform_fallback', executable('hk_fs_epilog_uniform_fallback_test',
+    files('tests/test-hk-fs-epilog-uniform-fallback.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_fs_mono_prelink', executable('hk_fs_mono_prelink_test',
     files('tests/test-hk-fs-mono-prelink.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -5175,5 +5196,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=malloc', '-Wl,--wrap=calloc']),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_video', executable('hk_video_test',
+    files('tests/test-hk-video.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
 endif

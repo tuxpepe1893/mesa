@@ -214,17 +214,14 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
 
    /* ALU cannot access 64-bit uniforms */
    bool is_64 = size == AGX_SIZE_64;
-   /* AGX3B device loads, device stores, and global atomics (and AGX3C device
-    * loads) address four-half-aligned uniform bases across the full 0..508
-    * range (agx3b_tables.txt: lddev/stdev f32=0..508, atomicdev f46=0..508).
-    * A pointer packed at a two-half boundary must be copied to a GPR pair. */
+   /* AGX3B and AGX3C (including G18G/AGX3D) device loads, device stores, and
+    * global atomics address four-half-aligned uniform bases across the full
+    * 0..508 range (lddev/stdev f32=0..508, atomicdev f46=0..508). A pointer
+    * packed at a two-half boundary must be copied to a GPR pair. */
    const bool agx3_high_mem_base =
-      size == AGX_SIZE_64 && value <= 508 &&
-      ((encoding == AGX_ISA_ENCODING_AGX3B &&
-        (op == AGX_OPCODE_DEVICE_LOAD || op == AGX_OPCODE_DEVICE_STORE ||
-         op == AGX_OPCODE_ATOMIC)) ||
-       (encoding == AGX_ISA_ENCODING_AGX3C &&
-        op == AGX_OPCODE_DEVICE_LOAD));
+      size == AGX_SIZE_64 && value <= 508 && agx_isa_is_agx3(encoding) &&
+      (op == AGX_OPCODE_DEVICE_LOAD || op == AGX_OPCODE_DEVICE_STORE ||
+       op == AGX_OPCODE_ATOMIC);
    bool memory_base = (!high || agx3_high_mem_base) &&
       (encoding == AGX_ISA_ENCODING_AGX2 || !(value & 3));
 
@@ -1848,10 +1845,9 @@ agx3c_fsel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
    if (!avail)
       return;
 
-   const bool tied = is_fcmpsel && !I->invert_cond &&
-                     (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN) &&
-                     agx_is_equiv(I->src[0], I->src[2]) &&
-                     agx_is_equiv(I->src[1], I->src[3]);
+   const bool tied = is_fcmpsel && agx_fcmpsel_is_tied_minmax(I) &&
+                     !I->src[0].abs && !I->src[0].neg &&
+                     !I->src[1].abs && !I->src[1].neg;
    if (tied) {
       bool all[4] = {
          (avail & 1u) != 0, (avail & 2u) != 0,

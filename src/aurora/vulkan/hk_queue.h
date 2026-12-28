@@ -566,6 +566,10 @@ struct hk_queue {
    /* Device-owned host_seq slot and opaque (generation, slot) handle. */
    struct hk_host_seq_slot *host_seq_slot;
    const void *host_seq_src;
+
+   /* True for VK_QUEUE_VIDEO_ENCODE_BIT_KHR queues backed by V4L2 M2M. */
+   bool is_video_encode;
+   uint32_t video_inflight;
 };
 
 /* A timestamp carrier already waits for the entire prior command prefix.

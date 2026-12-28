@@ -33,6 +33,7 @@
 #include "hk_image_layout_core.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
+#include "hk_video.h"
 
 #include "vk_format.h"
 
@@ -277,6 +278,32 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    return features;
 }
 
+static VkFormatFeatureFlags2
+hk_video_encode_format_features(const struct hk_physical_device *pdev,
+                                VkFormat vk_format, VkImageTiling tiling)
+{
+   if (!pdev->video_encode.supported)
+      return 0;
+
+   const bool has_8bit =
+      pdev->video_encode.has_nv12 || pdev->video_encode.has_nv12m;
+   const bool has_10bit =
+      pdev->video_encode.has_main10_profile &&
+      (pdev->video_encode.has_p010 || pdev->video_encode.has_p010m);
+
+   if ((vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && has_8bit) ||
+       (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+        has_10bit)) {
+      VkFormatFeatureFlags2 features =
+         VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
+      if (tiling == VK_IMAGE_TILING_OPTIMAL)
+         features |= VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
+      return features;
+   }
+
+   return 0;
+}
+
 VkFormatFeatureFlags2
 hk_get_image_format_features(struct hk_physical_device *pdev,
                              VkFormat vk_format, VkImageTiling tiling)
@@ -377,6 +404,8 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
    if (cosited_chroma)
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
 
+   features |= hk_video_encode_format_features(pdev, vk_format, tiling);
+
    return features;
 }
 
@@ -399,6 +428,10 @@ vk_image_usage_to_format_features(VkImageUsageFlagBits2KHR usage_flag)
       return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
    case VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:
       return VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+   case VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
    default:
       return 0;
    }
@@ -497,7 +530,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
       allow_agx3 && agx_chip_agx3_path(dev->chip) &&
       hk_agx3b_compression_depth_stencil_format(api_format);
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
-                 VK_IMAGE_USAGE_STORAGE_BIT)) ||
+                 VK_IMAGE_USAGE_STORAGE_BIT |
+                 VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                 VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR)) ||
        ((usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
         !depth_feedback)) {
 
@@ -1140,6 +1175,37 @@ hk_GetPhysicalDeviceImageFormatProperties2(
 
    if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   features |= hk_video_encode_format_features(pdev, pImageFormatInfo->format,
+                                               pImageFormatInfo->tiling);
+
+   if (all_usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR)) {
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+      const VkVideoProfileListInfoKHR *profile_list =
+         vk_find_struct_const(pImageFormatInfo->pNext,
+                              VIDEO_PROFILE_LIST_INFO_KHR);
+      if (profile_list && profile_list->profileCount > 0) {
+         const VkVideoComponentBitDepthFlagsKHR fmt_depth =
+            pImageFormatInfo->format ==
+               VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+               ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR
+               : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+         for (uint32_t i = 0; i < profile_list->profileCount; i++) {
+            const VkVideoProfileInfoKHR *prof = &profile_list->pProfiles[i];
+            if (hk_video_validate_profile(pdev, prof) != VK_SUCCESS ||
+                prof->lumaBitDepth != fmt_depth ||
+                prof->chromaBitDepth != fmt_depth)
+               return VK_ERROR_FORMAT_NOT_SUPPORTED;
+         }
+      }
+   }
 
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
@@ -1832,11 +1898,23 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
    image->app_attachment =
       (app_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
-   image->sparse_ro_only =
+   const bool strictly_ro =
       app_usage != 0 &&
       (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                      VK_IMAGE_USAGE_SAMPLED_BIT)) == 0;
+   const bool lazy_storage_ro =
+      !strictly_ro &&
+      hk_image_flags_single_va_sparse(dev, pCreateInfo->flags) &&
+      app_usage != 0 &&
+      (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_STORAGE_BIT)) == 0;
+   image->sparse_lazy_storage_ro = lazy_storage_ro;
+   __atomic_store_n(&image->sparse_ro_only,
+                    (strictly_ro || lazy_storage_ro) ? 1u : 0u,
+                    __ATOMIC_RELAXED);
 
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
@@ -1954,6 +2032,25 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pCreateInfo->format);
+   /* Use linear layout with 64-byte row stride and macroblock-padded plane
+    * size for single-layer 2D NV12/P010 video encode sources (both OPTIMAL
+    * and LINEAR tiling) so V4L2 M2M encoders (such as Apple AVE) can import
+    * them zero-copy via DMABUF while multi-layer arrays stay GPU-tiled to
+    * satisfy linear view limits. */
+   const bool video_encode_src_linear =
+      (app_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
+      (pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL ||
+       pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) &&
+      pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+      pCreateInfo->mipLevels == 1 &&
+      pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
+      pCreateInfo->arrayLayers == 1 &&
+      pCreateInfo->extent.depth == 1 &&
+      !(pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                              VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) &&
+      (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+       pCreateInfo->format ==
+          VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
    uint64_t implicit_plane_cursor_B = 0;
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -1970,7 +2067,8 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       const enum pipe_format layout_format =
          agx_chip_agx3_path(dev->dev.chip) &&
-               pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL
+               pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+               !video_encode_src_linear
             ? hk_padded_image_format(p_format)
             : p_format;
       uint32_t linear_stride_B = 0;
@@ -1986,6 +2084,10 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
                "invalid linear DRM plane %u row pitch 0x%" PRIx64, plane,
                mod_explicit_info->pPlaneLayouts[plane].rowPitch);
          }
+      } else if (video_encode_src_linear) {
+         const uint32_t min_stride_B = util_format_get_stride(
+            p_format, DIV_ROUND_UP(pCreateInfo->extent.width, width_scale));
+         linear_stride_B = align(min_stride_B, HK_V4L2_STRIDE_ALIGN);
       }
 
       VkImageCreateInfo plane_info = *pCreateInfo;
@@ -1994,6 +2096,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
          plane_info.usage = stencil_usage;
 
       bool compressed =
+         !video_encode_src_linear &&
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
       /* HAL300 multisample ZLS forbids storing compressed stencil alongside
        * plain depth (asahi_agx3c_submit_gate.c); if plane 0 stayed plain
@@ -2013,7 +2116,10 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       image->planes[plane].layout = (struct ail_layout){
          .policy = ail_layout_policy_for_descriptor_generation(
             agx_chip_descriptor_generation(dev->dev.chip)),
-         .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
+         .tiling = video_encode_src_linear
+                      ? AIL_TILING_LINEAR
+                      : hk_map_tiling(dev, pCreateInfo,
+                                      image->vk.drm_format_mod),
          .compressed = compressed,
          .mipmapped_z = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
          .sparse_residency =
@@ -2035,6 +2141,16 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       };
 
       ail_make_miptree(&image->planes[plane].layout);
+
+      if (video_encode_src_linear) {
+         const uint64_t mb_rows =
+            align(pCreateInfo->extent.height, HK_V4L2_CODED_ALIGN) /
+            height_scale;
+         const uint64_t min_plane_B =
+            align64((uint64_t)linear_stride_B * mb_rows, AIL_CACHELINE);
+         if (image->planes[plane].layout.size_B < min_plane_B)
+            image->planes[plane].layout.size_B = min_plane_B;
+      }
 
       uint64_t plane_end_B;
       if (mod_explicit_info) {
@@ -2352,8 +2468,7 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    if (((image->vk.usage | image->vk.stencil_usage) &
         (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
        (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
-        (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-         image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
+        image->planes[0].layout.tiling == AIL_TILING_LINEAR)) {
       const bool conservative_untracked =
          (image->vk.create_flags &
           (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
@@ -2443,7 +2558,9 @@ hk_image_prefers_dedicated(const struct hk_image *image, bool sparse,
        image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return false;
 
-   return image->app_attachment || size_B >= HK_DEDICATED_IMAGE_MIN_B;
+   return image->app_attachment ||
+          (image->vk.usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) != 0 ||
+          size_B >= HK_DEDICATED_IMAGE_MIN_B;
 }
 
 static void
@@ -2453,11 +2570,13 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
 {
    struct hk_physical_device *pdev = hk_device_physical(dev);
    uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
-   /* Host image copies map the image memory on the CPU, and external/WSI
-    * scanout images must remain uncached. Exclude non-HOST_VISIBLE
-    * (GPU-cached) memory types for both. */
+   /* Host image copies and video encode source images (CPU fallback or DMABUF
+    * export to V4L2 M2M encoders) must remain HOST_VISIBLE and uncached for
+    * device-side coherency, as must external/WSI scanout images. Exclude
+    * non-HOST_VISIBLE (GPU-cached) memory types for these. */
    if (((image->vk.usage | image->vk.stencil_usage) &
-        VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
+        (VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
+         VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR)) ||
        (agx_has_gpu_cached_binds(&pdev->dev) &&
         image->vk.external_handle_types != 0)) {
       memory_types = 0;

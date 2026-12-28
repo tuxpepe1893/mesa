@@ -6484,6 +6484,153 @@ test_deferred_clear_retain_g17p_storage_and_barrier_init(void)
 }
 
 static void
+test_deferred_clear_retain_non_att_visible_g17p_storage(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_a_h = VK_NULL_HANDLE, img_b_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_a_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_b_h) == VK_SUCCESS);
+   struct hk_image *img_a = hk_image_from_handle(img_a_h);
+   struct hk_image *img_b = hk_image_from_handle(img_b_h);
+
+   struct hk_device_memory local_mem = {0};
+   img_a->planes[0].mem = &local_mem;
+   img_a->planes[0].addr = UINT64_C(0x9a00000000);
+   img_a->va_bind_tracked = true;
+   img_a->has_va_alias = 0;
+   img_b->planes[0].mem = &local_mem;
+   img_b->planes[0].addr = UINT64_C(0x9b00000000);
+   img_b->va_bind_tracked = true;
+   img_b->has_va_alias = 0;
+
+   hk_g17p_storage_note_storage_view(m.dev, img_a);
+   hk_g17p_storage_note_storage_view(m.dev, img_b);
+   /* Mirror adaptive uncompressed demotion, where a premature flush skips
+    * fast-clear and falls back to LIBAGX_FILL_UINT4. */
+   __atomic_store_n(&img_a->g17p_storage_demoted, 1u, __ATOMIC_RELEASE);
+
+   const uint64_t bloom_a = hk_image_att_bloom(&img_a->vk);
+   const uint64_t bloom_c = hk_sync_image_bloom(UINT64_C(0x9c00000000));
+   assert(bloom_a && bloom_a != UINT64_MAX);
+   assert(bloom_c && (bloom_a & bloom_c) == 0);
+
+   struct vk_command_pool pool = { .queue_family_index = 0 };
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   cmd.vk.pool = &pool;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   struct hk_cs fake_vdm = { .type = HK_CS_VDM };
+
+   /* 1. Demoted g17p_storage_decomp RT transitioned to SHADER_READ_ONLY_OPTIMAL
+    * (att_layout_only=false, non_att_visible=true, layout_hidden=true) stays
+    * retained across hk_g17p_storage_flush_dirty_compute() when the active
+    * compute dispatch bloom is provably disjoint. */
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = img_a,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = &fake_vdm,
+      .from_gfx = true,
+      .layout_hidden = true,
+      .att_layout_only = false,
+      .non_att_visible = true,
+   };
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear_flushing = true;
+
+   cmd.state.deferred_clear_compute_bloom = bloom_c;
+   cmd.state.deferred_clear_compute_bloom_valid = true;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(cmd.state.deferred_clear_hold);
+   assert(cmd.state.deferred_clear_count == 1);
+
+   /* Fail-closed controls: invalid bloom, bloom hit, UINT64_MAX bloom,
+    * exposed GENERAL layout, buffer VA alias, and ALIAS_BIT MUST all trigger
+    * the flush path. */
+   cmd.state.deferred_clear_compute_bloom_valid = false;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+
+   cmd.state.deferred_clear_compute_bloom_valid = true;
+   cmd.state.deferred_clear_compute_bloom = bloom_a;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+
+   cmd.state.deferred_clear_compute_bloom = UINT64_MAX;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+
+   cmd.state.deferred_clear_compute_bloom = bloom_c;
+   cmd.state.deferred_clear[0].layout_hidden = false;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+   cmd.state.deferred_clear[0].layout_hidden = true;
+
+   img_a->has_buf_va_alias = 1;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+   img_a->has_buf_va_alias = 0;
+
+   img_a->vk.create_flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+   img_a->vk.create_flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+
+   cmd.state.deferred_clear_compute_bloom_valid = false;
+
+   /* 2. brl_discard_init_prepare() retains non_att_visible + layout_hidden
+    * kept-VDM clear on img_a across an unrelated img_b transition, while
+    * flushing when img_a itself is transitioned. */
+   cmd.state.deferred_clear_flushing = false;
+   cmd.state.deferred_clear[0].carried_across_draw = true;
+   VkImageMemoryBarrier2 bar_b = make_img_barrier(
+      img_b_h, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   VkDependencyInfo dep_b = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar_b,
+   };
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&cmd, &dep_b, 0, &dst_kinds));
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].image == img_a);
+   util_dynarray_clear(&cmd.g17p_storage.barrier_ops);
+
+   VkImageMemoryBarrier2 bar_a = make_img_barrier(
+      img_a_h, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   VkDependencyInfo dep_a = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar_a,
+   };
+   assert(brl_discard_init_prepare(&cmd, &dep_a, 0, &dst_kinds));
+   assert(cmd.state.deferred_clear_count == 0);
+   util_dynarray_clear(&cmd.g17p_storage.barrier_ops);
+
+   img_a->planes[0].mem = NULL;
+   img_b->planes[0].mem = NULL;
+   hk_DestroyImage(device, img_a_h, NULL);
+   hk_DestroyImage(device, img_b_h, NULL);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   mock_device_finish(&m);
+}
+
+static void
 test_va_alias_safety(void)
 {
    struct mock_device m;
@@ -8763,6 +8910,7 @@ main(void)
    test_clear_preserve_layout_hidden();
    test_render_pack_pure_buffer_pregfx_and_contrasting();
    test_deferred_clear_retain_g17p_storage_and_barrier_init();
+   test_deferred_clear_retain_non_att_visible_g17p_storage();
    test_va_alias_safety();
    test_non_demoted_clean_barrier_elision_and_submit_guard();
    test_layered_array_per_layer_uncomp_tracking();

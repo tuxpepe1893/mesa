@@ -28,6 +28,12 @@ struct hk_buffer {
     * hk_device_memory_copy_map() without touching vkMapMemory state. */
    struct hk_device_memory *qcopy_dst_mem;
 
+   /* Direct non-sparse backing memory and byte offset, populated in
+    * hk_BindBufferMemory2() for CPU-accessible Vulkan Video bitstream writes
+    * and video query copies. */
+   struct hk_device_memory *bound_mem;
+   uint64_t bound_offset;
+
    /* True if this TRANSFER_DST-only private buffer was bound to memory with
     * no GPU-readable buffer or image bindings at bind time. */
    bool qcopy_dst_mem_safe;
@@ -84,6 +90,7 @@ struct hk_buffer {
     * dev->alias_live) tracks the live shadow. */
    bool ro_shadow_active;
    bool ro_shadow_scoped;
+   bool ro_shadow_writable;
    bool ro_shadow_lock_init;
    simple_mtx_t ro_shadow_lock;
    struct hk_sparse_va_table sparse_va_table;
@@ -430,6 +437,51 @@ hk_buffer_reads_ro_shadow(const struct hk_device *dev,
                           const struct hk_buffer *buffer)
 {
    return buffer && buffer->va && !hk_buffer_single_va_sparse(dev, buffer);
+}
+
+/* True when global-store transfers to @buffer may write unmapped pages on a
+ * soft-fault chip (hk_sparse_buffer_unmapped()), leaving dirty GPU cache lines
+ * that must be evicted through the MMU via a memory-scoped CDM flush before
+ * later reads observe the buffer. */
+static inline bool
+hk_buffer_sparse_unmapped_dst(const struct hk_device *dev,
+                              const struct hk_buffer *buffer)
+{
+   return buffer && buffer->sparse_map && hk_sparse_buffer_unmapped(&dev->dev);
+}
+
+/* Fail-closed allowlist of VkBufferUsageFlags2 that cannot write the buffer's
+ * primary VA outside self-flushing TRANSFER_DST paths. Any storage, BDA,
+ * transform-feedback, AS-storage, DGC-preprocess, or future unknown usage bit
+ * returns true so device-side RO-shadow write tracking stays active. */
+static inline bool
+hk_buffer_usage_ro_shadow_non_xfer_writable(VkBufferUsageFlags2 usage)
+{
+   const VkBufferUsageFlags2 ro_or_xfer_only =
+      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+      VK_BUFFER_USAGE_2_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT;
+   return !usage || (usage & ~ro_or_xfer_only) != 0;
+}
+
+/* Whether a scoped lazy RO shadow on @buffer requires raising
+ * dev->ro_shadow_writable_live. When hk_buffer_sparse_unmapped_dst() is true
+ * and only read-only/transfer usages are declared, every GPU write to @buffer
+ * already carries has_unflushed_sparse_xfer_dst -> FLUSH_MEMORY. */
+static inline bool
+hk_buffer_ro_shadow_requires_write_tracking(const struct hk_device *dev,
+                                            const struct hk_buffer *buffer)
+{
+   return !hk_buffer_sparse_unmapped_dst(dev, buffer) ||
+          hk_buffer_usage_ro_shadow_non_xfer_writable(buffer->vk.usage);
 }
 
 VkResult hk_buffer_ensure_ro_shadow(struct hk_device *dev,

@@ -37,6 +37,7 @@
 #include "util/half_float.h"
 #include "util/macros.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/timespec.h"
 #include "util/u_cpu_detect.h"
@@ -593,8 +594,11 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    handle->modifier = rsrc->modifier;
 
    /* The frontend passes its context, which may be a u_threaded_context. */
-   if (ctx)
-      agx_submit_pending(agx_context(threaded_context_unwrap_sync(ctx)));
+   if (ctx) {
+      struct agx_context *actx = agx_context(threaded_context_unwrap_sync(ctx));
+      agx_submit_pending(actx);
+      agx_reap_completed_batches(actx);
+   }
 
    return true;
 }
@@ -2911,7 +2915,7 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
       struct agx_context *ctx = agx_context(pctx);
       agx_flush_writer(ctx, rsrc, "flush_resource");
       agx_submit_pending(ctx);
-      ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+      agx_reap_completed_batches(ctx);
       return;
    }
 
@@ -2924,10 +2928,10 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    if (!(old->flags & AGX_BO_SHAREABLE)) {
       if (pres->target == PIPE_BUFFER || rsrc->layout.levels != 1 ||
           rsrc->layout.sample_count_sa != 1) {
-         agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
-         agx_submit_pending(agx_context(pctx));
-         agx_context(pctx)->batches.barrier_seqnum =
-            agx_context(pctx)->batches.seqnum;
+         struct agx_context *ctx = agx_context(pctx);
+         agx_flush_writer(ctx, rsrc, "flush_resource");
+         agx_submit_pending(ctx);
+         agx_reap_completed_batches(ctx);
          return;
       }
 
@@ -2945,9 +2949,12 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    }
    rsrc->base.is_shared = true;
 
-   agx_submit_pending(agx_context(pctx));
-   agx_context(pctx)->batches.barrier_seqnum =
-      agx_context(pctx)->batches.seqnum;
+   /* Per-BO conflict tracking and shared-BO dma-buf fences already order any
+    * subsequent batch touching rsrc; avoid bumping barrier_seqnum so disjoint
+    * passes of the next frame can overlap this frame's present render. */
+   struct agx_context *ctx = agx_context(pctx);
+   agx_submit_pending(ctx);
+   agx_reap_completed_batches(ctx);
 }
 
 /* Native G18 ZLS arrays use either 16-KiB pages (bit 0) or 128-byte
@@ -3354,14 +3361,17 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
     * a context uses PIPE_QUERY_TIMESTAMP, record frag_end on every render so a
     * glQueryCounter(GL_TIMESTAMP) issued after glFlush() can still fold the
     * flushed batch's GPU completion time. */
-   const bool stats = (dev->debug & AGX_DBG_STATS) && batch->ctx->timestamps;
-   if ((batch->timestamps.size > 0 && batch->ctx->timestamps) || stats) {
+   const bool has_timestamps =
+      __atomic_load_n(&batch->ctx->timestamps, __ATOMIC_ACQUIRE) != NULL;
+   const bool stats = (dev->debug & AGX_DBG_STATS) && has_timestamps;
+   if ((batch->timestamps.size > 0 && has_timestamps) || stats) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
       c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
       batch->has_vdm_end_ts = true;
-   } else if (batch->ctx->uses_timestamp_queries && batch->ctx->timestamps) {
+   } else if (p_atomic_read(&batch->ctx->uses_timestamp_queries) &&
+              has_timestamps) {
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
       batch->has_vdm_end_ts = true;
@@ -3382,13 +3392,11 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
 
    agx_flush_all(ctx, "Gallium flush");
 
-   /* On async-submit queues, retire any already-completed batches so fence
-    * error statuses are observed promptly even when a flush submits no new
-    * work. */
-   if (ctx->async_submit) {
-      while (agx_cleanup_batches(ctx) >= 0)
-         ;
-   }
+   /* Retire all already-completed batches and trim idle context buffers so
+    * fence error statuses are observed promptly and finished frames return
+    * encoders, pools, and referenced BOs to the BO cache on both async and
+    * synchronous queues. */
+   agx_reap_completed_batches(ctx);
 
    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
@@ -3496,6 +3504,41 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
                      ctx->submit_perf.submits, ctx->submit_perf.failures);
       memset(&ctx->submit_perf, 0, sizeof(ctx->submit_perf));
    }
+
+   const int64_t now_ns = os_time_get_nano();
+   if (ctx->upload_last_active_ns &&
+       now_ns - ctx->upload_last_active_ns >= AGX_CONTEXT_UPLOAD_IDLE_NS)
+      agx_context_trim_idle_upload(ctx, now_ns, AGX_CONTEXT_UPLOAD_IDLE_NS);
+   ctx->upload_last_active_ns = now_ns;
+}
+
+bool
+agx_context_trim_idle_upload(struct agx_context *ctx, int64_t now_ns,
+                             int64_t idle_ns)
+{
+   if (ctx->submit_quarantined || p_atomic_read(&ctx->any_faults))
+      return false;
+
+   if (!BITSET_IS_EMPTY(ctx->batches.active) ||
+       !BITSET_IS_EMPTY(ctx->batches.queued) ||
+       !BITSET_IS_EMPTY(ctx->batches.submitted))
+      return false;
+
+   if (idle_ns > 0 && (now_ns < ctx->upload_last_active_ns ||
+                       now_ns - ctx->upload_last_active_ns < idle_ns))
+      return false;
+
+   bool trimmed = false;
+   if (ctx->stage_uniforms_cache) {
+      free(ctx->stage_uniforms_cache);
+      ctx->stage_uniforms_cache = NULL;
+      trimmed = true;
+   }
+   if (ctx->base.stream_uploader) {
+      u_upload_release(ctx->base.stream_uploader);
+      trimmed = true;
+   }
+   return trimmed;
 }
 
 static void
@@ -3550,8 +3593,10 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   const bool stats = (dev->debug & AGX_DBG_STATS) && ctx->timestamps;
-   if ((batch->timestamps.size > 0 && ctx->timestamps) || stats) {
+   const bool has_timestamps =
+      __atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE) != NULL;
+   const bool stats = (dev->debug & AGX_DBG_STATS) && has_timestamps;
+   if ((batch->timestamps.size > 0 && has_timestamps) || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
@@ -3560,11 +3605,22 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
       batch->has_cdm_end_ts = true;
-   } else if (ctx->uses_timestamp_queries && ctx->timestamps) {
+   } else if (p_atomic_read(&ctx->uses_timestamp_queries) && has_timestamps) {
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
       batch->has_cdm_end_ts = true;
    }
+
+   /* Declare query-free compute commands so drm/aurora can set
+    * DRM_AURORA_COMPUTE_NO_QUERY_ACCESS / DRM_AURORA_KICK_NO_QUERY_ACCESS and
+    * avoid stalling behind unrelated occlusion or query writes. Fail closed
+    * whenever any query, timestamp, global buffer, or untracked access may
+    * touch query memory. */
+   if ((dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) &&
+       !batch->query_access && !batch->barrier_untracked &&
+       !batch->timestamps.size && !batch->has_cdm_end_ts &&
+       !ctx->global_buffers.size)
+      cmdbuf->flags |= DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS;
 }
 
 static void
@@ -3993,6 +4049,13 @@ agx_destroy_context(struct pipe_context *pctx)
    for (unsigned i = 0; i < LIBAGX_NUM_PROGRAMS; ++i)
       agx_g17p_compute_templates_free(&ctx->g17p_precomp_templates[i]);
 
+   free(ctx->stage_uniforms_cache);
+   ctx->stage_uniforms_cache = NULL;
+   for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
+      free(ctx->batches.slots[i].stage_uniforms);
+      ctx->batches.slots[i].stage_uniforms = NULL;
+   }
+
    if (ctx->submit_quarantined) {
       slab_destroy_child(&ctx->transfer_pool);
       slab_destroy_child(&ctx->transfer_pool_unsync);
@@ -4038,6 +4101,7 @@ agx_destroy_context(struct pipe_context *pctx)
 
    u_rwlock_wrunlock(&screen->destroy_lock);
 
+   assert(ctx->heap_batch_refs == 0);
    pipe_resource_reference(&ctx->heap, NULL);
 
    agx_scratch_fini(&ctx->scratch_vs);
@@ -4060,6 +4124,12 @@ agx_destroy_context(struct pipe_context *pctx)
    simple_mtx_destroy(&ctx->query_lock);
 
    ralloc_free(ctx);
+}
+
+bool
+agx_is_pipe_context(const struct pipe_context *pctx)
+{
+   return pctx && pctx->destroy == agx_destroy_context;
 }
 
 /* Whether @batch drew the source of a late resolve, recorded or decided. Any
@@ -4159,8 +4229,10 @@ asahi_get_device_reset_status(struct pipe_context *pipe)
 {
    struct agx_context *ctx = agx_context(pipe);
 
-   return p_atomic_read(&ctx->any_faults) ? PIPE_GUILTY_CONTEXT_RESET
-                                          : PIPE_NO_RESET;
+   if (p_atomic_read(&ctx->any_faults))
+      return PIPE_GUILTY_CONTEXT_RESET;
+
+   return (enum pipe_reset_status)p_atomic_read(&ctx->reset_status);
 }
 
 static void
@@ -4238,6 +4310,47 @@ agx_set_debug_callback(struct pipe_context *pctx,
    u_default_set_debug_callback(pctx, cb);
 }
 
+bool
+agx_ensure_timestamps(struct agx_context *ctx)
+{
+   if (likely(__atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE)))
+      return true;
+
+   struct pipe_screen *screen = ctx->base.screen;
+   struct agx_device *dev = agx_device(screen);
+   if (!screen->caps.query_timestamp && !screen->caps.query_time_elapsed)
+      return false;
+
+   simple_mtx_lock(&ctx->query_lock);
+   if (__atomic_load_n(&ctx->timestamps, __ATOMIC_RELAXED)) {
+      simple_mtx_unlock(&ctx->query_lock);
+      return true;
+   }
+
+   size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
+   /* The kernel requires that timestamp buffers are SHARED. */
+   struct agx_bo *bo =
+      agx_bo_create(dev, timestamps_size, 0,
+                    AGX_BO_WRITEBACK | AGX_BO_SHARED, "Timestamp buffer");
+   uint32_t handle = 0;
+   if (!bo || agx_bind_timestamps(dev, bo, &handle)) {
+      agx_bo_unreference(dev, bo);
+      simple_mtx_unlock(&ctx->query_lock);
+      return false;
+   }
+
+   /* Zero every slot before publishing so already-initialized batches cannot
+    * observe recycled BO contents. */
+   struct agx_timestamps *map = agx_bo_map(bo);
+   if (map)
+      memset(map, 0, timestamps_size);
+
+   ctx->timestamp_handle = handle;
+   __atomic_store_n(&ctx->timestamps, bo, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&ctx->query_lock);
+   return true;
+}
+
 static struct pipe_context *
 agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 {
@@ -4270,25 +4383,12 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
       ralloc_free(ctx);
       return NULL;
    }
+   u_upload_set_initial_size(pctx->stream_uploader,
+                             AGX_STREAM_UPLOAD_INITIAL_SIZE_B);
    pctx->const_uploader = pctx->stream_uploader;
+   ctx->upload_last_active_ns = os_time_get_nano();
 
    struct agx_device *dev = agx_device(screen);
-   if (screen->caps.query_timestamp || screen->caps.query_time_elapsed) {
-      size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
-
-      /* The kernel requires that timestamp buffers are SHARED. */
-      ctx->timestamps =
-         agx_bo_create(dev, timestamps_size, 0,
-                       AGX_BO_WRITEBACK | AGX_BO_SHARED, "Timestamp buffer");
-      if (!ctx->timestamps ||
-          agx_bind_timestamps(dev, ctx->timestamps, &ctx->timestamp_handle)) {
-         agx_bo_unreference(dev, ctx->timestamps);
-         u_upload_destroy(pctx->stream_uploader);
-         ralloc_free(ctx);
-         return NULL;
-      }
-   }
-
    enum drm_asahi_priority priority = DRM_ASAHI_PRIORITY_MEDIUM;
 
    if (flags & PIPE_CONTEXT_LOW_PRIORITY)
@@ -4365,6 +4465,25 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    simple_mtx_init(&ctx->oq_lock, mtx_plain);
    simple_mtx_init(&ctx->xfb_cpu_lock, mtx_plain);
    simple_mtx_init(&ctx->query_lock, mtx_plain);
+
+   /* Lazily allocate ctx->timestamps on first timer query; only allocate
+    * eagerly when AGX_DBG_STATS profiles every batch. */
+   if ((dev->debug & AGX_DBG_STATS) &&
+       (screen->caps.query_timestamp || screen->caps.query_time_elapsed) &&
+       !agx_ensure_timestamps(ctx)) {
+      if (ctx->sib.anchor)
+         drmSyncobjDestroy(dev->fd, ctx->sib.anchor);
+      if (ctx->queue_id != UINT32_MAX)
+         agx_destroy_command_queue(dev, ctx->queue_id);
+      slab_destroy_child(&ctx->transfer_pool);
+      slab_destroy_child(&ctx->transfer_pool_unsync);
+      simple_mtx_destroy(&ctx->oq_lock);
+      simple_mtx_destroy(&ctx->xfb_cpu_lock);
+      simple_mtx_destroy(&ctx->query_lock);
+      u_upload_destroy(pctx->stream_uploader);
+      ralloc_free(ctx);
+      return NULL;
+   }
 
    pctx->destroy = agx_destroy_context;
    pctx->flush = agx_flush;

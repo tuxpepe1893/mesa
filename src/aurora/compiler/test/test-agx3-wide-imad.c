@@ -683,7 +683,7 @@ test_native_half_operands(void)
 {
    check_native_half_operands(AGX_CHIP_G17P, true, true, true, true);
    check_native_half_operands(AGX_CHIP_G17S, true, true, true, false);
-   check_native_half_operands(AGX_CHIP_G18G, true, false, true, false);
+   check_native_half_operands(AGX_CHIP_G18G, true, true, true, false);
 }
 
 static nir_builder
@@ -1034,6 +1034,116 @@ test_wide_multiply_shaders(void)
    }
 }
 
+/* Verify AGX3C (M5) shares AGX3B's native 64-bit wide IMAD legalization,
+ * shifted half-IADD -> widening IMAD rewrite, and half-multiplicand IMAD
+ * admission, while G18G (AGX3D) and negated half multiplicands still widen. */
+static void
+test_agx3c_widening_and_half_imad(void)
+{
+   /* 1. Shifted half-IADD (0 + (h << 2) and h + (h << 3)) rewrites to native
+    * widening IMAD on G17S (AGX3C) and widens on G18G (AGX3D). */
+   for (unsigned chip_i = 0; chip_i < 2; ++chip_i) {
+      const enum agx_chip chip = chip_i == 0 ? AGX_CHIP_G17S : AGX_CHIP_G18G;
+      void *mem = ralloc_context(NULL);
+      agx_context *ctx = rzalloc(mem, agx_context);
+      struct agx_shader_key key = {0};
+      agx_device_key_set_target(&key.dev, chip);
+      ctx->key = &key;
+      ctx->stage = MESA_SHADER_COMPUTE;
+      list_inithead(&ctx->blocks);
+      agx_block *blk = rzalloc(ctx, agx_block);
+      list_inithead(&blk->instructions);
+      list_addtail(&blk->link, &ctx->blocks);
+
+      agx_builder b = agx_init_builder(ctx, agx_after_block(blk));
+      agx_index h0 = agx_temp(ctx, AGX_SIZE_16);
+      agx_index h1 = agx_temp(ctx, AGX_SIZE_16);
+      agx_iadd_to(&b, agx_temp(ctx, AGX_SIZE_32), agx_zero(), h0, 2);
+      agx_iadd_to(&b, agx_temp(ctx, AGX_SIZE_32), h1, h1, 3);
+
+      CHECK(agx_lower_agx3_widening_int(ctx));
+
+      unsigned imads = 0, signexts = 0;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_IMAD) {
+            ++imads;
+            CHECK(I->src[0].size == AGX_SIZE_16);
+            CHECK(I->src[1].type == AGX_INDEX_IMMEDIATE);
+            CHECK(I->src[1].value == 4u || I->src[1].value == 9u);
+         } else if (I->op == AGX_OPCODE_SIGNEXT) {
+            ++signexts;
+         }
+      }
+      CHECK(imads == 1u);
+      CHECK(signexts == 0u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Half multiplicand * imm8 + r32 stays native on both G17S and G18G,
+    * while negated half multiplicands still widen. */
+   for (unsigned case_i = 0; case_i < 3; ++case_i) {
+      const enum agx_chip chip = case_i == 1 ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+      const bool negate = case_i == 2;
+      void *mem = ralloc_context(NULL);
+      agx_context *ctx = rzalloc(mem, agx_context);
+      struct agx_shader_key key = {0};
+      agx_device_key_set_target(&key.dev, chip);
+      ctx->key = &key;
+      ctx->stage = MESA_SHADER_COMPUTE;
+      list_inithead(&ctx->blocks);
+      agx_block *blk = rzalloc(ctx, agx_block);
+      list_inithead(&blk->instructions);
+      list_addtail(&blk->link, &ctx->blocks);
+
+      agx_builder b = agx_init_builder(ctx, agx_after_block(blk));
+      agx_index h = agx_temp(ctx, AGX_SIZE_16);
+      if (negate)
+         h = agx_neg(h);
+      agx_instr *imad = agx_imad_to(&b, agx_temp(ctx, AGX_SIZE_32), h,
+                                    agx_immediate(5),
+                                    agx_temp(ctx, AGX_SIZE_32), 0);
+
+      const bool lowered = agx_lower_agx3_widening_int(ctx);
+      if (!negate) {
+         CHECK(!lowered);
+         CHECK(imad->src[0].size == AGX_SIZE_16);
+      } else {
+         CHECK(lowered);
+         CHECK(imad->src[0].size == AGX_SIZE_32);
+      }
+      ralloc_free(mem);
+   }
+
+   /* 3. 64-bit wide IMAD with immediate/half multiplicands legalizes and packs
+    * cleanly on G17S (AGX3C). */
+   {
+      nir_builder b = begin_compute("G17S wide imad and shifted half");
+      nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *a = nir_load_global(&b, 1, 32, in, .align_mul = 4);
+      nir_def *h =
+         nir_load_global(&b, 1, 16, nir_iadd_imm(&b, in, 4), .align_mul = 2);
+      nir_def *acc =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, in, 8), .align_mul = 4);
+      nir_def *w0 = nir_umul_2x32_64(&b, a, nir_imm_int(&b, 253));
+      nir_def *sh = nir_iadd(&b, nir_imul_imm(&b, nir_i2i32(&b, h), 9), acc);
+      nir_store_global(&b, w0, out, .align_mul = 8);
+      nir_store_global(&b, sh, nir_iadd_imm(&b, out, 8), .align_mul = 4);
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17S);
+
+      struct agx_shader_key key = {
+         .reserved_preamble = 8,
+         .no_preamble = true,
+      };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.binary != NULL && part.info.binary_size > 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1041,6 +1151,7 @@ main(void)
    test_domain_is_closed();
    test_agx3b_widening_int_legalization();
    test_native_half_operands();
+   test_agx3c_widening_and_half_imad();
    test_wide_multiply_shaders();
 
    printf("agx3_wide_imad: %u checks, %u failures\n", checks, failures);

@@ -249,9 +249,14 @@ test_gpu1_popcount(void)
    assert(agx3_alu_popcount(AGX_ISA_ENCODING_AGX3C, 4, 4, false,
       AGX3_ALU_HINT_DISCARD, true, 1, bytes, &len));
    assert(len == 10 && !memcmp(bytes, slot1, len));
-   /* No other slot is witnessed. */
+   /* All 8 scoreboard wait slots (f31..f38) are carried directly on G18G. */
+   for (unsigned slot = 0; slot < 8; ++slot) {
+      assert(agx3_alu_popcount_g18g(AGX_ISA_ENCODING_AGX3C, 0, 0, false,
+         AGX3_ALU_HINT_DISCARD, false, (uint16_t)(1u << slot), bytes, &len));
+      assert(len == 10);
+   }
    assert(!agx3_alu_popcount_g18g(AGX_ISA_ENCODING_AGX3C, 0, 0, false,
-      AGX3_ALU_HINT_DISCARD, false, 2, bytes, &len));
+      AGX3_ALU_HINT_DISCARD, false, 0x100, bytes, &len));
 }
 
 static void

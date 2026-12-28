@@ -875,12 +875,12 @@ TEST_F(AGX3UniformComparands, M5FloatSelectUniformPacksNativeBytes)
    }
 }
 
-/* The general M5 select takes no source modifiers. A negated or absolute
- * 16-bit comparand, or a negated or absolute selected minifloat, must not pack
- * as the unmodified instruction: the select's descriptor refuses it. */
+/* The general M5 select accepts abs/neg on register comparands (shapes 0-1),
+ * and still refuses modifiers on selected minifloats (shapes 2-3), uniform
+ * comparands (shapes 4-5), and selected registers (shapes 6-7). */
 TEST_F(AGX3UniformComparands, M5FloatSelectRefusesSourceModifiers)
 {
-   for (unsigned shape = 0; shape < 4; ++shape) {
+   for (unsigned shape = 0; shape < 8; ++shape) {
       std::string plain;
       for (unsigned modified = 0; modified < 2; ++modified) {
          agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
@@ -890,14 +890,14 @@ TEST_F(AGX3UniformComparands, M5FloatSelectRefusesSourceModifiers)
          const agx_index t = agx_register(8, AGX_SIZE_32);
          agx_instr *I;
          if (shape < 2) {
-            /* r2 = r4h < r6h ? r8 : r10, with -r4h or |r4h| */
+            /* r2 = r4h < r6h ? r8 : r10, with -r4h or |r4h| (native) */
             agx_index a = agx_register(4, AGX_SIZE_16);
             if (modified)
                a = shape ? agx_abs(a) : agx_neg(a);
             I = agx_fcmpsel_to(b, dest, a, agx_register(6, AGX_SIZE_16), t,
                                agx_register(10, AGX_SIZE_32), AGX_FCOND_LT);
-         } else {
-            /* r2 = r4 < r6 ? r8 : 2.0, with -2.0 or |2.0| */
+         } else if (shape < 4) {
+            /* r2 = r4 < r6 ? r8 : 2.0, with -2.0 or |2.0| (refused) */
             agx_index two = agx_immediate_f(2.0);
             if (modified)
                two = shape == 2 ? agx_neg(two) : agx_abs(two);
@@ -905,10 +905,26 @@ TEST_F(AGX3UniformComparands, M5FloatSelectRefusesSourceModifiers)
                                agx_register(6, AGX_SIZE_32), t, two,
                                AGX_FCOND_LT);
             I->fcmpsel_minifloat_select = true;
+         } else if (shape < 6) {
+            /* r2 = u4 < r6 ? r8 : r10, with -u4 or |u4| (refused) */
+            agx_index u = agx_uniform(4, AGX_SIZE_32);
+            if (modified)
+               u = shape == 4 ? agx_neg(u) : agx_abs(u);
+            I = agx_fcmpsel_to(b, dest, u, agx_register(6, AGX_SIZE_32), t,
+                               agx_register(10, AGX_SIZE_32), AGX_FCOND_LT);
+         } else {
+            /* r2 = r4 < r6 ? r8 : r10, with -r8 or |r8| (refused) */
+            agx_index sel0 = t;
+            if (modified)
+               sel0 = shape == 6 ? agx_neg(sel0) : agx_abs(sel0);
+            I = agx_fcmpsel_to(b, dest, agx_register(4, AGX_SIZE_32),
+                               agx_register(6, AGX_SIZE_32), sel0,
+                               agx_register(10, AGX_SIZE_32), AGX_FCOND_LT);
          }
+         const bool expect_ok = !modified || shape < 2;
          struct agx3_fsel32_gpu1_desc d;
          EXPECT_EQ(agx3_m5_fcmpsel_gpu1_desc(b->shader, I, false, &d),
-                   !modified)
+                   expect_ok)
             << "shape " << shape << " modified " << modified;
 
          agx_stop(b);
@@ -922,8 +938,11 @@ TEST_F(AGX3UniformComparands, M5FloatSelectRefusesSourceModifiers)
          if (!modified) {
             EXPECT_TRUE(packed) << "shape " << shape;
             plain = code;
-         } else if (packed) {
+         } else if (shape < 2) {
+            EXPECT_TRUE(packed) << "shape " << shape;
             EXPECT_NE(code, plain) << "shape " << shape;
+         } else {
+            EXPECT_FALSE(packed) << "shape " << shape;
          }
       }
    }

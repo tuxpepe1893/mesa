@@ -59,6 +59,18 @@
 
 #define AGX_NUM_TEXTURE_STATE_REGS 16
 
+/* Geometry/tessellation/primitive-restart heap bounds and idle trim
+ * thresholds. Matches Borealis HK_GEOMETRY_HEAP_SIZE_B: allocated lazily on
+ * first use at 128 MiB (so fresh-context indirect GS and tessellation draws
+ * never overflow and drop first frames), grows upward on >128 MiB overflow up
+ * to RAM/32 (capped at 512 MiB), and trims back to 0 once idle with no live
+ * batch references.
+ */
+#define AGX_GEOMETRY_HEAP_DEFAULT_SIZE_B (128u << 20)
+#define AGX_GEOMETRY_HEAP_MAX_SIZE_B     (512u << 20)
+#define AGX_GEOMETRY_HEAP_IDLE_NS        (5ll * 1000 * 1000 * 1000)
+#define AGX_SCRATCH_IDLE_TRIM_NS         (5ll * 1000 * 1000 * 1000)
+
 struct agx_streamout_target {
    struct pipe_stream_output_target base;
    struct pipe_resource *offset;
@@ -741,6 +753,11 @@ struct agx_barrier_state {
    uint64_t global_shader_epoch, global_memory_epoch;
 };
 
+/* Conservative upper bound on primitives in a render pass that cannot
+ * overflow the tiler heap into an OOM partial render (matches Borealis
+ * HK_G17P_NO_OVERFLOW_PRIMITIVES). */
+#define AGX_NO_OVERFLOW_PRIMITIVES 256u
+
 struct agx_batch {
    struct agx_context *ctx;
    /* Screen-wide unique sequence assigned on batch init (never 0). */
@@ -883,7 +900,8 @@ struct agx_batch {
     * class, DRM_ASAHI_RENDER_SHADER_WRITES). */
    bool m5_shader_writes;
 
-   /* Primitive-count tracking for DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
+   /* Primitive-count tracking for DRM_ASAHI_RENDER_FEW_PRIMITIVES (<= 4) and
+    * OOM partial-render overflow bounds (<= AGX_NO_OVERFLOW_PRIMITIVES). */
    bool prims_unknown;
    uint32_t known_prims;
 
@@ -927,10 +945,12 @@ struct agx_batch {
    struct agx_draw_uniforms vs_root;
    bool vs_root_valid;
    unsigned uploaded_attribs;
-   struct agx_stage_uniforms stage_uniforms[MESA_SHADER_STAGES];
+   struct agx_stage_uniforms *stage_uniforms;
 
-   /* Heap descriptor if dynamic allocation is required */
+   /* Heap descriptor and backing resource if dynamic allocation is required */
    uint64_t heap;
+   struct poly_heap *heap_cpu;
+   struct pipe_resource *heap_rsrc;
 
    /* Uploaded descriptors */
    uint32_t texture_count[MESA_SHADER_STAGES];
@@ -1326,6 +1346,10 @@ struct agx_context {
 
    /* Heap for dynamic memory allocation for geometry/tessellation shaders */
    struct pipe_resource *heap;
+   uint32_t heap_size_B;
+   uint32_t heap_batch_refs;
+   int64_t heap_last_used_ns;
+   bool heap_drop_logged;
 
    /* Occlusion query heap */
    simple_mtx_t oq_lock;
@@ -1440,6 +1464,10 @@ struct agx_context {
    } sib;
 
    struct agx_batch *batch;
+   /* Single cached stage_uniforms array reused across batches while active. */
+   struct agx_stage_uniforms *stage_uniforms_cache;
+   /* Last monotonic timestamp (ns) when this context flushed work. */
+   int64_t upload_last_active_ns;
    struct agx_bo *timestamps;
    uint32_t timestamp_handle;
    bool uses_timestamp_queries;
@@ -1577,6 +1605,8 @@ struct agx_context {
    unsigned g17p_precomp_templates_generated;
 
    bool any_faults;
+   /* Atomic enum pipe_reset_status (PIPE_NO_RESET == 0). */
+   uint32_t reset_status;
    bool submit_quarantined;
 
    /* Work since the previous Gallium flush, including hazard-driven submits. */
@@ -2577,6 +2607,14 @@ void agx_batch_writes_storage_range(struct agx_batch *batch,
 void agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
                            const struct pipe_image_view *image, bool needs_pbe);
 
+/* Progressive stream_uploader initial slab size and idle trim interval. */
+#define AGX_STREAM_UPLOAD_INITIAL_SIZE_B (64u * 1024u)
+#define AGX_CONTEXT_UPLOAD_IDLE_NS       (5ll * 1000 * 1000 * 1000)
+
+bool agx_context_trim_idle_upload(struct agx_context *ctx, int64_t now_ns,
+                                  int64_t idle_ns);
+bool agx_ensure_timestamps(struct agx_context *ctx);
+
 bool agx_any_batch_uses_resource(struct agx_context *ctx,
                                  struct agx_resource *rsrc);
 
@@ -2628,11 +2666,23 @@ struct agx_batch *agx_get_compute_batch_with_cdm_space(struct agx_context *ctx,
 void agx_flush_kept_compute_batches(struct agx_context *ctx,
                                     const char *reason);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);
+void agx_context_mark_reset(struct agx_context *ctx,
+                            enum pipe_reset_status status);
 void agx_batch_retire_faulted(struct agx_context *ctx,
                               struct agx_batch *batch);
 void agx_batch_drop_alloc_failed(struct agx_context *ctx,
                                  struct agx_batch *batch);
 int agx_cleanup_batches(struct agx_context *ctx);
+unsigned agx_reap_completed_batches(struct agx_context *ctx);
+bool agx_is_pipe_context(const struct pipe_context *pctx);
+uint32_t agx_geometry_heap_max_size_B(uint64_t total_ram_B);
+uint32_t agx_geometry_heap_target_size(uint64_t total_ram_B, uint32_t current_B,
+                                       uint32_t min_size_B);
+uint64_t agx_batch_heap_sized(struct agx_batch *batch, uint32_t min_size_B);
+bool agx_context_trim_heap_if_idle(struct agx_context *ctx, int64_t now_ns,
+                                   int64_t idle_ns);
+size_t agx_context_trim_scratch_if_idle(struct agx_context *ctx, int64_t now_ns,
+                                        int64_t idle_ns);
 
 struct agx_batch_timestamp {
    uint64_t *cpu;

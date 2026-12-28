@@ -1555,15 +1555,16 @@ TEST(PressureCSE, NegatedFloatDiffDoesNotSelfMatchAndRespectsAgx3HalfEncodings)
       ralloc_free(mem);
    }
 
-   /* 2. On AGX3, post-legalization CSE must not inject .neg into HMUL,
-    *    AGX3B HADD, AGX3C saturated HADD, or AGX3B saturated HFMA. */
-   for (unsigned mode = 0; mode < 4; ++mode) {
+   /* 2. On AGX3B, post-legalization CSE must not inject .neg into HMUL,
+    *    HADD, or saturated HFMA; on AGX3C (M5 and G18G), all three encode
+    *    .neg natively. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      agx_device_key_set_target(
-         &key.dev,
-         (mode == 1 || mode == 3) ? AGX_CHIP_G16G : AGX_CHIP_G17C);
+      const bool agx3b = mode < 3;
+      agx_device_key_set_target(&key.dev,
+                                agx3b ? AGX_CHIP_G16G : AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index a = agx_mov(b, agx_uniform(0, AGX_SIZE_16));
@@ -1578,13 +1579,11 @@ TEST(PressureCSE, NegatedFloatDiffDoesNotSelfMatchAndRespectsAgx3HalfEncodings)
       agx_unit_test(b, d1->dest[0]);
 
       agx_instr *use = NULL;
-      if (mode == 0) {
+      if ((mode % 3) == 0) {
          use = agx_hmul_to(b, agx_temp(b->shader, AGX_SIZE_16), d2->dest[0], k);
-      } else if (mode == 1) {
+      } else if ((mode % 3) == 1) {
          use = agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16), d2->dest[0], k);
-      } else if (mode == 2) {
-         use = agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16), d2->dest[0], k);
-         use->saturate = true;
+         use->saturate = !agx3b;
       } else {
          use = agx_hfma_to(b, agx_temp(b->shader, AGX_SIZE_16), d2->dest[0], k,
                            a);
@@ -1594,7 +1593,7 @@ TEST(PressureCSE, NegatedFloatDiffDoesNotSelfMatchAndRespectsAgx3HalfEncodings)
 
       agx_opt_cse(b->shader);
       agx_dce(b->shader, true);
-      EXPECT_FALSE(use->src[0].neg);
+      EXPECT_EQ(use->src[0].neg, !agx3b) << "mode=" << mode;
       ralloc_free(mem);
    }
 }

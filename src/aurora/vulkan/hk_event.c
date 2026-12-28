@@ -1009,6 +1009,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
@@ -1040,11 +1041,18 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+      const bool ro_shadow_buf_writes = cs->may_write_ro_shadow_buf;
       const bool flush_mem =
-         hk_cmd_alias_scope(cmd) ||
-         (dev->host_alias.dynamic && p_atomic_read(&dev->ro_shadow_live) != 0);
+         hk_cmd_alias_scope(cmd) || cs->has_unflushed_sparse_xfer_dst ||
+         (dev->host_alias.dynamic && ro_shadow_buf_writes &&
+          p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
       if (!flush_mem) {
-         hk_cdm_note_alias_site_flags(cmd, cs, HK_ALIAS_SITE_RO_SHADOW);
+         hk_cdm_note_alias_site_flags(
+            cmd, cs,
+            (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
+               (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
       } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, true);
@@ -1090,6 +1098,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
@@ -1139,6 +1148,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    hk_copy_pending_drain(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);

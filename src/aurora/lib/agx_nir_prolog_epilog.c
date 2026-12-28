@@ -439,29 +439,35 @@ map_vs_part_uniform(nir_intrinsic_instr *intr, unsigned nr_attribs,
 }
 
 static int
+map_fs_blend_const_channel(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_blend_const_color_r_float:
+      return 0;
+
+   case nir_intrinsic_load_blend_const_color_g_float:
+      return 1;
+
+   case nir_intrinsic_load_blend_const_color_b_float:
+      return 2;
+
+   case nir_intrinsic_load_blend_const_color_a_float:
+      return 3;
+
+   default:
+      return -1;
+   }
+}
+
+static int
 map_fs_part_uniform(nir_intrinsic_instr *intr,
                     const struct agx_fs_epilog_key *key)
 {
    const unsigned blend_base = key && key->blend_constant_base
                                   ? key->blend_constant_base
                                   : AGX_ABI_FUNI_BLEND_R;
-
-   switch (intr->intrinsic) {
-   case nir_intrinsic_load_blend_const_color_r_float:
-      return blend_base;
-
-   case nir_intrinsic_load_blend_const_color_g_float:
-      return blend_base + 2;
-
-   case nir_intrinsic_load_blend_const_color_b_float:
-      return blend_base + 4;
-
-   case nir_intrinsic_load_blend_const_color_a_float:
-      return blend_base + 6;
-
-   default:
-      return -1;
-   }
+   const int ch = map_fs_blend_const_channel(intr);
+   return ch >= 0 ? (int)(blend_base + 2u * (unsigned)ch) : -1;
 }
 
 static bool
@@ -550,7 +556,30 @@ lower_non_monolithic_uniforms(nir_builder *b, nir_intrinsic_instr *intr,
                                               4),
                                  layout->uniform_base);
    } else {
-      unif = map_fs_part_uniform(intr, data);
+      const struct agx_fs_epilog_key *key = data;
+      if (key && key->blend_const_from_root) {
+         const int ch = map_fs_blend_const_channel(intr);
+         if (ch >= 0 ||
+             intr->intrinsic == nir_intrinsic_load_blend_const_color_rgba) {
+            b->cursor = nir_instr_remove(&intr->instr);
+            nir_def *root =
+               nir_load_preamble(b, 1, 64, .base = AGX_ABI_FUNI_ROOT);
+            const unsigned off =
+               key->blend_const_root_B + (ch >= 0 ? 4u * (unsigned)ch : 0u);
+            /* Root-backed blend constants are chosen only when no uniform
+             * slots remain; use a plain read-only global load rather than
+             * load_global_constant so uniform DMA / preamble hoisting does not
+             * try to promote the load back into uniforms and break the
+             * monolithic uniform layout match. */
+            nir_def *load = nir_load_global(
+               b, intr->def.num_components, intr->def.bit_size,
+               nir_iadd_imm(b, root, off), .align_mul = 4,
+               .access = ACCESS_NON_WRITEABLE);
+            nir_def_rewrite_uses(&intr->def, load);
+            return true;
+         }
+      }
+      unif = map_fs_part_uniform(intr, key);
    }
 
    if (unif >= 0) {

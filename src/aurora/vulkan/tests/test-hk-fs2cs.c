@@ -418,6 +418,29 @@ check_fs_eligibility(void)
       CHECK(!hk_fs2cs_fs_eligible(s, NULL));
       ralloc_free(s);
    }
+
+   /* Reading gl_FragCoord.xy is eligible, while reading gl_FragCoord.z must be
+    * rejected because software z interpolation can differ by 1 ULP from the
+    * hardware rasterizer. */
+   for (unsigned comp = 0; comp < 3; ++comp) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragcoord_comp_fs");
+      b.shader->info.internal = false;
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *v = nir_channel(&b, fc, comp);
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, nir_vec4(&b, v, v, v, v), nir_imm_int(&b, 0),
+                       .io_semantics = out_sem, .write_mask = 0xf);
+      nir_shader_gather_info(b.shader, b.impl);
+      if (comp == 2)
+         CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
+      else
+         CHECK(hk_fs2cs_fs_eligible(b.shader, NULL));
+      ralloc_free(b.shader);
+   }
 }
 
 static void

@@ -5626,18 +5626,26 @@ test_clear_image_rect_subrect(void)
          assert(fast_clear_dispatch_count == 0);
       }
 
-      /* AGX2 (G14G) accepts with AGX_BARRIER_ALL; G17P accepts with OVERLAP. */
+      /* Both AGX2 (G14G) and G17P accept with OVERLAP, falling back to ALL
+       * under FULLCDMBARRIER. */
       dev->dev.chip = AGX_CHIP_G14G;
       assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
                                  &quadrants[0], clear_one));
       assert(fast_clear_dispatch_count == 1);
-      assert(fast_clear_dispatches[0].barrier == AGX_BARRIER_ALL);
+      assert(fast_clear_dispatches[0].barrier == AGX_BARRIER_OVERLAP);
 
       dev->dev.chip = AGX_CHIP_G17P;
       assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
                                  &quadrants[2], clear_one));
       assert(fast_clear_dispatch_count == 2);
       assert(fast_clear_dispatches[1].barrier == AGX_BARRIER_OVERLAP);
+
+      dev->perftest |= HK_PERF_FULLCDMBARRIER;
+      assert(hk_clear_image_rect(cmd, &atlas, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0,
+                                 &quadrants[1], clear_one));
+      assert(fast_clear_dispatch_count == 3);
+      assert(fast_clear_dispatches[2].barrier == AGX_BARRIER_ALL);
+      dev->perftest &= ~HK_PERF_FULLCDMBARRIER;
       vk_object_base_finish(&cmd->vk.base);
    }
 

@@ -618,10 +618,11 @@ static void check_copy(VkAccelerationStructureKHR src,
    assert(launch_count == 3);
    assert(launches[0].idx == LIBAGX_GEN1_AS_COPY && launches[0].barrier == chain);
    assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE && launches[1].barrier == chain);
-   /* Whatever uses the copy relies on the flush of its last launch. */
+   /* Final launch ends with AGX_BARRIER_NONE (matching M5); as_build_recording
+    * arms cdm_stream_has_as_build for subsequent traversal consumers. */
    assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-          launches[2].barrier == AGX_BARRIER_ALL);
-   /* Without a rebase, that is the copy itself. */
+          launches[2].barrier == AGX_BARRIER_NONE);
+   /* Without a rebase, the copy itself is the final launch. */
    const VkCopyAccelerationStructureInfoKHR same = {
       .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
       .src = src, .dst = src, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
@@ -631,7 +632,7 @@ static void check_copy(VkAccelerationStructureKHR src,
    assert(!vk_command_buffer_has_error(&cmd->vk));
    assert(launch_count == 1);
    assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
-          launches[0].barrier == AGX_BARRIER_ALL);
+          launches[0].barrier == AGX_BARRIER_NONE);
    /* So may a deserialization. Its mode is wrong here, to record nothing. */
    const VkCopyMemoryToAccelerationStructureInfoKHR load = {
       .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR,
@@ -877,6 +878,66 @@ static void check_qcopy_batch(void)
    vk_object_base_finish(&cmd->vk.base);
    free(cmd);
 }
+static void check_consecutive_qcopy_leading_flush(void)
+{
+   static uint32_t stream[0x1000];
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   vk_object_base_init(&dev.vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   struct hk_cs cs = {
+      .cmd = cmd, .type = HK_CS_CDM, .start = stream, .current = stream,
+      .end = stream + ARRAY_SIZE(stream),
+   };
+   list_inithead(&cmd->control_streams);
+   cmd->current_cs.cs = &cs;
+   cs.sync.kind = HK_SYNC_ALL;
+
+   struct agx_va va0 = {.addr = 0x4400000000};
+   struct agx_bo bo0 = {.va = &va0};
+   struct hk_query_pool qp = {
+      .bo = &bo0, .query_start = 64, .query_stride = 8,
+   };
+   vk_object_base_init(&dev.vk, &qp.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+   qp.vk.query_type = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+   qp.vk.query_count = 8;
+   qp.vk.pipeline_statistics =
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT;
+
+   struct hk_buffer dst = {0};
+   vk_object_base_init(&dev.vk, &dst.vk.base, VK_OBJECT_TYPE_BUFFER);
+   dst.vk.device_address = 0x4500000000ULL;
+   dst.vk.size = 0x1000ULL;
+
+   const bool can_skip = agx_chip_cdm_pure_ssbo_weak(dev.dev.chip) &&
+                         !hk_cmd_alias_scope(cmd) &&
+                         !HK_PERF(&dev, FULLCDMBARRIER);
+   launch_count = 0;
+   for (unsigned i = 0; i < 3; ++i) {
+      hk_CmdCopyQueryPoolResults(
+         hk_cmd_buffer_to_handle(cmd), hk_query_pool_to_handle(&qp), i, 1,
+         hk_buffer_to_handle(&dst), i * 16u, 8, VK_QUERY_RESULT_64_BIT);
+   }
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(launch_count == 3);
+   assert(cs.stats.query_copy_dispatches == 3);
+   assert(cs.stats.flushes == (can_skip ? 1u : 3u));
+
+   /* A pending deferred barrier between consecutive copies must force the
+    * leading flush even on single-die coherent chips. */
+   const uint32_t flushes_before = cs.stats.flushes;
+   cs.pending_xfer_visibility_flush = true;
+   hk_CmdCopyQueryPoolResults(
+      hk_cmd_buffer_to_handle(cmd), hk_query_pool_to_handle(&qp), 3, 1,
+      hk_buffer_to_handle(&dst), 48u, 8, VK_QUERY_RESULT_64_BIT);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(cs.stats.flushes == flushes_before + 1u);
+   assert(!cs.pending_xfer_visibility_flush);
+
+   vk_object_base_finish(&dst.vk.base);
+   vk_object_base_finish(&qp.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   free(cmd);
+}
 static void meta_launches(void)
 {
    const enum agx_chip saved_chip = dev.dev.chip;
@@ -899,9 +960,11 @@ static void meta_launches(void)
                                                              : AGX_BARRIER_NONE);
       check_properties(as, ARRAY_SIZE(as));
       check_qcopy_batch();
+      check_consecutive_qcopy_leading_flush();
       dev.may_alias_memory = false;
       check_properties(as, ARRAY_SIZE(as));
       check_qcopy_batch();
+      check_consecutive_qcopy_leading_flush();
    }
    const enum agx_chip hal300_chips[] = {
       AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G18G,
@@ -913,19 +976,23 @@ static void meta_launches(void)
       dev.may_alias_memory = false;
       check_properties(as, ARRAY_SIZE(as));
       check_qcopy_batch();
+      check_consecutive_qcopy_leading_flush();
       dev.may_alias_memory = true;
       check_properties(as, ARRAY_SIZE(as));
       check_qcopy_batch();
+      check_consecutive_qcopy_leading_flush();
       dev.may_alias_memory = false;
       dev.perftest = HK_PERF_FULLCDMBARRIER;
       check_properties(as, ARRAY_SIZE(as));
       check_qcopy_batch();
+      check_consecutive_qcopy_leading_flush();
       dev.perftest = 0;
    }
    dev.m5_native_as = false;
    dev.dev.chip = AGX_CHIP_G14G;
    dev.cdm_barrier_default_mask = agx2_cdm_barrier_default_word(dev.dev.chip);
    check_qcopy_batch();
+   check_consecutive_qcopy_leading_flush();
    dev.g17p_native_as = true;
    dev.dev.chip = saved_chip;
    dev.gen1_as_lock_ready = false;

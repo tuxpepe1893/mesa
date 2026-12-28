@@ -7229,6 +7229,534 @@ test_deferred_clear_retain_across_compute_and_non_aliased_barriers(void)
 }
 
 static void
+test_deferred_clear_retain_non_att_visible_across_disjoint_compute(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17P;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+   hk_render_pack_reset(&cmd.render_pack);
+
+   struct hk_device_memory local_mem = {0};
+   const VkImageUsageFlags rt_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      VK_IMAGE_USAGE_STORAGE_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   struct hk_image img_a = make_clear_test_image(
+      &local_mem, 0x10000000ULL, 0x1000000ULL, 1920, 1080,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, rt_usage, 0, 1,
+      1);
+   img_a.va_bind_tracked = true;
+   img_a.has_va_alias = 0;
+   img_a.g17p_storage_decomp = true;
+   struct hk_image_view view_a = make_clear_test_view(
+      &img_a, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   struct hk_image img_b = make_clear_test_image(
+      &local_mem, 0x20000000ULL, 0x1000000ULL, 1920, 1080,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, rt_usage, 0, 1,
+      1);
+   img_b.va_bind_tracked = true;
+   img_b.has_va_alias = 0;
+   img_b.g17p_storage_decomp = true;
+   struct hk_image_view view_b = make_clear_test_view(
+      &img_b, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   struct hk_image img_ao = make_clear_test_image(
+      &local_mem, 0x30000000ULL, 0x400000ULL, 1920, 1080, VK_FORMAT_R16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 0, 1, 1);
+   img_ao.va_bind_tracked = true;
+   img_ao.has_va_alias = 0;
+
+   const uint64_t bloom_a = hk_image_att_bloom(&img_a.vk);
+   const uint64_t bloom_b = hk_image_att_bloom(&img_b.vk);
+   const uint64_t bloom_ao = hk_image_att_bloom(&img_ao.vk);
+   assert(bloom_a && bloom_a != UINT64_MAX);
+   assert(bloom_b && bloom_b != UINT64_MAX);
+   assert(bloom_ao && bloom_ao != UINT64_MAX);
+   assert((bloom_a & bloom_b) == 0);
+   assert((bloom_a & bloom_ao) == 0);
+   assert((bloom_b & bloom_ao) == 0);
+
+   struct hk_descriptor_set_layout layout_ok = {0};
+   struct hk_descriptor_set set_ao = {
+      .layout = &layout_ok,
+      .cs_img_bloom = bloom_ao,
+      .cs_storage_img_bloom = bloom_ao,
+   };
+   struct hk_descriptor_set set_hit_a = {
+      .layout = &layout_ok,
+      .cs_img_bloom = bloom_a | bloom_ao,
+      .cs_storage_img_bloom = bloom_ao,
+   };
+   static struct hk_push_descriptor_set push_ao;
+   static struct hk_push_descriptor_set push_hit_a;
+   memset(&push_ao, 0, sizeof(push_ao));
+   memset(&push_hit_a, 0, sizeof(push_hit_a));
+   push_ao.cs_img_bloom = bloom_ao;
+   push_ao.cs_storage_img_bloom = bloom_ao;
+   push_hit_a.cs_img_bloom = bloom_a;
+
+   struct hk_shader cs_img = {
+      .info = {
+         .stage = MESA_SHADER_COMPUTE,
+         .reads_images = true,
+         .writes_images = true,
+      },
+   };
+   struct hk_shader cs_ssbo = {
+      .info = {
+         .stage = MESA_SHADER_COMPUTE,
+      },
+   };
+
+   VkImageMemoryBarrier2 end_rp_ibs[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img_a),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img_b),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+      },
+   };
+   VkDependencyInfo end_rp_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 2,
+      .pImageMemoryBarriers = end_rp_ibs,
+   };
+
+   /* 1. Positive end-to-end: empty 2-RT clear pass transitioned to
+    * SHADER_READ_ONLY_OPTIMAL (att_layout_only=false, non_att_visible=true,
+    * layout_hidden=true) stays deferred across both a disjoint image compute
+    * dispatch and a pure-SSBO dispatch (zero LIBAGX_FILL_UINT4 fills), then
+    * absorbs cleanly as DC_LAZY in the following 2-RT render pass. */
+   struct hk_cs *v0 = record_render(&cmd);
+   struct hk_cs *v_clear = record_render(&cmd);
+   v_clear->cr.process_empty_tiles = true;
+   v_clear->cr.width = 1920;
+   v_clear->cr.height = 1080;
+   v_clear->tib.nr_samples = 1;
+   v_clear->g17p_pass_ends = true;
+   cmd.current_cs.gfx = v_clear;
+   cmd.sync.pass_vdm = v_clear;
+   cmd.state.gfx.render = (struct hk_rendering_state){
+      .area = {.offset = {0, 0}, .extent = {1920, 1080}},
+      .layer_count = 1,
+      .color_att_count = 2,
+      .color_att[0] = {
+         .iview = &view_a,
+         .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .clear = true,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+      .color_att[1] = {
+         .iview = &view_b,
+         .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .clear = true,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   };
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.current_cs.gfx = NULL;
+   assert(cmd.state.deferred_clear_count == 2);
+
+   hk_barrier_deferred_clears(&cmd, &end_rp_dep);
+   assert(cmd.state.deferred_clear_count == 2);
+   for (unsigned i = 0; i < 2; ++i) {
+      assert(!cmd.state.deferred_clear[i].att_layout_only);
+      assert(cmd.state.deferred_clear[i].non_att_visible);
+      assert(cmd.state.deferred_clear[i].layout_hidden);
+      assert(!hk_deferred_clear_can_retain_across_compute(
+         &cmd, &cmd.state.deferred_clear[i]));
+   }
+
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd.state.cs.descriptors.sets[0] = &set_ao;
+   const uint64_t b_ao =
+      hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img);
+   assert(b_ao == bloom_ao);
+
+   fill_count = 0;
+   last_fill_cs = NULL;
+   cmd.state.deferred_clear_compute_bloom = b_ao;
+   cmd.state.deferred_clear_compute_bloom_valid = true;
+   cmd.state.deferred_clear_compute_retain = true;
+   struct hk_cs *comp = hk_cmd_buffer_get_cs(&cmd, true);
+   cmd.state.deferred_clear_compute_retain = false;
+   cmd.state.deferred_clear_compute_bloom_valid = false;
+   assert(comp != NULL);
+   assert(fill_count == 0 && last_fill_cs == NULL);
+   assert(cmd.state.deferred_clear_count == 2);
+   assert(cmd.state.deferred_clear[0].vdm_cs == v_clear &&
+          cmd.state.deferred_clear[0].carried_across_draw);
+   assert(cmd.state.deferred_clear[1].vdm_cs == v_clear &&
+          cmd.state.deferred_clear[1].carried_across_draw);
+
+   /* Pure-SSBO dispatch (no image accesses -> bloom 0) also retains cleanly. */
+   cmd.state.cs.descriptors.bound_sets_mask = 0;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_ssbo) == 0);
+   cmd.state.deferred_clear_compute_bloom = 0;
+   cmd.state.deferred_clear_compute_bloom_valid = true;
+   cmd.state.deferred_clear_compute_retain = true;
+   assert(hk_cmd_buffer_get_cs(&cmd, true) == comp);
+   cmd.state.deferred_clear_compute_retain = false;
+   cmd.state.deferred_clear_compute_bloom_valid = false;
+   assert(cmd.state.deferred_clear_count == 2);
+   assert(fill_count == 0);
+
+   comp->stats.cmds = 1;
+   hk_cmd_buffer_end_compute(&cmd);
+
+   VkRenderingAttachmentInfo load_ab_atts[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_a),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_b),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   };
+   VkRenderingInfo load_ab_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.offset = {0, 0}, .extent = {1920, 1080}},
+      .layerCount = 1,
+      .colorAttachmentCount = 2,
+      .pColorAttachments = load_ab_atts,
+   };
+   VkRenderingInfo copy;
+   VkRenderingAttachmentInfo copy_col[HK_MAX_RTS], copy_z, copy_s;
+   struct hk_lazy_clear_vdm_list lazy = {0};
+   struct hk_deferred_clear lazy_fills[HK_MAX_DEFERRED_CLEARS];
+   unsigned lazy_fill_count = 0;
+   const VkRenderingInfo *taken = hk_take_deferred_clears_full(
+      &cmd, &load_ab_rp, &copy, copy_col, &copy_z, &copy_s, &lazy, lazy_fills,
+      &lazy_fill_count);
+   assert(taken == &copy);
+   assert(copy.pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(copy.pColorAttachments[1].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(lazy.count == 1 && lazy.vdms[0] == v_clear);
+   assert(lazy.any_store);
+   assert(lazy.bloom == (bloom_a | bloom_b));
+   assert(lazy_fill_count == 0);
+   assert(fill_count == 0);
+
+   hk_drop_deferred_clear_vdm(&cmd, v_clear);
+   struct hk_cs *streams[8];
+   unsigned n = 0;
+   list_for_each_entry(struct hk_cs, it, &cmd.control_streams, node)
+      streams[n++] = it;
+   assert(n == 2 && streams[0] == v0 && streams[1] == comp);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_recycle_for_cmd(&cmd, cs);
+   }
+   cmd.state.evicted_carry_clear_count = 0;
+   hk_sync_reset(&cmd);
+
+   /* 2. Mid-compute bloom hit (Dispatch #1 disjoint, Dispatch #2 samples
+    * img_a): evicts BOTH img_a and sibling img_b sharing v_clear2 while
+    * KEEPING v_clear2 ahead of comp2 (zero post-Dispatch-#1 CDM fill!). */
+   struct hk_cs *v_clear2 = record_render(&cmd);
+   v_clear2->cr.process_empty_tiles = true;
+   v_clear2->cr.width = 1920;
+   v_clear2->cr.height = 1080;
+   v_clear2->tib.nr_samples = 1;
+   v_clear2->g17p_pass_ends = true;
+   cmd.current_cs.gfx = v_clear2;
+   cmd.sync.pass_vdm = v_clear2;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.current_cs.gfx = NULL;
+   hk_barrier_deferred_clears(&cmd, &end_rp_dep);
+   assert(cmd.state.deferred_clear_count == 2);
+
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd.state.cs.descriptors.sets[0] = &set_ao;
+   fill_count = 0;
+   last_fill_cs = NULL;
+   cmd.state.deferred_clear_compute_bloom =
+      hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img);
+   cmd.state.deferred_clear_compute_bloom_valid = true;
+   cmd.state.deferred_clear_compute_retain = true;
+   struct hk_cs *comp2 = hk_cmd_buffer_get_cs(&cmd, true);
+   assert(comp2 != NULL && cmd.state.deferred_clear_count == 2);
+   assert(cmd.state.deferred_clear[0].carried_across_draw);
+
+   /* Dispatch #2 binds img_a -> evicts both siblings, keeps v_clear2 intact. */
+   cmd.state.cs.descriptors.sets[0] = &set_hit_a;
+   const uint64_t b_hit_a =
+      hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img);
+   assert(b_hit_a == (bloom_a | bloom_ao));
+   cmd.state.deferred_clear_compute_bloom = b_hit_a;
+   assert(hk_cmd_buffer_get_cs(&cmd, true) == comp2);
+   cmd.state.deferred_clear_compute_retain = false;
+   cmd.state.deferred_clear_compute_bloom_valid = false;
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(fill_count == 0 && last_fill_cs == NULL);
+   comp2->stats.cmds = 1;
+   hk_cmd_buffer_end_compute(&cmd);
+
+   n = 0;
+   list_for_each_entry(struct hk_cs, it, &cmd.control_streams, node)
+      streams[n++] = it;
+   assert(n == 2 && streams[0] == v_clear2 && streams[1] == comp2);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_recycle_for_cmd(&cmd, cs);
+   }
+   cmd.state.evicted_carry_clear_count = 0;
+   hk_sync_reset(&cmd);
+
+   /* 3. Dispatch #1 itself sampling img_a (carried_across_draw == false)
+    * flushes immediately, matching baseline behavior. */
+   struct hk_cs *v_clear3 = record_render(&cmd);
+   v_clear3->cr.process_empty_tiles = true;
+   v_clear3->cr.width = 1920;
+   v_clear3->cr.height = 1080;
+   v_clear3->tib.nr_samples = 1;
+   v_clear3->g17p_pass_ends = true;
+   cmd.current_cs.gfx = v_clear3;
+   cmd.sync.pass_vdm = v_clear3;
+   cmd.state.gfx.render.color_att_count = 1;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.current_cs.gfx = NULL;
+   hk_barrier_deferred_clears(&cmd, &end_rp_dep);
+   assert(cmd.state.deferred_clear_count == 1);
+
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd.state.cs.descriptors.sets[0] = &set_hit_a;
+   last_fill_cs = NULL;
+   cmd.state.deferred_clear_compute_bloom =
+      hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img);
+   cmd.state.deferred_clear_compute_bloom_valid = true;
+   cmd.state.deferred_clear_compute_retain = true;
+   struct hk_cs *comp3 = hk_cmd_buffer_get_cs(&cmd, true);
+   cmd.state.deferred_clear_compute_retain = false;
+   cmd.state.deferred_clear_compute_bloom_valid = false;
+   assert(comp3 != NULL);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(last_fill_cs != NULL);
+   hk_cmd_buffer_end_compute(&cmd);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_recycle_for_cmd(&cmd, cs);
+   }
+   cmd.state.evicted_carry_clear_count = 0;
+   hk_sync_reset(&cmd);
+
+   /* 4. Exhaustive negative / fail-closed controls on compute dispatch bloom. */
+   cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   cmd.state.cs.descriptors.sets[0] = &set_ao;
+   cmd.state.cs.descriptors.push_active = 0;
+   cmd.state.cs.descriptors.buffer_active = 0;
+   cmd.state.cs.descriptors.root.cs.trace_rays_addr = 0;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == bloom_ao);
+
+   cmd.in_meta = true;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cmd.in_meta = false;
+
+   cmd.sync.xfer_depth = 1;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cmd.sync.xfer_depth = 0;
+
+   cs_img.info.stage = MESA_SHADER_FRAGMENT;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cs_img.info.stage = MESA_SHADER_COMPUTE;
+
+   cmd.state.cs.descriptors.root.cs.trace_rays_addr = 0x1000;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cmd.state.cs.descriptors.root.cs.trace_rays_addr = 0;
+
+   cs_img.b.info.uses_ray_traversal = true;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cs_img.b.info.uses_ray_traversal = false;
+
+   cs_img.info.reads_texel_buffers = true;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cs_img.info.reads_texel_buffers = false;
+
+   cs_img.info.writes_texel_buffers = true;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cs_img.info.writes_texel_buffers = false;
+
+   cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   cmd.state.cs.descriptors.buffer_active = 0;
+
+   layout_ok.has_uab_cs_images = true;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   layout_ok.has_uab_cs_images = false;
+
+   set_ao.cs_img_unsafe = true;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   set_ao.cs_img_unsafe = false;
+
+   cmd.state.cs.descriptors.push_active = BITFIELD_BIT(1);
+   cmd.state.cs.descriptors.push[1] = &push_ao;
+   push_ao.cs_img_unsafe = true;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+   push_ao.cs_img_unsafe = false;
+
+   cmd.state.cs.descriptors.push[1] = &push_hit_a;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) ==
+          (bloom_a | bloom_ao));
+   cmd.state.cs.descriptors.push_active = 0;
+
+   cmd.state.cs.descriptors.bound_sets_mask = 0;
+   assert(hk_deferred_clear_compute_dispatch_bloom(&cmd, &cs_img) == UINT64_MAX);
+
+   /* 5. Exhaustive negative / fail-closed controls on Tier-2 retention. */
+   struct hk_cs *v_neg = record_render(&cmd);
+   struct hk_deferred_clear base_e = {
+      .image = &img_a,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = v_neg,
+      .from_gfx = true,
+      .layout_hidden = true,
+      .att_layout_only = false,
+      .non_att_visible = true,
+   };
+   assert(hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                            bloom_ao));
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                             UINT64_MAX));
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                             bloom_a));
+
+   struct hk_deferred_clear e = base_e;
+   e.layout_hidden = false;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &e,
+                                                             bloom_ao));
+
+   e = base_e;
+   e.from_gfx = false;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &e,
+                                                             bloom_ao));
+
+   e = base_e;
+   e.vdm_cs = NULL;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &e,
+                                                             bloom_ao));
+
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                             bloom_ao));
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+
+   img_a.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                             bloom_ao));
+   img_a.vk.create_flags = 0;
+
+   img_a.has_va_alias = 1;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                             bloom_ao));
+   img_a.has_va_alias = 0;
+
+   img_a.has_buf_va_alias = 1;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                             bloom_ao));
+   img_a.has_buf_va_alias = 0;
+
+   img_a.va_bind_tracked = false;
+   assert(!hk_deferred_clear_can_retain_across_compute_bloom(&cmd, &base_e,
+                                                             bloom_ao));
+   img_a.va_bind_tracked = true;
+
+   /* Unset deferred_clear_compute_bloom_valid defaults to UINT64_MAX. */
+   cmd.state.deferred_clear_compute_bloom = bloom_ao;
+   cmd.state.deferred_clear_compute_bloom_valid = false;
+   assert(hk_deferred_clear_active_compute_bloom(&cmd) == UINT64_MAX);
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear[0] = base_e;
+   hk_flush_deferred_clears_for_compute(&cmd);
+   assert(cmd.state.deferred_clear_count == 0);
+   hk_cmd_buffer_end_compute(&cmd);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
+static void
 init_rpack_fold_cmd(struct hk_device *dev, struct hk_cmd_pool *pool,
                     struct hk_cmd_buffer *cmd)
 {
@@ -7586,6 +8114,7 @@ main(void)
    test_carry_non_att_visible_deferred_clears();
    test_in_place_coalesce_vdm_run();
    test_deferred_clear_retain_across_compute_and_non_aliased_barriers();
+   test_deferred_clear_retain_non_att_visible_across_disjoint_compute();
    test_render_pack_end_cmd_deferred_barrier_folds();
    return 0;
 }

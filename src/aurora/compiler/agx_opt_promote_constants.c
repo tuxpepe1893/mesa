@@ -1761,7 +1761,7 @@ has_late_round(const agx_context *ctx)
 {
    return (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !ctx->is_preamble && !ctx->key->g17p_rodata_hint &&
+          !ctx->is_preamble &&
           !(agx_compiler_debug & AGX_DBG_NOOPT);
 }
 
@@ -1869,18 +1869,42 @@ pass(agx_context *ctx, bool late_m5_float)
     * (FFMA, FADD, FMUL, FCMPSEL) refuse an odd index. Probing the raw count
     * after a preamble that ends on a 16-bit export refused every such use.
     */
+   const uint16_t *hint = ctx->key->g17p_rodata_hint;
+   const unsigned hint_base = ctx->key->g17p_rodata_hint_base;
+   const unsigned hint_size = ctx->key->g17p_rodata_hint_size_16;
+   const bool non_agx2 = ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2;
+   const unsigned usable_hint_size =
+      MIN2(non_agx2 ? (hint_size & ~1u) : hint_size,
+           (unsigned)ARRAY_SIZE(ctx->rodata));
+   const bool hint_base_ok = !non_agx2 || !(hint_base & 1u);
+   const unsigned push_before = ctx->out->push_count;
+   const bool late_hint_bound =
+      late_m5_float && hint && usable_hint_size && hint_base_ok &&
+      (ctx->out->rodata.size_16
+          ? (ctx->out->rodata.base_uniform == hint_base &&
+             ctx->out->rodata.size_16 <= usable_hint_size &&
+             !memcmp(ctx->rodata, hint, ctx->out->rodata.size_16 * 2))
+          : push_before <= hint_base);
+   if (late_m5_float && hint && hint_size && !late_hint_bound &&
+       (ctx->out->rodata.size_16
+           ? ctx->out->rodata.base_uniform == hint_base
+           : push_before <= hint_base))
+      goto out;
+
    unsigned probe_uniform =
-      ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2
-         ? ALIGN_POT(ctx->out->push_count, 2)
-         : ctx->out->push_count;
-   if (late_m5_float && probe_uniform >= max_uniforms &&
+      late_hint_bound
+         ? hint_base
+         : (non_agx2 ? ALIGN_POT(ctx->out->push_count, 2)
+                     : ctx->out->push_count);
+   if (!late_hint_bound && late_m5_float && probe_uniform >= max_uniforms &&
        ctx->out->rodata.size_16 >= 2)
       probe_uniform = ctx->out->rodata.base_uniform;
    const unsigned pair_probe =
-      late_m5_float && ctx->out->rodata.size_16 >= 2 && probe_uniform > 508
-         ? MIN2(ctx->out->rodata.base_uniform, 508u)
-         : probe_uniform;
-   const unsigned push_before = ctx->out->push_count;
+      late_hint_bound
+         ? MIN2(hint_base, 508u)
+         : (late_m5_float && ctx->out->rodata.size_16 >= 2 && probe_uniform > 508
+               ? MIN2(ctx->out->rodata.base_uniform, 508u)
+               : probe_uniform);
 
    unsigned nr_blocks = 0;
    uint8_t stack_loop_depth[128];
@@ -2045,9 +2069,41 @@ pass(agx_context *ctx, bool late_m5_float)
     */
    qsort(flat, flat_count, sizeof(*flat), priority_compare);
 
-   /* Promote as many constants as we can. Track 16-bit alignment padding holes
-    * left inside rodata when aligning wider constants so subsequent 16-bit
-    * constants pack into them instead of wasting uniform slots and rodata. */
+   if (late_hint_bound) {
+      /* Inline-blend recompiles share the split main's rodata table. Match
+       * late-round constants against hint slots without perturbing the
+       * ordinary-round prefix or growing past usable_hint_size. */
+      unsigned end = ctx->out->rodata.size_16;
+      for (unsigned i = 0; i < flat_count; ++i) {
+         struct constant_info *info = flat[i];
+         assert(info->weighted_uses > 0);
+         const unsigned align = info->align_16;
+         for (unsigned k = 0; k + align <= usable_hint_size; ++k) {
+            const unsigned slot_end =
+               non_agx2 ? ALIGN_POT(k + align, 2) : k + align;
+            if ((hint_base + k) % align ||
+                slot_end > usable_hint_size ||
+                hint_base + slot_end > max_uniforms ||
+                memcmp(&hint[k], &info->value, align * 2))
+               continue;
+            info->uniform = hint_base + k;
+            info->promoted = true;
+            end = MAX2(end, slot_end);
+            break;
+         }
+      }
+
+      if (end > ctx->out->rodata.size_16) {
+         assert(end <= usable_hint_size && end <= ARRAY_SIZE(ctx->rodata));
+         memcpy(ctx->rodata, hint, end * 2);
+         ctx->out->rodata.base_uniform = hint_base;
+         ctx->out->rodata.size_16 = end;
+         ctx->out->push_count = hint_base + end;
+      }
+   } else {
+      /* Promote as many constants as we can. Track 16-bit alignment padding holes
+       * left inside rodata when aligning wider constants so subsequent 16-bit
+       * constants pack into them instead of wasting uniform slots and rodata. */
    const bool had_initial_rodata = late_m5_float && ctx->out->rodata.size_16;
    bool has_rodata = had_initial_rodata;
    unsigned placed_width_mask = 0;
@@ -2183,42 +2239,40 @@ pass(agx_context *ctx, bool late_m5_float)
       ctx->out->push_count++;
    }
 
-   /* An inline-blend recompile must leave its constants where the split
-    * main program has them (see agx_shader_key::g17p_rodata_hint). Keep the
-    * ordinary placement whenever it already does; otherwise take each
-    * constant's slot from the main's table. */
-   const uint16_t *hint = ctx->key->g17p_rodata_hint;
-   const unsigned hint_base = ctx->key->g17p_rodata_hint_base;
-   const unsigned hint_size = ctx->key->g17p_rodata_hint_size_16;
-   if (hint && hint_size && ctx->out->rodata.size_16 &&
-       !(ctx->out->rodata.base_uniform == hint_base &&
-         ctx->out->rodata.size_16 <= hint_size &&
-         !memcmp(ctx->rodata, hint, ctx->out->rodata.size_16 * 2)) &&
-       push_before <= hint_base) {
-      unsigned end = 0;
-      for (unsigned i = 0; i < flat_count; ++i) {
-         struct constant_info *info = flat[i];
-         info->promoted = false;
-         const unsigned align = info->align_16;
-         for (unsigned k = 0; k + align <= hint_size; ++k) {
-            if ((hint_base + k) % align ||
-                memcmp(&hint[k], &info->value, align * 2))
-               continue;
-            info->uniform = hint_base + k;
-            info->promoted = true;
-            end = MAX2(end, k + align);
-            break;
+      /* An inline-blend recompile must leave its constants where the split
+       * main program has them (see agx_shader_key::g17p_rodata_hint). Keep the
+       * ordinary placement whenever it already does; otherwise take each
+       * constant's slot from the main's table. */
+      if (hint && hint_size && ctx->out->rodata.size_16 &&
+          !(ctx->out->rodata.base_uniform == hint_base &&
+            ctx->out->rodata.size_16 <= hint_size &&
+            !memcmp(ctx->rodata, hint, ctx->out->rodata.size_16 * 2)) &&
+          push_before <= hint_base) {
+         unsigned end = 0;
+         for (unsigned i = 0; i < flat_count; ++i) {
+            struct constant_info *info = flat[i];
+            info->promoted = false;
+            const unsigned align = info->align_16;
+            for (unsigned k = 0; k + align <= hint_size; ++k) {
+               if ((hint_base + k) % align ||
+                   memcmp(&hint[k], &info->value, align * 2))
+                  continue;
+               info->uniform = hint_base + k;
+               info->promoted = true;
+               end = MAX2(end, k + align);
+               break;
+            }
          }
-      }
 
-      /* Whole 32-bit words, as above, taken from the main's table. */
-      if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2 && (end & 1))
-         end++;
-      assert(end <= hint_size && end <= ARRAY_SIZE(ctx->rodata));
-      memcpy(ctx->rodata, hint, end * 2);
-      ctx->out->rodata.base_uniform = end ? hint_base : 0;
-      ctx->out->rodata.size_16 = end;
-      ctx->out->push_count = end ? hint_base + end : push_before;
+         /* Whole 32-bit words, as above, taken from the main's table. */
+         if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2 && (end & 1))
+            end++;
+         assert(end <= hint_size && end <= ARRAY_SIZE(ctx->rodata));
+         memcpy(ctx->rodata, hint, end * 2);
+         ctx->out->rodata.base_uniform = end ? hint_base : 0;
+         ctx->out->rodata.size_16 = end;
+         ctx->out->push_count = end ? hint_base + end : push_before;
+      }
    }
 
    /* Promote in the IR */

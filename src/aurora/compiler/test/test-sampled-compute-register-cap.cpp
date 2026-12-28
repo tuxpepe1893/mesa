@@ -2983,9 +2983,58 @@ TEST(SampledFragCliffRescue, NeededAndWorthwhileGates)
    bad.stats.loop_cf_drains = cur.stats.loop_cf_drains + 1;
    EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
 
-   bad = trial;
-   bad.device_loads = cur.device_loads + 1;
+   /* Straight-line rematerialized read-only DEVICE_LOADs (zero in-loop load
+    * growth) are charged against the same op budget as RA spill ops, capped at
+    * min(max_added_ops / 3, ceil(cur.device_loads / 2)). */
+   agx_shader_info remat_ok = trial;
+   remat_ok.device_loads = cur.device_loads + 16;
+   remat_ok.stats.native =
+      cur.stats.native + remat_ok.ra_spill_ops + 16 + 32;
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&cur, &remat_ok, 160));
+
+   /* Pure rematerialization (zero stack spills, bounded straight-line loads)
+    * also unlocks the bounded carrier slack. */
+   agx_shader_info pure_remat = cur;
+   pure_remat.nr_gprs = 192;
+   pure_remat.device_loads = cur.device_loads + 12;
+   pure_remat.stats.carriers = cur.stats.carriers + 2;
+   pure_remat.stats.native = cur.stats.native + 12 + 24;
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&cur, &pure_remat, 192));
+
+   /* Any in-loop DEVICE_LOAD growth is strictly forbidden. */
+   bad = remat_ok;
+   bad.loop_device_loads = cur.loop_device_loads + 1;
    EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   /* Exceeding the per-remat-load cap (max_added_ops / 3 = 32) or the combined
+    * ra_spill_ops + added_device_loads budget is rejected. */
+   bad = pure_remat;
+   bad.device_loads = cur.device_loads + AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS / 3u + 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 192));
+
+   bad = trial;
+   bad.ra_spill_ops = AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS - 8;
+   bad.device_loads = cur.device_loads + 9;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   /* Cannot add rematerialized device_loads when baseline had zero. */
+   agx_shader_info zero_dl = cur;
+   zero_dl.device_loads = 0;
+   agx_shader_info zero_dl_bad = trial;
+   zero_dl_bad.device_loads = 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&zero_dl, &zero_dl_bad, 160));
+
+   /* Exceeding half of baseline device_loads is rejected even when under
+    * max_added_ops / 3. */
+   agx_shader_info small_dl = cur;
+   small_dl.device_loads = 10;
+   agx_shader_info small_dl_ok = trial;
+   small_dl_ok.device_loads = 15;
+   small_dl_ok.stats.native = cur.stats.native + small_dl_ok.ra_spill_ops + 5;
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&small_dl, &small_dl_ok, 160));
+   agx_shader_info small_dl_bad = small_dl_ok;
+   small_dl_bad.device_loads = 16;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&small_dl, &small_dl_bad, 160));
 
    bad = trial;
    bad.stats.native = cur.stats.native + trial.ra_spill_ops +
@@ -3094,6 +3143,171 @@ TEST(SampledFragCliffRescue, RescuesHighRegisterStraightLineSampledFragment)
    free(lo_base.binary);
    free(lo_opt.binary);
 
+   glsl_type_singleton_decref();
+}
+
+TEST(SampledFragCliffRescue, RescuesRematerializedReadOnlyDeviceLoads)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto build_remat_frag = [](bool with_loop) -> nir_shader * {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sampled_frag_cliff_remat");
+      b.shader->info.io_lowered = true;
+
+      nir_def *xy = nir_load_pixel_coord(&b);
+      nir_def *x = nir_u2u32(&b, nir_channel(&b, xy, 0));
+      nir_def *y = nir_u2u32(&b, nir_channel(&b, xy, 1));
+      nir_def *addr = nir_pack_64_2x32_split(
+         &b, nir_load_preamble(&b, 1, 32, .base = 0),
+         nir_load_preamble(&b, 1, 32, .base = 2));
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, x, 3));
+      nir_def *ptr = nir_iadd(&b, addr, off);
+      nir_def *base = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+      nir_def *delta =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+      nir_def *prev = base;
+
+      if (with_loop) {
+         /* Leading loop with a read-only DEVICE_LOAD to verify
+          * loop_device_loads accounting and strict non-increase. */
+         nir_variable *acc_var =
+            nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+         nir_variable *iter_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "iter");
+         nir_store_var(&b, acc_var, prev, 1);
+         nir_store_var(&b, iter_var, nir_imm_int(&b, 0), 1);
+
+         nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 8);
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *it = nir_load_var(&b, iter_var);
+         nir_push_if(&b, nir_uge(&b, it, limit));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_def *lptr =
+            nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, it, 2)));
+         nir_def *lval =
+            nir_load_global_constant(&b, 1, 32, lptr, .align_mul = 4);
+         nir_store_var(&b, acc_var,
+                       nir_fadd(&b, nir_load_var(&b, acc_var), lval), 1);
+         nir_store_var(&b, iter_var, nir_iadd_imm(&b, it, 1), 1);
+         nir_pop_loop(&b, loop);
+         prev = nir_load_var(&b, acc_var);
+      }
+
+      /* Uniform-addressed read-only DEVICE_LOADs are always eligible for
+       * can_remat_load() at zero source-register cost in straight-line code.
+       * Keep enough live values (> 208h) that baseline lands above the 192h
+       * cliff without rematerializing them, while cliff rescue rematerializes
+       * them alongside bounded spills to reach <= 192h. */
+      const unsigned n_ro = 4;
+      const unsigned n_alu = 114;
+      std::vector<nir_def *> ro_vals(n_ro);
+      for (unsigned i = 0; i < n_ro; ++i) {
+         ro_vals[i] = nir_load_global_constant(
+            &b, 1, 32, nir_iadd_imm(&b, addr, (i + 1) * 16), .align_mul = 4);
+         prev = nir_fadd(&b, prev, ro_vals[i]);
+      }
+      std::vector<nir_def *> alu_vals(n_alu);
+      for (unsigned i = 0; i < n_alu; ++i) {
+         prev = nir_fadd(&b, prev, delta);
+         alu_vals[i] = prev;
+      }
+
+      nir_def *tex_sum = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 32; ++i) {
+         nir_def *texture =
+            nir_bindless_image_agx(&b, nir_imm_int(&b, (i % 4) * 64),
+                                   .desc_set = 0);
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->src[0] = nir_tex_src_for_ssa(
+            nir_tex_src_backend1, nir_vec2(&b, nir_iadd_imm(&b, x, i), y));
+         tex->src[1] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_intN_t(&b, 0, 16));
+         tex->src[2] =
+            nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         tex_sum = nir_fadd(&b, tex_sum, nir_channel(&b, &tex->def, 0));
+      }
+
+      /* Consume ALU chain first and read-only loads last so Belady's spiller
+       * picks the read-only loads (furthest next use) for rematerialization. */
+      nir_def *sum = tex_sum;
+      for (int k = (int)n_alu - 1; k >= 0; --k)
+         sum = nir_fadd(&b, nir_fmul_imm(&b, sum, 1.5f), alu_vals[k]);
+      for (unsigned i = 0; i < n_ro; ++i)
+         sum = nir_fadd(&b, nir_fmul_imm(&b, sum, 1.25f), ro_vals[i]);
+
+      agx_test_store_local_pixel_agx(&b, sum, nir_imm_intN_t(&b, 0xff, 16),
+                                     nir_undef(&b, 2, 16), 0, 1,
+                                     PIPE_FORMAT_R32_UINT);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      if (!agx_nir_lower_g17p_indexed_samplers(b.shader, true))
+         return NULL;
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_test_descriptor_set, nir_metadata_control_flow, NULL);
+      agx_preprocess_nir(b.shader);
+      return b.shader;
+   };
+
+   auto compile = [&](bool with_loop, bool optional_spills,
+                      agx_shader_part *part) {
+      nir_shader *nir = build_remat_frag(with_loop);
+      ASSERT_NE(nir, nullptr);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+      key.has_scratch = true;
+      key.optional_spills = optional_spills;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.no_stop = true;
+      key.reserved_preamble = 16;
+      key.fs.nr_samples = 1;
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, part))
+         << agx_last_compile_refusal();
+      ralloc_free(nir);
+   };
+
+   agx_shader_part base = {}, opt = {};
+   ASSERT_NO_FATAL_FAILURE(compile(false, false, &base));
+   ASSERT_NO_FATAL_FAILURE(compile(false, true, &opt));
+
+   EXPECT_GT(base.info.nr_gprs, 208u);
+   EXPECT_EQ(base.info.loop_device_loads, 0u);
+   EXPECT_LE(opt.info.nr_gprs, 192u)
+      << "base g=" << base.info.nr_gprs << " dl=" << base.info.device_loads
+      << " sp=" << base.info.ra_spill_ops << " cfd=" << base.info.stats.cf_drains
+      << " car=" << base.info.stats.carriers
+      << " nlt=" << base.info.nonloop_sample_overlaps
+      << " nlm=" << base.info.nonloop_mem_overlaps;
+   EXPECT_GE(agx_occupancy_for_register_count(opt.info.nr_gprs).max_threads * 3u,
+             agx_occupancy_for_register_count(base.info.nr_gprs).max_threads * 4u);
+   EXPECT_GT(opt.info.device_loads, base.info.device_loads)
+      << "base g=" << base.info.nr_gprs << " dl=" << base.info.device_loads
+      << " spB=" << base.info.ra_spill_bytes << " sp=" << base.info.ra_spill_ops
+      << " opt g=" << opt.info.nr_gprs << " dl=" << opt.info.device_loads
+      << " spB=" << opt.info.ra_spill_bytes << " sp=" << opt.info.ra_spill_ops;
+   EXPECT_EQ(opt.info.loop_device_loads, 0u);
+   EXPECT_EQ(opt.info.loop_ra_spill_ops, 0u);
+   EXPECT_GE(opt.info.nonloop_sample_overlaps, base.info.nonloop_sample_overlaps);
+
+   agx_shader_part lp_base = {}, lp_opt = {};
+   ASSERT_NO_FATAL_FAILURE(compile(true, false, &lp_base));
+   ASSERT_NO_FATAL_FAILURE(compile(true, true, &lp_opt));
+   EXPECT_GT(lp_base.info.loop_device_loads, 0u);
+   EXPECT_LE(lp_opt.info.loop_device_loads, lp_base.info.loop_device_loads);
+   EXPECT_EQ(lp_opt.info.loop_ra_spill_ops, 0u);
+
+   free(base.binary);
+   free(opt.binary);
+   free(lp_base.binary);
+   free(lp_opt.binary);
    glsl_type_singleton_decref();
 }
 

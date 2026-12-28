@@ -1283,7 +1283,7 @@ static_assert(sizeof(struct hk_agx3_refit_top_args) == 104 &&
 static_assert(sizeof(struct hk_agx3_refit_leaf_args) == 72 &&
               sizeof(struct hk_agx3_refit_leaf_args) <= HK_MAX_PUSH_SIZE,
               "GEN1 refit leaf push ABI");
-static_assert(sizeof(struct hk_agx3_refit_direct_task) == 72 &&
+static_assert(sizeof(struct hk_agx3_refit_direct_task) == 96 &&
               sizeof(struct hk_agx3_refit_direct_task) % 8 == 0,
               "GEN1 refit direct task ABI");
 static_assert(sizeof(struct hk_agx3_refit_direct_grid_args) == 40 &&
@@ -1415,9 +1415,11 @@ static_assert(sizeof(struct hk_bvh_box_node) == HK_BVH_NODE_PREFETCH_SIZE,
               "box nodes are 64-byte cache-line aligned");
 
 static VkResult
-get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
-                 uint32_t spv_size, unsigned push_constant_size,
-                 VkPipeline *pipeline, VkPipelineLayout *layout)
+get_pipeline_spv_specialized(struct hk_device *dev, const char *name,
+                             const uint32_t *spv, uint32_t spv_size,
+                             unsigned push_constant_size,
+                             const VkSpecializationInfo *spec,
+                             VkPipeline *pipeline, VkPipelineLayout *layout)
 {
    size_t key_size = strlen(name);
 
@@ -1450,6 +1452,7 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .pNext = &module_info,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .pSpecializationInfo = spec,
             .pName = "main",
          },
       .layout = *layout,
@@ -1457,6 +1460,15 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
 
    return vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &pipeline_info,
                                           name, key_size, pipeline);
+}
+
+static VkResult
+get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
+                 uint32_t spv_size, unsigned push_constant_size,
+                 VkPipeline *pipeline, VkPipelineLayout *layout)
+{
+   return get_pipeline_spv_specialized(dev, name, spv, spv_size,
+                                       push_constant_size, NULL, pipeline, layout);
 }
 
 static void hk_agx3_dispatch_batched_phase(VkCommandBuffer, struct vk_device *,
@@ -3488,14 +3500,27 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       const struct hk_gen1_program *prog = hk_gen1_direct_refit_program(leaf, m);
       VkPipeline direct_pipe;
       VkPipelineLayout direct_layout;
-      result = get_pipeline_spv(dev, prog->name, prog->code, prog->size_B,
-                                sizeof(struct hk_agx3_refit_direct_batch_args),
-                                &direct_pipe, &direct_layout);
+      /* Keep the live metadata lookup and workgroup barrier out of the
+       * regular encoder. Only this one-workgroup variant skips grid sizing. */
+      const VkBool32 tiny = VK_TRUE;
+      const VkSpecializationMapEntry entry = {
+         .constantID = HK_AGX3_REFIT_TINY_ID, .size = sizeof(tiny),
+      };
+      const VkSpecializationInfo spec = {
+         .mapEntryCount = 1, .pMapEntries = &entry,
+         .dataSize = sizeof(tiny), .pData = &tiny,
+      };
+      char name[80];
+      snprintf(name, sizeof(name), "%s-tiny", prog->name);
+      result = get_pipeline_spv_specialized(
+         dev, name, prog->code, prog->size_B,
+         sizeof(struct hk_agx3_refit_direct_batch_args), &spec,
+         &direct_pipe, &direct_layout);
       if (result != VK_SUCCESS)
          goto out;
       const struct hk_agx3_refit_direct_batch_args push = {
          .tasks = direct_upload[m].gpu,
-         .group_ends = direct_ends_gpu[m],
+         .group_ends = 0,
          .count = 1u,
          .base_group = 0u,
       };
@@ -5116,8 +5141,11 @@ hk_GetDeviceAccelerationStructureCompatibilityKHR(
 /* What a launch of a copy ends in when a later launch of the same copy reads
  * what it wrote. All of them load and store memory through one address, which
  * needs no cache flush where dependencies between storage buffers take none
- * (hk_CmdPipelineBarrier2()): the ordering record is enough. The last launch
- * keeps the flush that consumers of the copy rely on. */
+ * (hk_CmdPipelineBarrier2()): the ordering record is enough. The final launch
+ * of a copy/serialize/deserialize uses AGX_BARRIER_NONE (matching M5); copy
+ * and deserialize record under as_build_recording so the next ray-traversal
+ * consumer flushes once via cdm_stream_has_as_build while explicit Vulkan
+ * barriers govern all other consumers. */
 static enum agx_barrier
 hk_gen1_as_chain_barrier(struct hk_cmd_buffer *cmd)
 {
@@ -5214,16 +5242,19 @@ hk_CmdCopyAccelerationStructureKHR(
    const uint32_t threads =
       hk_gen1_as_copy_threads(DIV_ROUND_UP(src->size, 16));
    const bool was_xfer = cmd->state.xfer_global_store_recording;
+   const bool was_as_build = cmd->state.as_build_recording;
    cmd->state.xfer_global_store_recording = true;
+   cmd->state.as_build_recording = true;
    libagx_gen1_as_copy(cmd, agx_1d(threads),
-                      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+                      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_NONE,
                       hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
                       0, 0, dst->size, src->size, threads);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
                      hk_as_native_va(src), false, src_metadata,
-                     AGX_BARRIER_ALL);
+                     AGX_BARRIER_NONE);
+   cmd->state.as_build_recording = was_as_build;
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
@@ -5321,13 +5352,13 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    const bool was_xfer = cmd->state.xfer_global_store_recording;
    cmd->state.xfer_global_store_recording = true;
    libagx_gen1_as_serialize(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
-      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_NONE,
       info->dst.deviceAddress, hk_as_native_va(src),
       metadata, uuid, src->size);
    /* Serialized images are stored relative to their own first slot. */
    hk_gen1_as_rebase(cmd, info->dst.deviceAddress, true, src->size,
                      delta, hk_as_native_va(src), false, metadata,
-                     AGX_BARRIER_ALL);
+                     AGX_BARRIER_NONE);
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
@@ -5375,7 +5406,9 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    uint32_t invocations = DIV_ROUND_UP(dst->size, 16);
    const uint32_t delta = hk_gen1_as_slot_bias(dev, dst);
    const bool was_xfer = cmd->state.xfer_global_store_recording;
+   const bool was_as_build = cmd->state.as_build_recording;
    cmd->state.xfer_global_store_recording = true;
+   cmd->state.as_build_recording = true;
    libagx_gen1_as_deserialize(cmd, agx_1d(invocations),
       hk_gen1_as_chain_barrier(cmd), hk_as_native_va(dst),
       info->src.deviceAddress, metadata, uuid, dst->size, id);
@@ -5391,9 +5424,10 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
       util_dynarray_num_elements(&dev->gen1_ases, struct hk_gen1_as_slot));
    simple_mtx_unlock(&dev->gen1_as_lock);
    libagx_gen1_as_deserialize_references(cmd,
-      agx_1d(dst->size / 128), AGX_BARRIER_ALL,
+      agx_1d(dst->size / 128), AGX_BARRIER_NONE,
       hk_as_native_va(dst), info->src.deviceAddress, map, map_count,
       dev->gen1_as_address_pages.va->addr, id_bound, uuid, dst->size);
+   cmd->state.as_build_recording = was_as_build;
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 

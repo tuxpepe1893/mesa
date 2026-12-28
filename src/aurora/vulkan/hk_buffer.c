@@ -345,6 +345,9 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                       VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT))
       alignment = MAX2(alignment, HK_MIN_UBO_ALIGNMENT);
 
+   if (usage_flags & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR)
+      alignment = MAX2(alignment, 64);
+
    if (create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
                        VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
       alignment = MAX2(alignment, 16384);
@@ -884,8 +887,11 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
-      if (buffer->ro_shadow_scoped)
+      if (buffer->ro_shadow_scoped) {
+         if (buffer->ro_shadow_writable)
+            hk_device_ro_shadow_writable_put(dev);
          hk_device_ro_shadow_put(dev);
+      }
       if (buffer->sparse_alias_tracked) {
          hk_sparse_va_table_fini(dev, &buffer->sparse_va_table);
          p_atomic_dec(&dev->sparse_alias.active_objects);
@@ -932,10 +938,20 @@ hk_GetDeviceBufferMemoryRequirements(
    const uint32_t alignment =
       hk_get_buffer_alignment(pdev, usage, pInfo->pCreateInfo->flags);
 
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR) {
+      memory_types = 0;
+      for (unsigned i = 0; i < pdev->mem_type_count; i++) {
+         if (pdev->mem_types[i].propertyFlags &
+             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            memory_types |= BITFIELD_BIT(i);
+      }
+   }
+
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = memory_types,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -1225,6 +1241,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       } else {
          VK_FROM_HANDLE(hk_device, dev, device);
          assert(buffer->vk.device_address == 0);
+         buffer->bound_mem = mem;
+         buffer->bound_offset = pBindInfos[i].memoryOffset;
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
          buffer->gpu_cached =
@@ -1455,10 +1473,19 @@ hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
        * (index / indirect args) and keep per-page sparse VA-alias tracking
        * active so dev->alias_live stays 0 until a real multi-VA binding
        * occurs. Publish ro_shadow_scoped before ro_shadow_active so
-       * concurrent shader/descriptor readers stay on the primary VA. */
+       * concurrent shader/descriptor readers stay on the primary VA.
+       * Buffers limited to read-only / TRANSFER_DST usages already self-flush
+       * every transfer write via has_unflushed_sparse_xfer_dst and do not
+       * raise ro_shadow_writable_live or patch unrelated command buffers. */
+      const bool writable =
+         hk_buffer_ro_shadow_requires_write_tracking(dev, buffer);
       __atomic_store_n(&buffer->ro_shadow_scoped, true, __ATOMIC_RELEASE);
-      if (hk_device_ro_shadow_add(dev) && ro_shadow_began)
-         *ro_shadow_began = true;
+      hk_device_ro_shadow_add(dev);
+      if (writable) {
+         buffer->ro_shadow_writable = true;
+         if (hk_device_ro_shadow_writable_add(dev) && ro_shadow_began)
+            *ro_shadow_began = true;
+      }
       __atomic_store_n(&buffer->ro_shadow_active, true, __ATOMIC_RELEASE);
    } else {
       /* Raise HK_ALIAS_CAUSE_SPARSE before tearing down per-page tracking so

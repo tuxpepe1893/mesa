@@ -552,4 +552,236 @@ TEST_F(VtxLoopConstSplit, LoopingVsOccupancyRematCapAndEarlyOutputs)
    }
 }
 
+/* Build a spilling looping vertex shader whose loop crosses `nr_consts`
+ * uniform constant vec4 loads (used both in entry and in post-loop branches)
+ * and also contains `nr_inloop_ro` unrelated divergent read-only buffer loads
+ * (`load_agx` with ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE) whose live
+ * ranges cross a high-pressure inner branch inside the loop. Without loop
+ * constant splitting the shader spills; general load sinking (`sink_loads =
+ * true`) would clone the unrelated in-loop buffer loads, whereas trying
+ * `NIR_PRESSURE_SINK_LCA_CONST_SPLIT` first clears all spills without cloning
+ * those in-loop buffer loads. */
+static nir_shader *
+build_spilling_looping_vs_with_inloop_loads(unsigned nr_consts,
+                                            unsigned nr_inner_vec4s,
+                                            unsigned nr_inloop_ro)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "spilling-vs-const-split-first");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(0);
+
+   nir_def *mbuf = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cbuf_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *iters = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *cond_post =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 10), 0);
+   nir_def *cond_inner =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 0);
+   nir_def *vid = nir_load_vertex_id(&b);
+
+   const enum gl_access_qualifier const_ro =
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE |
+                                 ACCESS_NON_WRITEABLE);
+   const enum gl_access_qualifier buf_ro =
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+
+   std::vector<nir_def *> consts(nr_consts);
+   nir_def *entry_acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < nr_consts; ++i) {
+      consts[i] = mk_const_load(&b, 4, cbuf_ptr, nir_imm_int(&b, i * 4), 0,
+                                const_ro);
+      /* Early use in entry prevents single-LCA sinking; multi-remote splitting
+       * is required to remove the constants from the loop's live-in set. */
+      entry_acc = nir_fadd(&b, entry_acc, consts[i]);
+   }
+
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_variable *idx_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+   nir_store_var(&b, acc_var, entry_acc, 0xf);
+   nir_store_var(&b, idx_var, nir_imm_int(&b, 0), 0x1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *cur_i = nir_load_var(&b, idx_var);
+      nir_push_if(&b, nir_uge(&b, cur_i, iters));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *cur_a = nir_load_var(&b, acc_var);
+      nir_def *base_off =
+         nir_iadd(&b, nir_imul_imm(&b, vid, 256), nir_imul_imm(&b, cur_i, 16));
+
+      /* Unrelated divergent read-only buffer loads inside the loop feeding
+       * both arms of an inner if/else whose then-arm is high-pressure: general
+       * load splitting (`sink_loads = true`) clones them into both arms
+       * (+nr_inloop_ro permanent device_loads across non-dominating sibling
+       * blocks), while `NIR_PRESSURE_SINK_LCA_CONST_SPLIT` leaves them
+       * uncloned. */
+      std::vector<nir_def *> ro_loads(nr_inloop_ro);
+      for (unsigned j = 0; j < nr_inloop_ro; ++j) {
+         ro_loads[j] = nir_load_agx(
+            &b, 4, 32, mbuf, nir_iadd_imm(&b, base_off, j * 4),
+            .access = buf_ro, .format = PIPE_FORMAT_R32_UINT);
+      }
+
+      nir_variable *inner_var =
+         nir_local_variable_create(b.impl, glsl_vec4_type(), "inner");
+      nir_store_var(&b, inner_var, cur_a, 0xf);
+
+      nir_push_if(&b, cond_inner);
+      {
+         /* Two-pass reduction makes all `vals[k]` genuinely simultaneously
+          * live at `s1` (s1 depends on every vals[k], and every vals[k] is
+          * consumed again after s1 completes), pushing loop peak past the
+          * register file limit only while `consts` remain live across the
+          * loop. */
+         std::vector<nir_def *> vals(nr_inner_vec4s);
+         for (unsigned k = 0; k < nr_inner_vec4s; ++k) {
+            nir_def *off =
+               nir_iadd_imm(&b, base_off, (nr_inloop_ro + k) * 4);
+            vals[k] = nir_load_agx(&b, 4, 32, mbuf, off,
+                                   .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_def *s1 = cur_a;
+         for (unsigned k = 0; k < nr_inner_vec4s; ++k)
+            s1 = nir_fadd(&b, s1, vals[k]);
+         nir_def *s2 = s1;
+         for (unsigned k = nr_inner_vec4s; k-- > 0;)
+            s2 = nir_ffma(&b, s2, vals[k],
+                          nir_imm_float(&b, 0.03125f * (k + 1)));
+         for (unsigned j = 0; j < nr_inloop_ro; ++j)
+            s2 = nir_ffma(&b, s2, ro_loads[j],
+                          nir_imm_float(&b, 0.125f * (j + 1)));
+         nir_store_var(&b, inner_var, s2, 0xf);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *e = cur_a;
+         for (unsigned j = 0; j < nr_inloop_ro; ++j)
+            e = nir_fadd(&b, e, ro_loads[j]);
+         nir_store_var(&b, inner_var, e, 0xf);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_store_var(&b, acc_var, nir_load_var(&b, inner_var), 0xf);
+      nir_store_var(&b, idx_var, nir_iadd_imm(&b, cur_i, 1), 0x1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *after_loop = nir_load_var(&b, acc_var);
+   nir_push_if(&b, cond_post);
+   {
+      nir_def *p = after_loop;
+      for (unsigned i = 0; i < nr_consts; ++i)
+         p = nir_ffma(&b, p, consts[i], nir_imm_float(&b, 0.0625f * (i + 1)));
+      nir_store_var(&b, acc_var, p, 0xf);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *p = after_loop;
+      for (unsigned i = 0; i < nr_consts; ++i)
+         p = nir_fadd(&b, p, consts[i]);
+      nir_store_var(&b, acc_var, p, 0xf);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *final_pos = nir_load_var(&b, acc_var);
+   for (unsigned ch = 0; ch < 4; ++ch)
+      nir_store_uvs_agx(&b, nir_channel(&b, final_pos, ch),
+                        nir_imm_intN_t(&b, ch, 16));
+
+   return b.shader;
+}
+
+TEST_F(VtxLoopConstSplit, SpillingLoopingVsConstSplitBeforeLoadSink)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G, AGX_CHIP_G16G}) {
+      SCOPED_TRACE(chip);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      const bool agx3b = key.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+      const unsigned nr_consts = 8u;
+      const unsigned nr_inner_vec4s = agx3b ? 15u : 22u;
+      const unsigned nr_inloop_ro = 4u;
+
+      nir_shader *nir = build_spilling_looping_vs_with_inloop_loads(
+         nr_consts, nr_inner_vec4s, nr_inloop_ro);
+
+      key.dev.soft_fault = true;
+      key.has_scratch = true;
+      key.no_preamble = true;
+      key.promote_constants = true;
+      key.reserved_preamble = 16;
+      key.g17p_native_uniforms = false;
+      if (agx3b) {
+         key.g17p_uvs_reloc_base = 0;
+         key.g17p_uvs_reloc_size = 4;
+      }
+
+      agx_preprocess_nir_g17p(nir);
+      nir->options = agx_get_nir_options(key.dev.encoding, nir->info.stage);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+      NIR_PASS(_, nir, nir_opt_dce);
+
+      /* Confirm general load sinking (`sink_loads = true`) would clone the
+       * unrelated in-loop read-only buffer loads whereas const-split-only
+       * (`sink_loads = false`) leaves them untouched. */
+      nir_shader *sink_loads_nir = nir_shader_clone(NULL, nir);
+      sink_loads_nir->options = nir->options;
+      ASSERT_TRUE(agx_nir_opt_sink_to_lca_split(
+         sink_loads_nir, key.dev.encoding, /*sink_loads=*/true,
+         /*split_loop_consts=*/true));
+
+      nir_shader *const_only_nir = nir_shader_clone(NULL, nir);
+      const_only_nir->options = nir->options;
+      ASSERT_TRUE(agx_nir_opt_sink_to_lca_split(
+         const_only_nir, key.dev.encoding, /*sink_loads=*/false,
+         /*split_loop_consts=*/true));
+
+      auto count_all_load_agx = [](nir_shader *s) {
+         unsigned n = 0;
+         nir_foreach_block(blk, nir_shader_get_entrypoint(s))
+            n += count_block_intrinsics(blk, nir_intrinsic_load_agx);
+         return n;
+      };
+      const unsigned base_load_agx = count_all_load_agx(nir);
+      EXPECT_EQ(count_all_load_agx(const_only_nir), base_load_agx);
+      EXPECT_GE(count_all_load_agx(sink_loads_nir),
+                base_load_agx + nr_inloop_ro);
+
+      /* Compile the `sink_loads = true` shader vs the full end-to-end compiler
+       * on the original spilling shader: NIR_PRESSURE_SINK_LCA_CONST_SPLIT
+       * must clear all spills cleanly without cloning those in-loop loads. */
+      struct agx_shader_part sink_part = {};
+      struct agx_shader_key sink_key = key;
+      ASSERT_TRUE(
+         agx_compile_shader_nir_postopt(sink_loads_nir, &sink_key, &sink_part));
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir_postopt(nir, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      EXPECT_EQ(part.info.ra_spill_ops, 0u);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(part.info.stats.fills, 0u);
+      EXPECT_EQ(part.info.stats.scratch, 0u);
+      /* Confirm loop-crossing constant splitting actually fired end-to-end
+       * (proving the unsplit shader spilled and took
+       * NIR_PRESSURE_SINK_LCA_CONST_SPLIT) without cloning the unrelated
+       * in-loop buffer loads. */
+      EXPECT_GT(part.info.device_loads, base_load_agx + nr_consts);
+      EXPECT_LE(part.info.device_loads + nr_inloop_ro,
+                sink_part.info.device_loads);
+
+      free(sink_part.binary);
+      free(part.binary);
+      ralloc_free(const_only_nir);
+      ralloc_free(sink_loads_nir);
+      ralloc_free(nir);
+   }
+}
+
 } /* namespace */

@@ -551,11 +551,21 @@ struct agx_fs_epilog_key {
     */
    bool defer_monolithic_msaa;
 
+   /* Load dynamic blend constants through the fragment root pointer at
+    * AGX_ABI_FUNI_ROOT + blend_const_root_B instead of a dedicated uniform
+    * slot. Used when the main shader's uniform footprint leaves no room for
+    * relocated blend constants. */
+   bool blend_const_from_root;
+
    /* Absolute uniform-half base for dynamic blend constants. Zero selects
     * the standard fragment ABI at AGX_ABI_FUNI_BLEND_R. HAL200 resource
     * pointers occupy that standard range, so a linked G17P epilog may place
     * the constants after the main shader's uniform footprint instead. */
    uint16_t blend_constant_base;
+
+   /* Root descriptor byte offset of draw.blend_constant when
+    * blend_const_from_root is set; zero otherwise. */
+   uint16_t blend_const_root_B;
 
    /* Two-bit enum agx_epilog_clear_fill code per render target (bits 2*rt+1:2*rt).
     * When non-zero for a bound, shader-unwritten LOAD_OP_CLEAR attachment, the

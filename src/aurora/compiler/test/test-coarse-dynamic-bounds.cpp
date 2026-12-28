@@ -1572,4 +1572,381 @@ TEST_F(CoarseDynamicBounds, RejectsPostDivergentBreakLoopCounterSubgroupCluster)
    }
 }
 
+TEST_F(CoarseDynamicBounds, VertexShaderUniformAndDivergentLoopClusters)
+{
+   /* Part 1: Straight-line uniform multi-field struct cluster in a vertex
+    * shader (mixed bounds_agx remainder, bounds_lt_agx, and ult+bcsel) must
+    * version into a single coarse guard with folded AGX3 byte offsets while
+    * keeping epilogue store_uvs_agx outside the diamond. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vs uniform flat cluster");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(VARYING_SLOT_POS);
+
+      nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_def *rem0 = nir_usub_sat(&b, buf_sz, x);
+      nir_def *v0 = emit_load_agx(&b, buf_ptr, x, 4);
+      nir_def *r0x = nir_bounds_agx(&b, nir_channel(&b, v0, 0),
+                                    nir_imm_int(&b, 4), rem0);
+      nir_def *r0y = nir_bounds_agx(&b, nir_channel(&b, v0, 1),
+                                    nir_imm_int(&b, 8), rem0);
+      nir_def *r0z = nir_bounds_agx(&b, nir_channel(&b, v0, 2),
+                                    nir_imm_int(&b, 12), rem0);
+      nir_def *r0w = nir_bounds_agx(&b, nir_channel(&b, v0, 3),
+                                    nir_imm_int(&b, 16), rem0);
+
+      nir_def *lim3 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 3));
+      nir_def *off16 = nir_iadd_imm(&b, x, 16);
+      nir_def *v16 = emit_load_agx(&b, buf_ptr, off16, 1);
+      nir_def *b16 = nir_bounds_lt_agx(&b, v16, off16, lim3);
+
+      nir_def *off20 = nir_iadd_imm(&b, x, 20);
+      nir_def *v20 = emit_load_agx(&b, buf_ptr, off20, 2);
+      nir_def *c20 = nir_ult(&b, off20, nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 7)));
+      nir_def *s20x = nir_bcsel(&b, c20, nir_channel(&b, v20, 0), zero);
+      nir_def *s20y = nir_bcsel(&b, c20, nir_channel(&b, v20, 1), zero);
+
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, r0x, r0y), nir_iadd(&b, r0z, r0w));
+      sum = nir_iadd(&b, sum, nir_iadd(&b, b16, nir_iadd(&b, s20x, s20y)));
+      for (unsigned c = 0; c < 4; c++)
+         nir_store_uvs_agx(&b, c == 0 ? sum : nir_imm_float(&b, c == 3 ? 1.0f : 0.0f),
+                           nir_imm_intN_t(&b, c, 16));
+
+      nir_validate_shader(b.shader, "before vs uniform flat");
+      ASSERT_TRUE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+      nir_validate_shader(b.shader, "after vs uniform flat");
+
+      nir_if *guard = find_if_in_cf_list(&b.impl->body, nir_op_ult);
+      ASSERT_NE(guard, nullptr);
+
+      struct check_counts fast = {}, slow = {};
+      count_in_cf_list(&guard->then_list, &fast);
+      count_in_cf_list(&guard->else_list, &slow);
+      EXPECT_EQ(fast.bounds_agx, 0u);
+      EXPECT_EQ(fast.bounds_lt_agx, 0u);
+      EXPECT_EQ(fast.ult, 0u);
+      EXPECT_EQ(fast.bcsel_zero, 0u);
+      EXPECT_GE(fast.folded_loads, 2u);
+      EXPECT_EQ(slow.bounds_agx, 4u);
+      EXPECT_EQ(slow.bounds_lt_agx, 1u);
+      EXPECT_EQ(slow.ult, 1u);
+
+      unsigned uvs_stores = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_store_uvs_agx)
+               uvs_stores++;
+         }
+      }
+      EXPECT_EQ(uvs_stores, 4u);
+      ralloc_free(b.shader);
+   }
+
+   /* Part 2: Divergent loop pulling multi-field records in a vertex shader
+    * must version the loop-body cluster with folded AGX3 byte offsets. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vs divergent loop cluster");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(VARYING_SLOT_POS);
+
+      nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+      nir_def *count = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+
+      nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv->instr, &iv->def, 1, 32);
+      nir_phi_instr_add_src(iv, pre, zero);
+      nir_builder_instr_insert(&b, &iv->instr);
+
+      nir_phi_instr *acc = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc->instr, &acc->def, 1, 32);
+      nir_phi_instr_add_src(acc, pre, zero);
+      nir_builder_instr_insert(&b, &acc->instr);
+
+      nir_def *x = nir_ishl_imm(&b, nir_iadd(&b, vid, &iv->def), 6);
+      nir_def *lim7 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 7));
+      nir_def *sum = &acc->def;
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *off = i == 0 ? x : nir_iadd_imm(&b, x, i * 16);
+         nir_def *v = emit_load_agx(&b, buf_ptr, off, 2);
+         nir_def *c = nir_ult(&b, off, lim7);
+         sum = nir_iadd(&b, sum, nir_bcsel(&b, c, nir_channel(&b, v, 0), zero));
+         sum = nir_iadd(&b, sum, nir_bcsel(&b, c, nir_channel(&b, v, 1), zero));
+      }
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+      nir_push_if(&b, nir_uge(&b, next_iv, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      add_latch_phi_src(iv, latch, next_iv);
+      add_latch_phi_src(acc, latch, sum);
+      nir_pop_loop(&b, loop);
+
+      for (unsigned c = 0; c < 4; c++)
+         nir_store_uvs_agx(&b, c == 0 ? sum : nir_imm_float(&b, c == 3 ? 1.0f : 0.0f),
+                           nir_imm_intN_t(&b, c, 16));
+
+      nir_validate_shader(b.shader, "before vs div loop");
+      ASSERT_TRUE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+      nir_validate_shader(b.shader, "after vs div loop");
+
+      nir_if *guard = NULL;
+      foreach_list_typed(nir_cf_node, n, node, &loop->body) {
+         if (n->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(n);
+            if (!nir_cf_list_is_empty_block(&nif->else_list)) {
+               guard = nif;
+               break;
+            }
+         }
+      }
+      ASSERT_NE(guard, nullptr);
+
+      struct check_counts fast = {}, slow = {};
+      count_in_cf_list(&guard->then_list, &fast);
+      count_in_cf_list(&guard->else_list, &slow);
+      EXPECT_EQ(fast.ult, 0u);
+      EXPECT_EQ(fast.bcsel_zero, 0u);
+      EXPECT_EQ(fast.folded_loads, 3u);
+      EXPECT_EQ(slow.ult, 4u);
+      EXPECT_EQ(slow.bcsel_zero, 8u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(CoarseDynamicBounds, VertexShaderNeverClonesStoreUvsAgx)
+{
+   /* A store_uvs_agx interleaved inside a uniform bounds cluster must never be
+    * duplicated across a versioned if/else (required by AGX3 static vertex
+    * output protocols). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vs store_uvs reject");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = BITFIELD64_BIT(VARYING_SLOT_POS);
+
+   nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+   nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 14);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 16);
+   nir_def *lim = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 7));
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_def *v0 = emit_load_agx(&b, buf_ptr, x, 2);
+   nir_def *c0 = nir_ult(&b, x, lim);
+   nir_def *s0 = nir_iadd(&b, nir_bcsel(&b, c0, nir_channel(&b, v0, 0), zero),
+                          nir_bcsel(&b, c0, nir_channel(&b, v0, 1), zero));
+
+   /* Interleaved UVS write splits the cluster; neither side alone meets
+    * COARSE_DYN_UNIFORM_FLAT_MIN_SAV. */
+   nir_store_uvs_agx(&b, s0, nir_imm_intN_t(&b, 0, 16));
+
+   nir_def *off16 = nir_iadd_imm(&b, x, 16);
+   nir_def *v1 = emit_load_agx(&b, buf_ptr, off16, 2);
+   nir_def *c1 = nir_ult(&b, off16, lim);
+   nir_def *s1 = nir_iadd(&b, nir_bcsel(&b, c1, nir_channel(&b, v1, 0), zero),
+                          nir_bcsel(&b, c1, nir_channel(&b, v1, 1), zero));
+   nir_store_uvs_agx(&b, s1, nir_imm_intN_t(&b, 1, 16));
+   nir_store_uvs_agx(&b, nir_imm_float(&b, 0.0f), nir_imm_intN_t(&b, 2, 16));
+   nir_store_uvs_agx(&b, nir_imm_float(&b, 1.0f), nir_imm_intN_t(&b, 3, 16));
+
+   nir_validate_shader(b.shader, "before vs store_uvs reject");
+   EXPECT_FALSE(agx_nir_opt_coarse_dynamic_bounds(b.shader, true));
+   nir_validate_shader(b.shader, "after vs store_uvs reject");
+
+   unsigned uvs_stores = 0;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_store_uvs_agx)
+            uvs_stores++;
+      }
+   }
+   EXPECT_EQ(uvs_stores, 4u);
+   ralloc_free(b.shader);
+}
+
+TEST_F(CoarseDynamicBounds, EndToEndNoPreambleVertexBoundsShareAndCoarse)
+{
+   /* Verify that !form_preamble (no_preamble + g17p_uniform_dma) AGX3 vertex
+    * shaders run both agx_nir_share_bounds() and
+    * agx_nir_opt_coarse_dynamic_bounds() cleanly across AGX3B and AGX3C
+    * targets (including M5 / G17S without emit_agx3d). */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
+
+      /* Case A: Unshared constant-end (> 255) bounds_agx and shared-base
+       * dynamic bounds_lt_agx in a !form_preamble vertex shader. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "e2e vs no_preamble share");
+         b.shader->info.internal = false;
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written = BITFIELD64_BIT(VARYING_SLOT_POS);
+
+         nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 4);
+         nir_def *vid = nir_load_vertex_id(&b);
+         nir_def *base = nir_ishl_imm(&b, vid, 6);
+
+         /* Large constant-end UBO-like bounds (> 255) within a 255-byte
+          * anchor window sharing buf_sz. */
+         nir_def *acc = nir_imm_int(&b, 0);
+         const uint32_t const_ends[] = {0x8c1u, 0x901u, 0x941u, 0x981u};
+         for (uint32_t end : const_ends) {
+            nir_def *ld = nir_load_constant_agx(
+               &b, 1, 32, buf_ptr, nir_imm_int(&b, end - 1),
+               .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                    ACCESS_CAN_REORDER |
+                                                    ACCESS_CAN_SPECULATE),
+               .base = (int)AGX_NIR_MEMORY_INDEX_BYTES,
+               .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+            acc = nir_iadd(&b, acc,
+                           nir_bounds_agx(&b, ld, nir_imm_int(&b, end), buf_sz));
+         }
+
+         /* Dynamic bounds_lt_agx sharing (base, lim3). */
+         nir_def *lim3 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 3));
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *off = nir_iadd_imm(&b, base, 0x20 + i * 4);
+            nir_def *ld = emit_load_agx(&b, buf_ptr, off, 1);
+            acc = nir_iadd(&b, acc, nir_bounds_lt_agx(&b, ld, off, lim3));
+         }
+
+         for (unsigned c = 0; c < 4; c++)
+            nir_store_uvs_agx(&b, c == 0 ? acc : nir_imm_float(&b, c == 3 ? 1.0f : 0.0f),
+                              nir_imm_intN_t(&b, c, 16));
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.dev.soft_fault = true;
+         key.no_preamble = true;
+         key.g17p_uniform_dma = true;
+         key.reserved_preamble = 16;
+
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         EXPECT_NE(part.binary, nullptr);
+         EXPECT_GT(part.info.binary_size, 0u);
+         EXPECT_EQ(part.info.ra_spill_ops, 0u);
+
+         /* Verify agx_nir_share_bounds lowered the large (> 255) constant ends
+          * into small immediate bounds_agx against a shared usub_sat remainder
+          * even when !form_preamble and !emit_agx3d (e.g. G17S / M5). */
+         unsigned large_const_bounds = 0;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_bounds_agx &&
+                   nir_src_is_const(alu->src[1].src) &&
+                   nir_alu_src_as_uint(alu->src[1]) > 255u)
+                  large_const_bounds++;
+            }
+         }
+         EXPECT_EQ(large_const_bounds, 0u);
+
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+
+      /* Case B: !form_preamble vertex shader with a divergent loop pulling
+       * multi-field buffer records + epilogue UVS outputs. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "e2e vs no_preamble coarse");
+         b.shader->info.internal = false;
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written = BITFIELD64_BIT(VARYING_SLOT_POS);
+
+         nir_def *buf_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *buf_sz = nir_load_preamble(&b, 1, 32, .base = 4);
+         nir_def *count = nir_load_preamble(&b, 1, 32, .base = 6);
+         nir_def *vid = nir_load_vertex_id(&b);
+         nir_def *zero = nir_imm_int(&b, 0);
+
+         nir_block *pre = nir_cursor_current_block(b.cursor);
+         nir_loop *loop = nir_push_loop(&b);
+
+         nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+         nir_def_init(&iv->instr, &iv->def, 1, 32);
+         nir_phi_instr_add_src(iv, pre, zero);
+         nir_builder_instr_insert(&b, &iv->instr);
+
+         nir_phi_instr *acc = nir_phi_instr_create(b.shader);
+         nir_def_init(&acc->instr, &acc->def, 1, 32);
+         nir_phi_instr_add_src(acc, pre, zero);
+         nir_builder_instr_insert(&b, &acc->instr);
+
+         nir_def *x = nir_ishl_imm(&b, nir_iadd(&b, vid, &iv->def), 6);
+         nir_def *lim7 = nir_usub_sat(&b, buf_sz, nir_imm_int(&b, 7));
+         nir_def *sum = &acc->def;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *off = i == 0 ? x : nir_iadd_imm(&b, x, i * 16);
+            nir_def *v = emit_load_agx(&b, buf_ptr, off, 2);
+            nir_def *c = nir_ult(&b, off, lim7);
+            sum = nir_iadd(&b, sum,
+                           nir_bcsel(&b, c, nir_channel(&b, v, 0), zero));
+            sum = nir_iadd(&b, sum,
+                           nir_bcsel(&b, c, nir_channel(&b, v, 1), zero));
+         }
+
+         nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+         nir_push_if(&b, nir_uge(&b, next_iv, count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_block *latch = nir_cursor_current_block(b.cursor);
+         add_latch_phi_src(iv, latch, next_iv);
+         add_latch_phi_src(acc, latch, sum);
+         nir_pop_loop(&b, loop);
+
+         for (unsigned c = 0; c < 4; c++)
+            nir_store_uvs_agx(&b, c == 0 ? sum : nir_imm_float(&b, c == 3 ? 1.0f : 0.0f),
+                              nir_imm_intN_t(&b, c, 16));
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.dev.soft_fault = true;
+         key.no_preamble = true;
+         key.g17p_uniform_dma = true;
+         key.reserved_preamble = 16;
+
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         EXPECT_NE(part.binary, nullptr);
+         EXPECT_GT(part.info.binary_size, 0u);
+         EXPECT_EQ(part.info.ra_spill_ops, 0u);
+
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 } // namespace

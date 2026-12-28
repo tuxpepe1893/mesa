@@ -215,7 +215,6 @@ agx3_lacks_float_modifier(const struct agx_device_key *dev, const agx_instr *I,
 {
    const enum agx_isa_encoding encoding = dev->encoding;
    const bool agx3b = encoding == AGX_ISA_ENCODING_AGX3B;
-   const bool agx3d = agx_is_agx3d(dev);
    const bool half = src.size == AGX_SIZE_16;
 
    if (!def.abs && !def.neg)
@@ -242,16 +241,15 @@ agx3_lacks_float_modifier(const struct agx_device_key *dev, const agx_instr *I,
        */
       return agx3b && I->dest[0].size == AGX_SIZE_16;
    case AGX_OPCODE_HADD:
-      /* Saturating AGX3B HADD takes plain registers only; saturating AGX3D HADD
-       * encodes .neg natively but not .abs. */
-      return I->saturate && (agx3b || (agx3d && def.abs));
+      /* Saturating AGX3B HADD takes plain registers only; AGX3C (M5 and G18G)
+       * encodes all .abs/.neg/.saturate combinations natively. */
+      return I->saturate && agx3b;
    case AGX_OPCODE_HMUL:
-      /* Saturating AGX3B HMUL encodes .abs (f16mul.ep3) but not .neg;
-       * saturating AGX3D HMUL encodes neither modifier natively. */
-      return I->saturate && ((agx3b && def.neg) || agx3d);
+      /* Saturating AGX3B HMUL encodes .abs (f16mul.ep3) but not .neg; AGX3C
+       * (M5 and G18G) encodes both modifiers natively. */
+      return I->saturate && agx3b && def.neg;
    case AGX_OPCODE_HFMA:
-      /* Saturating AGX3D HFMA encodes .neg natively but not .abs. */
-      return I->saturate && agx3d && def.abs;
+      return false;
    default:
       return false;
    }
@@ -282,15 +280,14 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       if (ins->op == AGX_OPCODE_FCMPSEL && s >= 2)
          continue;
 
-      /* AGX3C/AGX3D compare and compare-select have no grounded abs/neg
-       * modifier on comparands; folding a preheader fabs/fneg into a loop
-       * FCMP/FCMPSEL/BREAK_IF_FCMP forces agx_lower_m5_alu_operands() to
-       * re-materialize it inside the loop on every iteration. Keep single-neg
-       * folding only when agx_lower_m5_alu_operands() can mirror it away
-       * without materializing a move. */
+      /* AGX3C/AGX3D BREAK_IF_FCMP has no general abs/neg modifier on
+       * comparands; folding a preheader fabs/fneg into a loop BREAK_IF_FCMP
+       * forces agx_lower_m5_alu_operands() to re-materialize it inside the
+       * loop on every iteration. Keep single-neg folding only when
+       * agx_lower_m5_alu_operands() can mirror it away without materializing a
+       * move. FCMP and FCMPSEL encode comparand abs/neg natively on AGX3C/D. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          (ins->op == AGX_OPCODE_FCMPSEL || ins->op == AGX_OPCODE_FCMP ||
-           ins->op == AGX_OPCODE_BREAK_IF_FCMP) &&
+          ins->op == AGX_OPCODE_BREAK_IF_FCMP &&
           s < 2 && (def->src[0].abs || def->src[0].neg || src.abs || src.neg)) {
          const bool has_abs = def->src[0].abs || src.abs;
          const agx_index other = ins->src[1 - s];
@@ -307,8 +304,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             lhs.size == src.size && rhs.size == other.size &&
             !lhs.memory && !rhs.memory && !lhs.abs && !rhs.abs &&
             lhs.neg && rhs.neg;
-         if (ins->op == AGX_OPCODE_FCMPSEL ||
-             !(mirrorable_imm || mirrorable_pair))
+         if (!(mirrorable_imm || mirrorable_pair))
             continue;
       }
 
@@ -323,20 +319,21 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       if (src.size == AGX_SIZE_16 && def->src[0].size == AGX_SIZE_32)
          continue;
 
-      /* G17P (AGX3B) and G18G (AGX3C/AGX3D) do not have generally grounded f32
-       * arithmetic over an f16 register with mixed operand kinds.  On both
-       * AGX3B and G18G, unmodified all-scalar-register F32 FFMA carries
-       * independent per-operand f16/f32 width bits via
-       * agx3_falu_fma_mod_runtime, unmodified all-scalar-register F32 FADD
-       * takes one f16 GPR alongside an f32 GPR (via agx3_alu_fadd_mixed_half /
-       * agx3_falu_add_mod_runtime), and unmodified all-scalar-register F32 FMUL
-       * reads f16 GPR operands natively (agx3_alu_fmul_mixed on AGX3B,
-       * agx3_falu_mul_mod_runtime on G18G). Allow folding unmodified scalar f16
-       * GPR widenings into those forms while keeping explicit widening for
-       * unsupported mixed-kind or modified shapes. */
+      /* G17P (AGX3B) does not have generally grounded f32 arithmetic over an
+       * f16 register with mixed operand kinds.  On AGX3B, unmodified
+       * all-scalar-register F32 FFMA carries independent per-operand f16/f32
+       * width bits via agx3_falu_fma_mod_runtime, unmodified all-scalar-register
+       * F32 FADD takes one f16 GPR alongside an f32 GPR (via
+       * agx3_alu_fadd_mixed_half), and unmodified all-scalar-register F32 FMUL
+       * reads f16 GPR operands natively (agx3_alu_fmul_mixed). Allow folding
+       * unmodified scalar f16 GPR widenings into those forms while keeping
+       * explicit widening for unsupported mixed-kind or modified shapes.
+       * AGX3C (including G18G/AGX3D) handles half GPRs across modified,
+       * saturated, single-minifloat, and uniform-mixed FADD/FMUL/FFMA forms
+       * and legalizes any remaining unsupported shape in
+       * agx_lower_agx3_fma_sources() / agx_materialize_agx3_alu_constants(). */
       if (ctx->key &&
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_agx3d(&ctx->key->dev)) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           (ins->op == AGX_OPCODE_FADD || ins->op == AGX_OPCODE_FMUL ||
            ins->op == AGX_OPCODE_FFMA) &&
           src.size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16) {
@@ -1510,25 +1507,20 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * vertex shaders: ffma r32, #k16, #k16, r32). Keep the second constant
        * multiplicand in its register. */
       if (ctx->key && agx_encoding_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_FFMA && s < 2 &&
+          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA) && s < 2 &&
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
       /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
        * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
-       * and saturating HADD/HMUL in registers. AGX3D's saturated HADD/HMUL/HFMA
-       * forms take register/uniform operands only, so never inline immediates
-       * into them. */
+       * and saturating HADD/HMUL in registers. AGX3C (M5 and G18G) encodes
+       * saturating minifloat HADD/HMUL/HFMA natively. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->saturate &&
           ((I->dest[0].size != AGX_SIZE_32 &&
             ((I->op == AGX_OPCODE_FFMA && s == 2) ||
              I->op == AGX_OPCODE_FMUL)) ||
            I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL))
-         continue;
-      if (ctx->key && agx_is_agx3d(&ctx->key->dev) && I->saturate &&
-          (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
-           I->op == AGX_OPCODE_HFMA))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -1833,13 +1825,6 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
                     (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
                      I->op == AGX_OPCODE_HFMA)) {
             allow_sat = true;
-            agx_foreach_src(I, s) {
-               if (I->src[s].type == AGX_INDEX_IMMEDIATE || I->src[s].abs ||
-                   (I->op == AGX_OPCODE_HMUL && I->src[s].neg)) {
-                  allow_sat = false;
-                  break;
-               }
-            }
          }
       }
       if (!allow_sat)
@@ -2195,11 +2180,12 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (def == NULL)
          continue; /* happens for phis in loops */
 
-      /* Preserve an aligned 64-bit device-load/store base assembled from
+      /* Preserve an aligned 64-bit device-load/store/atomic base assembled from
        * adjacent uniform words. The native form reads those same words. */
       if (ctx->key &&
           ((I->op == AGX_OPCODE_DEVICE_LOAD && s == 0) ||
-           (I->op == AGX_OPCODE_DEVICE_STORE && s == 1)) &&
+           (I->op == AGX_OPCODE_DEVICE_STORE && s == 1) ||
+           (I->op == AGX_OPCODE_ATOMIC && s == 1)) &&
           src.size == AGX_SIZE_64 && agx_channels(src) == 1 &&
           !src.abs && !src.neg && !src.memory &&
           def->op == AGX_OPCODE_COLLECT && def->nr_srcs == 2 &&
@@ -2208,46 +2194,56 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
           !def->saturate) {
          const agx_index lo = def->src[0], hi = def->src[1];
          const bool is_store = I->op == AGX_OPCODE_DEVICE_STORE;
+         const bool is_atomic = I->op == AGX_OPCODE_ATOMIC;
          const bool m5_uniform_base =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !is_store;
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            ((!is_store && !is_atomic) ||
+             (!ctx->is_preamble &&
+              (!ctx->nir || !ctx->nir->info.internal) &&
+              !ctx->key->secondary && (is_atomic || !I->coherent) &&
+              !src.kill && !src.cache && !src.discard &&
+              !lo.kill && !lo.cache && !lo.discard &&
+              !hi.kill && !hi.cache && !hi.discard));
 
-         /* On AGX3B the LDDEV/STDEV base operand is orthogonal to element
-          * width and component mask and reads any four-half-aligned uniform
-          * across 0..508 directly. Keep the non-internal, non-secondary,
-          * non-coherent scope, and match agx3_translate_mem data and mask
-          * invariants across I8/I16/F16/I32. */
-         const bool data_present = is_store ? I->nr_srcs >= 3 : I->nr_dests == 1;
+         /* On AGX3B the LDDEV/STDEV/ATOMICDEV base operand is orthogonal to
+          * element width and component mask and reads any four-half-aligned
+          * uniform across 0..508 directly. Keep the non-internal,
+          * non-secondary, non-coherent (for load/store) scope, and match
+          * agx3_translate_mem data and mask invariants across I8/I16/F16/I32. */
+         const bool data_present =
+            (is_store || is_atomic) ? I->nr_srcs >= 3 : I->nr_dests == 1;
          const agx_index data =
             data_present ? (is_store ? I->src[0] : I->dest[0]) : agx_null();
          const bool agx3b_fmt_ok =
-            data_present && !data.memory &&
-            ((I->format == AGX_FORMAT_I8 &&
-              ((!I->memory_is_packed && I->mask == 0x1 &&
-                (data.size == AGX_SIZE_32 || data.size == AGX_SIZE_16) &&
-                agx_channels(data) == 1) ||
-               (I->memory_is_packed && !is_store &&
-                data.size == AGX_SIZE_32 && agx_channels(data) == 1 &&
-                I->mask >= 0x1 && I->mask <= 0xf) ||
-               (I->memory_is_packed && is_store &&
-                data.size == AGX_SIZE_16 &&
-                I->mask >= 0x1 && I->mask <= 0xf &&
-                agx_channels(data) == DIV_ROUND_UP(util_bitcount(I->mask), 2)))) ||
-             ((I->format == AGX_FORMAT_I16 || I->format == AGX_FORMAT_F16) &&
-              !I->memory_is_packed &&
-              (data.size == AGX_SIZE_16 || data.size == AGX_SIZE_32) &&
-              I->mask >= 0x1 && I->mask <= 0xf &&
-              util_last_bit(I->mask) <= agx_channels(data)) ||
-             (I->format == AGX_FORMAT_I32 &&
-              !I->memory_is_packed &&
-              data.size == AGX_SIZE_32 &&
-              I->mask >= 0x1 && I->mask <= 0xf &&
-              util_last_bit(I->mask) <= agx_channels(data)));
+            is_atomic ||
+            (data_present && !data.memory &&
+             ((I->format == AGX_FORMAT_I8 &&
+               ((!I->memory_is_packed && I->mask == 0x1 &&
+                 (data.size == AGX_SIZE_32 || data.size == AGX_SIZE_16) &&
+                 agx_channels(data) == 1) ||
+                (I->memory_is_packed && !is_store &&
+                 data.size == AGX_SIZE_32 && agx_channels(data) == 1 &&
+                 I->mask >= 0x1 && I->mask <= 0xf) ||
+                (I->memory_is_packed && is_store &&
+                 data.size == AGX_SIZE_16 &&
+                 I->mask >= 0x1 && I->mask <= 0xf &&
+                 agx_channels(data) == DIV_ROUND_UP(util_bitcount(I->mask), 2)))) ||
+              ((I->format == AGX_FORMAT_I16 || I->format == AGX_FORMAT_F16) &&
+               !I->memory_is_packed &&
+               (data.size == AGX_SIZE_16 || data.size == AGX_SIZE_32) &&
+               I->mask >= 0x1 && I->mask <= 0xf &&
+               util_last_bit(I->mask) <= agx_channels(data)) ||
+              (I->format == AGX_FORMAT_I32 &&
+               !I->memory_is_packed &&
+               data.size == AGX_SIZE_32 &&
+               I->mask >= 0x1 && I->mask <= 0xf &&
+               util_last_bit(I->mask) <= agx_channels(data))));
 
          const bool agx3b_uniform_base =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             !ctx->is_preamble &&
             (!ctx->nir || !ctx->nir->info.internal) && !ctx->key->secondary &&
-            !I->coherent && agx3b_fmt_ok &&
+            (is_atomic || !I->coherent) && agx3b_fmt_ok &&
             !src.kill && !src.cache && !src.discard &&
             !lo.kill && !lo.cache && !lo.discard &&
             !hi.kill && !hi.cache && !hi.discard;

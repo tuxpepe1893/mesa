@@ -301,7 +301,9 @@ test_gen1_as_barriers(void)
                ? AGX_BARRIER_ALL
                : AGX_BARRIER_NONE;
 
-         /* Serialize with non-zero slot bias: serialize -> rebase -> restore. */
+         /* Serialize with non-zero slot bias: serialize -> rebase -> restore
+          * (buffer write, not an AS-build target; final launch uses
+          * AGX_BARRIER_NONE so explicit Vulkan barriers govern consumers). */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
@@ -315,17 +317,23 @@ test_gen1_as_barriers(void)
          hk_CmdCopyAccelerationStructureToMemoryKHR(cb, &ser_biased);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
+         assert(!cmd->state.as_build_recording);
          assert(launch_count == 3);
          assert(launches[0].idx == LIBAGX_GEN1_AS_SERIALIZE &&
-                launches[0].barrier == chain && launches[0].xfer_global_store);
+                launches[0].barrier == chain &&
+                launches[0].xfer_global_store &&
+                !launches[0].as_build_recording);
          assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE &&
-                launches[1].barrier == chain && launches[1].xfer_global_store);
+                launches[1].barrier == chain &&
+                launches[1].xfer_global_store &&
+                !launches[1].as_build_recording);
          assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-                launches[2].barrier == AGX_BARRIER_ALL &&
-                launches[2].xfer_global_store);
+                launches[2].barrier == AGX_BARRIER_NONE &&
+                launches[2].xfer_global_store &&
+                !launches[2].as_build_recording);
          vk_object_base_finish(&cmd->vk.base);
 
-         /* Serialize with zero slot bias: single launch keeps AGX_BARRIER_ALL. */
+         /* Serialize with zero slot bias: single launch uses AGX_BARRIER_NONE. */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
@@ -339,13 +347,16 @@ test_gen1_as_barriers(void)
          hk_CmdCopyAccelerationStructureToMemoryKHR(cb, &ser_aligned);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
+         assert(!cmd->state.as_build_recording);
          assert(launch_count == 1);
          assert(launches[0].idx == LIBAGX_GEN1_AS_SERIALIZE &&
-                launches[0].barrier == AGX_BARRIER_ALL &&
-                launches[0].xfer_global_store);
+                launches[0].barrier == AGX_BARRIER_NONE &&
+                launches[0].xfer_global_store &&
+                !launches[0].as_build_recording);
          vk_object_base_finish(&cmd->vk.base);
 
-         /* Copy with non-zero slot-bias delta: copy -> rebase -> restore. */
+         /* Copy with non-zero slot-bias delta: copy -> rebase -> restore
+          * (marks as_build_recording; final launch uses AGX_BARRIER_NONE). */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
@@ -358,17 +369,24 @@ test_gen1_as_barriers(void)
          hk_CmdCopyAccelerationStructureKHR(cb, &copy_biased);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
+         assert(!cmd->state.as_build_recording);
          assert(launch_count == 3);
          assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
-                launches[0].barrier == chain && launches[0].xfer_global_store);
+                launches[0].barrier == chain &&
+                launches[0].xfer_global_store &&
+                launches[0].as_build_recording);
          assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE &&
-                launches[1].barrier == chain && launches[1].xfer_global_store);
+                launches[1].barrier == chain &&
+                launches[1].xfer_global_store &&
+                launches[1].as_build_recording);
          assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-                launches[2].barrier == AGX_BARRIER_ALL &&
-                launches[2].xfer_global_store);
+                launches[2].barrier == AGX_BARRIER_NONE &&
+                launches[2].xfer_global_store &&
+                launches[2].as_build_recording);
          vk_object_base_finish(&cmd->vk.base);
 
-         /* Copy with zero slot-bias delta: single launch keeps AGX_BARRIER_ALL. */
+         /* Copy with zero slot-bias delta: single launch uses AGX_BARRIER_NONE
+          * under as_build_recording. */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
@@ -381,16 +399,19 @@ test_gen1_as_barriers(void)
          hk_CmdCopyAccelerationStructureKHR(cb, &copy_aligned);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
+         assert(!cmd->state.as_build_recording);
          assert(launch_count == 1);
          assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
-                launches[0].barrier == AGX_BARRIER_ALL &&
-                launches[0].xfer_global_store);
+                launches[0].barrier == AGX_BARRIER_NONE &&
+                launches[0].xfer_global_store &&
+                launches[0].as_build_recording);
          vk_object_base_finish(&cmd->vk.base);
 
          /* Deserialize with non-zero slot bias:
           * deserialize -> rebase -> restore_records -> refs (refs must run
           * last so restore_records does not clobber relocated BLAS VAs in
-          * instance-record slot 1). */
+          * instance-record slot 1). Marks as_build_recording; final launch
+          * uses AGX_BARRIER_NONE. */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
@@ -404,20 +425,28 @@ test_gen1_as_barriers(void)
          hk_CmdCopyMemoryToAccelerationStructureKHR(cb, &deser_biased);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
+         assert(!cmd->state.as_build_recording);
          assert(launch_count == 4);
          assert(launches[0].idx == LIBAGX_GEN1_AS_DESERIALIZE &&
-                launches[0].barrier == chain && launches[0].xfer_global_store);
+                launches[0].barrier == chain &&
+                launches[0].xfer_global_store &&
+                launches[0].as_build_recording);
          assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE &&
-                launches[1].barrier == chain && launches[1].xfer_global_store);
+                launches[1].barrier == chain &&
+                launches[1].xfer_global_store &&
+                launches[1].as_build_recording);
          assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
-                launches[2].barrier == chain && launches[2].xfer_global_store);
+                launches[2].barrier == chain &&
+                launches[2].xfer_global_store &&
+                launches[2].as_build_recording);
          assert(launches[3].idx == LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES &&
-                launches[3].barrier == AGX_BARRIER_ALL &&
-                launches[3].xfer_global_store);
+                launches[3].barrier == AGX_BARRIER_NONE &&
+                launches[3].xfer_global_store &&
+                launches[3].as_build_recording);
          vk_object_base_finish(&cmd->vk.base);
 
          /* Deserialize with zero slot bias:
-          * deserialize (chain) -> refs (final AGX_BARRIER_ALL). */
+          * deserialize (chain) -> refs (final AGX_BARRIER_NONE). */
          cb = seed_cmd(cmd, &cs, stream, ARRAY_SIZE(stream),
                                              upload_buf, sizeof(upload_buf));
          launch_count = 0;
@@ -431,12 +460,16 @@ test_gen1_as_barriers(void)
          hk_CmdCopyMemoryToAccelerationStructureKHR(cb, &deser_aligned);
          assert(!vk_command_buffer_has_error(&cmd->vk));
          assert(!cmd->state.xfer_global_store_recording);
+         assert(!cmd->state.as_build_recording);
          assert(launch_count == 2);
          assert(launches[0].idx == LIBAGX_GEN1_AS_DESERIALIZE &&
-                launches[0].barrier == chain && launches[0].xfer_global_store);
+                launches[0].barrier == chain &&
+                launches[0].xfer_global_store &&
+                launches[0].as_build_recording);
          assert(launches[1].idx == LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES &&
-                launches[1].barrier == AGX_BARRIER_ALL &&
-                launches[1].xfer_global_store);
+                launches[1].barrier == AGX_BARRIER_NONE &&
+                launches[1].xfer_global_store &&
+                launches[1].as_build_recording);
          vk_object_base_finish(&cmd->vk.base);
       }
       dev.may_alias_memory = false;

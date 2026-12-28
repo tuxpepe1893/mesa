@@ -545,17 +545,24 @@ encode_agx3c(const struct agx3_isel_desc *d,
 
    const unsigned width = d->dest_16 ? 1 : 2;
    const struct agx3_field_kv base[] = {
-      KV(9, 2), KV(10, width), KV(11, d->dest_cache),
+      KV(9, d->staged ? 5 : 2), KV(10, width),
+      KV(11, d->staged ? 0 : d->dest_cache),
       KV(23, d->cmp0_uniform ? 3 : 2), KV(24, d->cmp_16 ? 1 : 2),
       KV(38, d->cmp1_uniform ? 3 : d->cmp1_immediate ? 1 : 2),
       KV(39, (d->cmp1_immediate || cmp1_16) ? 1 : 2),
       KV(53, d->true_kind == AGX3_ISEL_UNIFORM ? 3 : ti ? 1 : 2), KV(54, width),
       KV(67, d->false_kind == AGX3_ISEL_UNIFORM ? 3 : fi ? 1 : 2), KV(68, width),
-      KV(72, 3), KV(73, d->dest_16 ? 96 : 97),
+      KV(72, d->staged ? 1 : 3), KV(73, d->dest_16 ? 96 : 97),
    };
-   struct agx3_field_kv ov[24];
+   struct agx3_field_kv ov[27];
    unsigned n = 0;
-   ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
+   if (d->staged) {
+      ov[n++] = (struct agx3_field_kv)KV(5, d->dest);
+      ov[n++] = (struct agx3_field_kv)KV(12, d->stage_slot);
+      ov[n++] = (struct agx3_field_kv)KV(13, 0);
+   } else {
+      ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
+   }
    ov[n++] = (struct agx3_field_kv)KV(d->cmp0_uniform ? 17 : 16, d->cmp0);
    ov[n++] = (struct agx3_field_kv)KV(d->cmp1_uniform ? 32 : d->cmp1_immediate ? 30 : 31, d->cmp1);
    ov[n++] = (struct agx3_field_kv)KV(82, d->cond);
@@ -609,7 +616,11 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
       return false;
 
    if (encoding == AGX_ISA_ENCODING_AGX3C) {
-      if (d->staged)
+      if (d->staged &&
+          (d->dest_16 || d->dest_cache || (d->dest & 1) || d->dest > 8190 ||
+           d->stage_slot < 1 || d->stage_slot > 8))
+         return false;
+      if (!d->staged && d->stage_slot)
          return false;
       const bool tu = d->true_kind == AGX3_ISEL_UNIFORM;
       const bool fu = d->false_kind == AGX3_ISEL_UNIFORM;
@@ -626,7 +637,8 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
           (d->cmp1_uniform && (d->cmp1_immediate ||
                                (!cmp1_16 && (d->cmp1 & 1)) ||
                                d->cmp1 >= 512 || d->cache[1] || d->discard[1])) ||
-          !(d->dest_16 ? reg16_ok(d->dest) : reg32_ok(d->dest)) ||
+          (!d->staged &&
+           !(d->dest_16 ? reg16_ok(d->dest) : reg32_ok(d->dest))) ||
           (tu ? ((!d->dest_16 && (d->sel_true & 1)) || d->sel_true >= 512 ||
                  d->cache[2] || d->discard[2]) :
                 !operand_ok(d->true_kind, d->sel_true, d->dest_16)) ||

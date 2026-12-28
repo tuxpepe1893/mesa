@@ -282,6 +282,12 @@ fs_intrinsic_allowed(const nir_intrinsic_instr *intr)
    case nir_intrinsic_load_is_first_fan_agx:
       return false;
 
+   case nir_intrinsic_load_frag_coord:
+      /* Software z interpolation in FS2CS can differ by 1 ULP from the
+       * hardware rasterizer, breaking depth invariance and 1-ULP depth bias
+       * comparisons against hardware-rasterized draws. */
+      return !(nir_def_components_read(&intr->def) & BITFIELD_BIT(2));
+
    case nir_intrinsic_load_interpolated_input: {
       if (!nir_src_is_const(intr->src[1]))
          return false;

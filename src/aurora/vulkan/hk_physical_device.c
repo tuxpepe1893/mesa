@@ -799,7 +799,11 @@ hk_get_device_features(
        * Video is not supported, so the video half stays false.
        */
       .unifiedImageLayouts = supported_extensions->KHR_unified_image_layouts,
-      .unifiedImageLayoutsVideo = false,
+      .unifiedImageLayoutsVideo = supported_extensions->KHR_unified_image_layouts &&
+                                  supported_extensions->KHR_video_queue,
+
+      /* VK_KHR_video_maintenance1 */
+      .videoMaintenance1 = supported_extensions->KHR_video_maintenance1,
 
       /* VK_KHR_vertex_attribute_divisor */
       .vertexAttributeInstanceRateDivisor = true,
@@ -2707,8 +2711,16 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table, &wsi_physical_device_entrypoints, false);
 
+   hk_video_v4l2_probe(NULL, &pdev->video_encode);
+
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
+   if (pdev->video_encode.supported) {
+      supported_extensions.KHR_video_queue = true;
+      supported_extensions.KHR_video_encode_queue = true;
+      supported_extensions.KHR_video_encode_h265 = true;
+      supported_extensions.KHR_video_maintenance1 = true;
+   }
    if (hk_gen1_as_only_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
@@ -2980,6 +2992,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
          .queue_flags = VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
+      };
+   }
+   if (pdev->video_encode.supported) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+         .queue_flags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+         .queue_count = 1,
       };
    }
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
@@ -3259,16 +3277,37 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
 
+   uint32_t non_video_mask = 0;
+   for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
+      if (!(pdev->queue_families[i].queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR))
+         non_video_mask |= BITFIELD_BIT(i);
+   }
+
    for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
       const struct hk_queue_family *queue_family = &pdev->queue_families[i];
+      const bool is_video =
+         (queue_family->queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p)
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         p->queueFamilyProperties.timestampValidBits = 64;
+         p->queueFamilyProperties.timestampValidBits = is_video ? 0 : 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
+
+         VkQueueFamilyVideoPropertiesKHR *video = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_VIDEO_PROPERTIES_KHR);
+         if (video) {
+            video->videoCodecOperations =
+               is_video ? VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR : 0;
+         }
+
+         VkQueueFamilyQueryResultStatusPropertiesKHR *qrs = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR);
+         if (qrs) {
+            qrs->queryResultStatusSupport = is_video ? VK_TRUE : VK_FALSE;
+         }
 
          VkQueueFamilyGlobalPriorityPropertiesKHR *prio = vk_find_struct(
             p->pNext, QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR);
@@ -3287,12 +3326,12 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
          VkQueueFamilyOwnershipTransferPropertiesKHR *transfer = vk_find_struct(
             p->pNext, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
          if (transfer) {
-            /* All exposed queue families share identical kernel queues and
+            /* All exposed GPU queue families share identical kernel queues and
              * optimal image layouts (both compressed and uncompressed), so
-             * any optimal image can be accessed across every exposed family
+             * any optimal image can be accessed across every GPU family
              * without a queue family ownership transfer. */
             transfer->optimalImageTransferToQueueFamilies =
-               BITFIELD_MASK(pdev->queue_family_count);
+               is_video ? 0 : non_video_mask;
          }
       }
    }

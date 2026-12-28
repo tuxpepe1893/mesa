@@ -4086,6 +4086,27 @@ sink_tex_is_safe_readonly(const nir_instr *instr)
 }
 
 static bool
+sink_past_loop_is_safe_readonly(const nir_instr *instr)
+{
+   if (sink_tex_is_safe_readonly(instr))
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+      const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+      return !(acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+   }
+   if (intr->intrinsic == nir_intrinsic_load_agx) {
+      const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+      return (acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) &&
+             !(acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+   }
+   return false;
+}
+
+static bool
 instr_blocks_tex_sink(const nir_instr *instr)
 {
    if (instr->type == nir_instr_type_call ||
@@ -4126,6 +4147,10 @@ is_zero_reg_remat_leaf(const nir_instr *instr, bool aggressive)
       return true;
    case nir_intrinsic_load_global_invocation_id:
    case nir_intrinsic_load_workgroup_size:
+   case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_instance_id:
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_base_instance:
    case nir_intrinsic_load_pixel_coord:
    case nir_intrinsic_load_frag_coord:
    case nir_intrinsic_load_frag_coord_xy:
@@ -4650,7 +4675,7 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
             continue;
          const bool ok_pure = sink_instr_is_pure(instr, aggressive);
          const bool ok_tex = !ok_pure && tex_ok_in_block && !seen_se_after &&
-                             sink_tex_is_safe_readonly(instr);
+                             sink_past_loop_is_safe_readonly(instr);
          if (!ok_pure && !ok_tex)
             continue;
          if (frag_start_coeff_must_stay(b, instr, after))
@@ -5043,7 +5068,8 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
             cf_list_has_high_peak_loop(&nif->else_list, block_peaks, 96);
          node_peak = cf_node_peak_from_blocks(&nif->cf_node, block_peaks);
          const unsigned high_if_min =
-            shader->info.stage == MESA_SHADER_FRAGMENT ? 144u : 192u;
+            shader->info.stage == MESA_SHADER_VERTEX ? 104u
+            : (shader->info.stage == MESA_SHADER_FRAGMENT ? 144u : 192u);
          high_node = has_high_loop || (aggressive && node_peak >= high_if_min);
       }
 
@@ -5315,7 +5341,7 @@ sink_if_collect_producers(struct sink_if_ctx *ctx,
 
          const bool ok_pure = sink_instr_is_pure(instr, true);
          const bool ok_tex = !ok_pure && tex_ok_in_block && !seen_se_after &&
-                             sink_tex_is_safe_readonly(instr);
+                             sink_past_loop_is_safe_readonly(instr);
          if (!ok_pure && !ok_tex)
             continue;
          if (frag_start_coeff_must_stay(blk, instr, ctx->after))
@@ -5455,7 +5481,7 @@ static bool
 sink_an_if_past_loop(struct exec_list *cf_list,
                      const unsigned *side_effect_prefix,
                      nir_loop *const *block_loop,
-                     const unsigned *block_peaks,
+                     const unsigned *block_peaks, unsigned high_if_min,
                      struct set *sunk_past_if)
 {
    foreach_list_typed_reverse(nir_cf_node, node, node, cf_list) {
@@ -5469,12 +5495,15 @@ sink_an_if_past_loop(struct exec_list *cf_list,
                                cf_list_has_loop(&nif->else_list);
          if (has_loop) {
             if (sink_an_if_past_loop(&nif->then_list, side_effect_prefix,
-                                     block_loop, block_peaks, sunk_past_if) ||
+                                     block_loop, block_peaks, high_if_min,
+                                     sunk_past_if) ||
                 sink_an_if_past_loop(&nif->else_list, side_effect_prefix,
-                                     block_loop, block_peaks, sunk_past_if))
+                                     block_loop, block_peaks, high_if_min,
+                                     sunk_past_if))
                return true;
          } else if (block_peaks &&
-                    cf_node_peak_from_blocks(node, block_peaks) >= 144) {
+                    cf_node_peak_from_blocks(node, block_peaks) >=
+                       high_if_min) {
             node_is_high_if = true;
          } else {
             continue;
@@ -5599,9 +5628,12 @@ sink_ifs_past_loops(nir_function_impl *impl, enum agx_isa_encoding encoding)
             }
          }
 
+         const unsigned high_if_min =
+            impl->function->shader->info.stage == MESA_SHADER_VERTEX ? 104u
+                                                                     : 144u;
          bool moved = sink_an_if_past_loop(&impl->body, side_effect_prefix,
                                            block_loop, block_peaks,
-                                           sunk_past_if);
+                                           high_if_min, sunk_past_if);
          ralloc_free(mem_ctx);
          if (!moved)
             break;
@@ -5613,6 +5645,212 @@ sink_ifs_past_loops(nir_function_impl *impl, enum agx_isa_encoding encoding)
    }
 
    _mesa_set_destroy(sunk_past_if, NULL);
+   return progress;
+}
+
+#define MAX_PHI_BCSEL_BRANCH_OPS 8u
+#define MAX_PHI_BCSEL_BRANCH_ALU 4u
+
+struct phi_bcsel_branch_ctx {
+   nir_block *branch_blk;
+   nir_block *before_if;
+   nir_instr *ops[MAX_PHI_BCSEL_BRANCH_OPS];
+   unsigned nops;
+   unsigned nalu;
+   bool ok;
+};
+
+static bool
+collect_phi_bcsel_def(nir_def *def, struct phi_bcsel_branch_ctx *ctx);
+
+static bool
+collect_phi_bcsel_src_cb(nir_src *src, void *state)
+{
+   struct phi_bcsel_branch_ctx *ctx = state;
+   if (!collect_phi_bcsel_def(src->ssa, ctx)) {
+      ctx->ok = false;
+      return false;
+   }
+   return true;
+}
+
+static bool
+collect_phi_bcsel_def(nir_def *def, struct phi_bcsel_branch_ctx *ctx)
+{
+   if (!ctx->ok || !def)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (nir_block_dominates(instr->block, ctx->before_if))
+      return true;
+   if (instr->block != ctx->branch_blk) {
+      ctx->ok = false;
+      return false;
+   }
+   for (unsigned i = 0; i < ctx->nops; ++i) {
+      if (ctx->ops[i] == instr)
+         return true;
+   }
+   if (ctx->nops >= MAX_PHI_BCSEL_BRANCH_OPS) {
+      ctx->ok = false;
+      return false;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      if (!is_cheap_live_remat_alu(nir_instr_as_alu(instr)) ||
+          ctx->nalu >= MAX_PHI_BCSEL_BRANCH_ALU) {
+         ctx->ok = false;
+         return false;
+      }
+      ctx->nalu++;
+   } else if (instr->type != nir_instr_type_load_const &&
+              instr->type != nir_instr_type_undef) {
+      ctx->ok = false;
+      return false;
+   }
+   if (!nir_foreach_src(instr, collect_phi_bcsel_src_cb, ctx)) {
+      ctx->ok = false;
+      return false;
+   }
+   /* Check again in case a diamond in branch_blk already appended instr. */
+   for (unsigned i = 0; i < ctx->nops; ++i) {
+      if (ctx->ops[i] == instr)
+         return true;
+   }
+   if (ctx->nops >= MAX_PHI_BCSEL_BRANCH_OPS) {
+      ctx->ok = false;
+      return false;
+   }
+   ctx->ops[ctx->nops++] = instr;
+   return true;
+}
+
+static bool
+phi_bcsel_ops_solely_feed_phi(const struct phi_bcsel_branch_ctx *bctx,
+                              const nir_phi_instr *phi)
+{
+   for (unsigned i = 0; i < bctx->nops; ++i) {
+      nir_def *def = nir_instr_def(bctx->ops[i]);
+      if (!def)
+         continue;
+      nir_foreach_use_including_if(use, def) {
+         if (nir_src_is_if(use))
+            return false;
+         nir_instr *ui = nir_src_use_instr(use);
+         if (ui == &phi->instr)
+            continue;
+         bool internal = false;
+         for (unsigned j = 0; j < bctx->nops; ++j) {
+            if (bctx->ops[j] == ui) {
+               internal = true;
+               break;
+            }
+         }
+         if (!internal)
+            return false;
+      }
+   }
+   return true;
+}
+
+/* Convert pass-through and tiny pure-ALU branch phis of single-block-branch
+ * ifs at loop depth 0 into bcsels in the merge block so downstream
+ * sink_past_loops_in_cf_list() can sink dead-across-region values past later
+ * high-pressure ifs and loops instead of keeping every phi live across them. */
+static bool
+lower_passthrough_if_phis_in_cf_list(nir_function_impl *impl,
+                                     struct exec_list *cf_list)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type != nir_cf_node_if)
+         continue;
+
+      nir_if *nif = nir_cf_node_as_if(node);
+      progress |= lower_passthrough_if_phis_in_cf_list(impl, &nif->then_list);
+      progress |= lower_passthrough_if_phis_in_cf_list(impl, &nif->else_list);
+
+      if (!nif->condition.ssa || nif->condition.ssa->bit_size != 1)
+         continue;
+
+      nir_cf_node *prev = nir_cf_node_prev(node);
+      nir_cf_node *next = nir_cf_node_next(node);
+      if (!prev || prev->type != nir_cf_node_block ||
+          !next || next->type != nir_cf_node_block)
+         continue;
+      nir_block *before_if = nir_cf_node_as_block(prev);
+      nir_block *after_if = nir_cf_node_as_block(next);
+      if (nir_block_is_unreachable(before_if) ||
+          nir_block_is_unreachable(after_if))
+         continue;
+
+      nir_block *then_blk = nir_if_first_then_block(nif);
+      nir_block *else_blk = nir_if_first_else_block(nif);
+      if (then_blk != nir_if_last_then_block(nif) ||
+          else_blk != nir_if_last_else_block(nif) ||
+          nir_block_ends_in_jump(then_blk) ||
+          nir_block_ends_in_jump(else_blk))
+         continue;
+
+      struct util_dynarray phis = UTIL_DYNARRAY_INIT;
+      nir_foreach_phi(phi, after_if)
+         util_dynarray_append(&phis, phi);
+
+      util_dynarray_foreach(&phis, nir_phi_instr *, phip) {
+         nir_phi_instr *phi = *phip;
+         nir_def *then_val = NULL;
+         nir_def *else_val = NULL;
+         unsigned nsrcs = 0;
+         nir_foreach_phi_src(src, phi) {
+            nsrcs++;
+            if (src->pred == then_blk)
+               then_val = src->src.ssa;
+            else if (src->pred == else_blk)
+               else_val = src->src.ssa;
+         }
+         if (nsrcs != 2 || !then_val || !else_val)
+            continue;
+         if (then_val == else_val) {
+            nir_def_rewrite_uses(&phi->def, then_val);
+            nir_instr_remove(&phi->instr);
+            progress = true;
+            continue;
+         }
+
+         struct phi_bcsel_branch_ctx tctx = {
+            .branch_blk = then_blk,
+            .before_if = before_if,
+            .ok = true,
+         };
+         struct phi_bcsel_branch_ctx ectx = {
+            .branch_blk = else_blk,
+            .before_if = before_if,
+            .ok = true,
+         };
+         if (!collect_phi_bcsel_def(then_val, &tctx) ||
+             !collect_phi_bcsel_def(else_val, &ectx) ||
+             tctx.nalu + ectx.nalu > MAX_PHI_BCSEL_BRANCH_ALU)
+            continue;
+         if (!phi_bcsel_ops_solely_feed_phi(&tctx, phi) ||
+             !phi_bcsel_ops_solely_feed_phi(&ectx, phi))
+            continue;
+
+         nir_builder b = nir_builder_at(nir_after_phis(after_if));
+         for (unsigned i = 0; i < tctx.nops; ++i) {
+            nir_instr_move(b.cursor, tctx.ops[i]);
+            b.cursor = nir_after_instr(tctx.ops[i]);
+         }
+         for (unsigned i = 0; i < ectx.nops; ++i) {
+            nir_instr_move(b.cursor, ectx.ops[i]);
+            b.cursor = nir_after_instr(ectx.ops[i]);
+         }
+         nir_def *sel = nir_bcsel(&b, nif->condition.ssa, then_val, else_val);
+         nir_def_rewrite_uses(&phi->def, sel);
+         nir_instr_remove(&phi->instr);
+         progress = true;
+      }
+      util_dynarray_fini(&phis);
+   }
+
    return progress;
 }
 
@@ -5636,13 +5874,24 @@ agx_nir_opt_sink_past_loops_ex(nir_shader *shader,
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble || !cf_list_has_loop(&impl->body)) {
+      if (impl->function->is_preamble ||
+          (!aggressive && !cf_list_has_loop(&impl->body)) ||
+          (aggressive && exec_list_is_singular(&impl->body))) {
          nir_no_progress(impl);
          continue;
       }
 
-      if (aggressive)
+      if (aggressive) {
          progress |= sink_ifs_past_loops(impl, encoding);
+         if (shader->info.stage == MESA_SHADER_VERTEX) {
+            nir_metadata_require(impl, nir_metadata_dominance);
+            if (lower_passthrough_if_phis_in_cf_list(impl, &impl->body)) {
+               nir_progress(true, impl, nir_metadata_control_flow);
+               progress = true;
+               progress |= sink_ifs_past_loops(impl, encoding);
+            }
+         }
+      }
 
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance |
@@ -5719,6 +5968,1657 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
 {
    return agx_nir_opt_sink_past_loops_for_encoding(shader,
                                                    AGX_ISA_ENCODING_AGX3B);
+}
+
+/* Whether post-node code cannot safely hoist across `node`. In addition to
+ * memory/side-effect/barrier blockers (`instr_blocks_tex_sink`), reject any
+ * jump that escapes `node` (including break/continue at `loop_depth == 0`,
+ * targeting an enclosing loop) so hoisted loads/textures cannot speculate
+ * onto lanes that exited before reaching the post-node region. */
+static bool
+cf_node_blocks_hoist(nir_cf_node *node, unsigned loop_depth)
+{
+   if (node->type == nir_cf_node_block) {
+      nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+         if (instr_blocks_tex_sink(instr))
+            return true;
+         if (instr->type == nir_instr_type_jump) {
+            nir_jump_type type = nir_instr_as_jump(instr)->type;
+            if (loop_depth == 0 ||
+                (type != nir_jump_break && type != nir_jump_continue))
+               return true;
+         }
+      }
+      return false;
+   }
+
+   struct exec_list *lists[2] = {0};
+   unsigned child_depth = loop_depth;
+   if (node->type == nir_cf_node_if) {
+      lists[0] = &nir_cf_node_as_if(node)->then_list;
+      lists[1] = &nir_cf_node_as_if(node)->else_list;
+   } else {
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      lists[0] = &loop->body;
+      if (nir_loop_has_continue_construct(loop))
+         lists[1] = &loop->continue_list;
+      child_depth++;
+   }
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!lists[i])
+         continue;
+      foreach_list_typed(nir_cf_node, child, node, lists[i]) {
+         if (cf_node_blocks_hoist(child, child_depth))
+            return true;
+      }
+   }
+   return false;
+}
+
+static unsigned
+block_first_hoist_barrier_index(const nir_block *blk)
+{
+   nir_foreach_instr(instr, blk) {
+      if (instr_blocks_tex_sink(instr) || instr->type == nir_instr_type_jump)
+         return instr->index;
+   }
+   return UINT32_MAX;
+}
+
+static bool
+hoist_before_loop_instr_ok(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_alu:
+      return true;
+   case nir_instr_type_tex: {
+      const nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (tex->is_sparse ||
+          tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
+          tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+         return false;
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+            NIR_INTRINSIC_CAN_ELIMINATE))
+         return false;
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return false;
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_kernel_input:
+      case nir_intrinsic_bindless_image_agx:
+      case nir_intrinsic_bindless_sampler_agx:
+      case nir_intrinsic_as_uniform:
+      case nir_intrinsic_convert_alu_types:
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_frag_coord_z:
+      case nir_intrinsic_load_frag_coord_w:
+      case nir_intrinsic_load_frag_coord_xy:
+      case nir_intrinsic_load_pixel_coord:
+      case nir_intrinsic_load_global_invocation_id:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_load_workgroup_size:
+      case nir_intrinsic_load_sample_id:
+      case nir_intrinsic_load_sample_pos:
+      case nir_intrinsic_load_front_face:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_coefficients_agx:
+         return true;
+      case nir_intrinsic_load_constant_agx:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_ubo:
+         return (nir_intrinsic_infos[intr->intrinsic].flags &
+                 NIR_INTRINSIC_CAN_REORDER) != 0 ||
+                !nir_intrinsic_has_access(intr) ||
+                (nir_intrinsic_access(intr) &
+                 (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE)) != 0;
+      case nir_intrinsic_load_agx:
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_ssbo:
+         return nir_intrinsic_has_access(intr) &&
+                (nir_intrinsic_access(intr) &
+                 (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE)) != 0;
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+hoist_before_loop_cf_list_ok(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_phi)
+               continue;
+            if (!hoist_before_loop_instr_ok(instr))
+               return false;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!hoist_before_loop_cf_list_ok(&nif->then_list) ||
+             !hoist_before_loop_cf_list_ok(&nif->else_list))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+has_hoist_candidate_in_cf_list(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block)
+         continue;
+
+      bool is_target = node->type == nir_cf_node_loop;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const bool has_loop = cf_list_has_loop(&nif->then_list) ||
+                               cf_list_has_loop(&nif->else_list);
+         if (has_loop) {
+            is_target = true;
+            if (has_hoist_candidate_in_cf_list(&nif->then_list) ||
+                has_hoist_candidate_in_cf_list(&nif->else_list))
+               return true;
+         }
+      }
+
+      if (!is_target)
+         continue;
+
+      nir_block *after = nir_cf_node_as_block(nir_cf_node_next(node));
+      if (after->predecessors.size == 0 || cf_node_blocks_hoist(node, 0))
+         continue;
+
+      unsigned fadd_cnt = 0;
+      nir_foreach_instr(instr, after) {
+         if (instr->type == nir_instr_type_tex)
+            return true;
+         if (instr->type == nir_instr_type_alu) {
+            nir_op op = nir_instr_as_alu(instr)->op;
+            if ((op == nir_op_fadd || op == nir_op_ffma) && ++fadd_cnt >= 3)
+               return true;
+         }
+      }
+
+      if (!cf_node_blocks_hoist(&after->cf_node, 0)) {
+         for (nir_cf_node *next = nir_cf_node_next(&after->cf_node); next;
+              next = nir_cf_node_next(next)) {
+            if (next->type == nir_cf_node_if)
+               return true;
+            if (cf_node_blocks_hoist(next, 0))
+               break;
+         }
+      }
+   }
+   return false;
+}
+
+bool
+agx_nir_has_hoist_before_loops_candidate(nir_shader *shader)
+{
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble || !cf_list_has_loop(&impl->body))
+         continue;
+      if (has_hoist_candidate_in_cf_list(&impl->body))
+         return true;
+   }
+   return false;
+}
+
+/* Trace backward along a single-use non-exact fadd/ffma chain inside
+ * [min_blk_idx, max_blk_idx] to check if `val` equals `init + delta` where
+ * `init` is read via exactly one addend source `*out_init_src` (and no other
+ * operand in the chain uses `init`). */
+static bool
+trace_additive_passthrough_chain(nir_def *val, nir_def *init,
+                                 unsigned min_blk_idx, unsigned max_blk_idx,
+                                 nir_src **out_init_src)
+{
+   nir_def *cur = val;
+   for (unsigned depth = 0; depth < 16; ++depth) {
+      if (cur == init)
+         return false; /* caller handles length-0 directly */
+      nir_instr *instr = nir_def_instr(cur);
+      if (instr->type != nir_instr_type_alu ||
+          instr->block->index < min_blk_idx ||
+          instr->block->index > max_blk_idx)
+         return false;
+      if (!list_is_singular(&cur->uses))
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != init->bit_size ||
+          !alu_allows_fma_reassoc(alu))
+         return false;
+
+      if (alu->op == nir_op_ffma) {
+         if (alu->src[0].src.ssa == init || alu->src[1].src.ssa == init ||
+             alu->src[2].swizzle[0] != 0)
+            return false;
+         if (alu->src[2].src.ssa == init) {
+            *out_init_src = &alu->src[2].src;
+            return true;
+         }
+         cur = alu->src[2].src.ssa;
+      } else if (alu->op == nir_op_fadd) {
+         if (alu->src[0].src.ssa == init && alu->src[1].src.ssa != init &&
+             alu->src[0].swizzle[0] == 0) {
+            *out_init_src = &alu->src[0].src;
+            return true;
+         }
+         if (alu->src[1].src.ssa == init && alu->src[0].src.ssa != init &&
+             alu->src[1].swizzle[0] == 0) {
+            *out_init_src = &alu->src[1].src;
+            return true;
+         }
+         /* Follow whichever operand lives inside the region. */
+         bool s0_in = nir_def_block(alu->src[0].src.ssa)->index >= min_blk_idx &&
+                      nir_def_block(alu->src[0].src.ssa)->index <= max_blk_idx;
+         bool s1_in = nir_def_block(alu->src[1].src.ssa)->index >= min_blk_idx &&
+                      nir_def_block(alu->src[1].src.ssa)->index <= max_blk_idx;
+         if (s0_in && !s1_in && alu->src[0].swizzle[0] == 0)
+            cur = alu->src[0].src.ssa;
+         else if (s1_in && !s0_in && alu->src[1].swizzle[0] == 0)
+            cur = alu->src[1].src.ssa;
+         else
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return false;
+}
+
+#define MAX_HOIST_PASSTHROUGHS 16
+
+struct hoist_passthrough {
+   nir_def *init;
+   nir_def *out;
+   nir_src *chain_init_src;
+   nir_src *phi_init_src;
+};
+
+static unsigned
+find_node_additive_passthroughs(nir_shader *shader, nir_cf_node *node,
+                                nir_block *before_node, nir_block *after_node,
+                                struct hoist_passthrough *pts)
+{
+   if (node->type != nir_cf_node_if)
+      return 0;
+
+   const unsigned first_in = before_node->index + 1;
+   const unsigned last_in = after_node->index - 1;
+   unsigned count = 0;
+
+   nir_foreach_phi(phi, after_node) {
+      if (count >= MAX_HOIST_PASSTHROUGHS)
+         break;
+      if (phi->def.num_components != 1 ||
+          !fma_reassoc_allowed_for_shader(shader, phi->def.bit_size))
+         continue;
+      if (exec_list_length(&phi->srcs) != 2)
+         continue;
+
+      nir_phi_src *ps0 = exec_node_data(nir_phi_src, exec_list_get_head(&phi->srcs), node);
+      nir_phi_src *ps1 = exec_node_data(nir_phi_src, exec_node_get_next(&ps0->node), node);
+
+      nir_phi_src *init_ps = NULL;
+      nir_phi_src *chain_ps = NULL;
+      if (nir_block_dominates(nir_def_block(ps0->src.ssa), before_node) &&
+          !nir_block_dominates(nir_def_block(ps1->src.ssa), before_node)) {
+         init_ps = ps0;
+         chain_ps = ps1;
+      } else if (nir_block_dominates(nir_def_block(ps1->src.ssa), before_node) &&
+                 !nir_block_dominates(nir_def_block(ps0->src.ssa), before_node)) {
+         init_ps = ps1;
+         chain_ps = ps0;
+      } else {
+         continue;
+      }
+
+      nir_def *init = init_ps->src.ssa;
+      if (init->num_components != 1 || init->bit_size != phi->def.bit_size)
+         continue;
+
+      /* Require distinct init defs across channels. */
+      bool dup = false;
+      for (unsigned i = 0; i < count; ++i) {
+         if (pts[i].init == init) {
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
+         continue;
+
+      nir_src *chain_init_src = NULL;
+      if (!trace_additive_passthrough_chain(chain_ps->src.ssa, init,
+                                            first_in, last_in,
+                                            &chain_init_src))
+         continue;
+
+      /* Verify `init` has no other uses inside `node` or `after_node`'s phis. */
+      bool clean = true;
+      nir_foreach_use_including_if(use, init) {
+         if (use == chain_init_src || use == &init_ps->src)
+            continue;
+         nir_block *ub = src_use_block_for_dom(use);
+         if (ub->index >= first_in && ub->index <= last_in) {
+            clean = false;
+            break;
+         }
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use)->type == nir_instr_type_phi &&
+             nir_src_use_instr(use)->block == after_node) {
+            clean = false;
+            break;
+         }
+      }
+      if (!clean)
+         continue;
+
+      pts[count++] = (struct hoist_passthrough){
+         .init = init,
+         .out = &phi->def,
+         .chain_init_src = chain_init_src,
+         .phi_init_src = &init_ps->src,
+      };
+   }
+
+   return count;
+}
+
+#define MAX_HOIST_DEP_IFS 8
+
+struct hoist_if_span {
+   nir_if *nif;
+   unsigned first;
+   unsigned last;
+};
+
+struct hoist_cone_ctx {
+   nir_block *before_node;
+   nir_block *min_blk;
+   nir_block *max_blk;
+   nir_cf_node *parent_cf;
+   struct set *moved;
+   struct util_dynarray slice;
+   struct set *ext_inputs;
+   const struct hoist_passthrough *pts;
+   unsigned n_pts;
+   bool allow_pt_mask[MAX_HOIST_PASSTHROUGHS];
+   bool allow_dep_ifs;
+   struct hoist_if_span dep_ifs[MAX_HOIST_DEP_IFS];
+   unsigned n_dep_ifs;
+   bool ok;
+};
+
+static bool
+hoist_cone_add_src(nir_src *src, void *data)
+{
+   struct hoist_cone_ctx *ctx = data;
+   nir_def *d = src->ssa;
+
+   if (_mesa_set_search(ctx->moved, d))
+      return true;
+
+   for (unsigned i = 0; i < ctx->n_pts; ++i) {
+      if (ctx->allow_pt_mask[i] && d == ctx->pts[i].out)
+         return true;
+   }
+
+   nir_instr *pi = nir_def_instr(d);
+   if (nir_block_dominates(pi->block, ctx->before_node)) {
+      _mesa_set_add(ctx->ext_inputs, d);
+      return true;
+   }
+
+   if (pi->block->index < ctx->min_blk->index ||
+       pi->block->index > ctx->max_blk->index ||
+       pi->block->cf_node.parent != ctx->parent_cf) {
+      ctx->ok = false;
+      return false;
+   }
+
+   /* Allow pulling a pure prerequisite sibling nir_if in (node .. nif) when
+    * our slice consumes one of its join phis. */
+   if (pi->type == nir_instr_type_phi && ctx->allow_dep_ifs &&
+       pi->block->index > ctx->min_blk->index) {
+      nir_cf_node *prev = nir_cf_node_prev(&pi->block->cf_node);
+      if (prev && prev->type == nir_cf_node_if &&
+          ctx->n_dep_ifs < MAX_HOIST_DEP_IFS) {
+         nir_if *dep_if = nir_cf_node_as_if(prev);
+         if (!nir_block_is_unreachable(pi->block) &&
+             hoist_before_loop_cf_list_ok(&dep_if->then_list) &&
+             hoist_before_loop_cf_list_ok(&dep_if->else_list)) {
+            const unsigned first = nir_if_first_then_block(dep_if)->index;
+            const unsigned last = pi->block->index - 1;
+            ctx->dep_ifs[ctx->n_dep_ifs++] = (struct hoist_if_span){
+               .nif = dep_if,
+               .first = first,
+               .last = last,
+            };
+            for (nir_block *b = nir_if_first_then_block(dep_if); b != pi->block;
+                 b = nir_block_cf_tree_next(b)) {
+               nir_foreach_instr(instr, b) {
+                  nir_def *bd = nir_instr_def(instr);
+                  if (bd)
+                     _mesa_set_add(ctx->moved, bd);
+               }
+            }
+            nir_foreach_phi(phi, pi->block)
+               _mesa_set_add(ctx->moved, &phi->def);
+            return true;
+         }
+      }
+      ctx->ok = false;
+      return false;
+   }
+
+   if (!hoist_before_loop_instr_ok(pi)) {
+      ctx->ok = false;
+      return false;
+   }
+
+   _mesa_set_add(ctx->moved, d);
+   util_dynarray_append(&ctx->slice, pi);
+   return true;
+}
+
+static bool
+hoist_use_in_if_spans(nir_src *use, const struct hoist_if_span *spans,
+                      unsigned n_spans)
+{
+   if (n_spans == 0)
+      return false;
+   if (nir_src_is_if(use)) {
+      nir_if *uif = nir_src_use_if(use);
+      nir_block *ub = nir_src_get_block(use);
+      for (unsigned i = 0; i < n_spans; ++i) {
+         if (uif == spans[i].nif ||
+             (ub->index >= spans[i].first && ub->index <= spans[i].last))
+            return true;
+      }
+      return false;
+   }
+   nir_block *ub = nir_src_use_instr(use)->block;
+   for (unsigned i = 0; i < n_spans; ++i) {
+      if (ub->index >= spans[i].first && ub->index <= spans[i].last)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hoist_ext_input_is_killed(nir_def *x, nir_block *before_node,
+                          const struct set *moved,
+                          const struct hoist_if_span *spans, unsigned n_spans)
+{
+   nir_foreach_use_including_if(use, x) {
+      if (hoist_use_in_if_spans(use, spans, n_spans))
+         continue;
+      if (nir_src_is_if(use)) {
+         nir_block *ub = nir_src_get_block(use);
+         if (ub->index > before_node->index)
+            return false;
+         continue;
+      }
+
+      nir_instr *u = nir_src_use_instr(use);
+      nir_def *ud = nir_instr_def(u);
+      if (ud && _mesa_set_search(moved, ud))
+         continue;
+      nir_block *ub = src_use_block_for_dom(use);
+      if (ub->index > before_node->index)
+         return false;
+   }
+   return true;
+}
+
+static bool
+hoist_pt_init_is_replaced(const struct hoist_passthrough *pt,
+                          nir_block *before_node, const struct set *moved,
+                          const struct hoist_if_span *spans, unsigned n_spans)
+{
+   nir_foreach_use_including_if(use, pt->init) {
+      if (use == pt->chain_init_src || use == pt->phi_init_src)
+         continue;
+      if (hoist_use_in_if_spans(use, spans, n_spans))
+         continue;
+      if (nir_src_is_if(use)) {
+         if (nir_src_get_block(use)->index > before_node->index)
+            return false;
+         continue;
+      }
+      nir_instr *u = nir_src_use_instr(use);
+      nir_def *ud = nir_instr_def(u);
+      if (ud && _mesa_set_search(moved, ud))
+         continue;
+      if (src_use_block_for_dom(use)->index > before_node->index)
+         return false;
+   }
+   return true;
+}
+
+static bool
+hoist_def_used_outside(nir_def *d, const struct set *moved,
+                       const struct hoist_if_span *spans, unsigned n_spans)
+{
+   nir_foreach_use_including_if(use, d) {
+      if (hoist_use_in_if_spans(use, spans, n_spans))
+         continue;
+      if (nir_src_is_if(use))
+         return true;
+      nir_instr *u = nir_src_use_instr(use);
+      nir_def *ud = nir_instr_def(u);
+      if (ud && _mesa_set_search(moved, ud))
+         continue;
+      return true;
+   }
+   return false;
+}
+
+static int
+cmp_hoist_if_span(const void *a, const void *b)
+{
+   const struct hoist_if_span *sa = a;
+   const struct hoist_if_span *sb = b;
+   return (sa->first > sb->first) - (sa->first < sb->first);
+}
+
+/* Step 5A: Hoist post-node straight-line additive passthrough cones (such as
+ * Diffuse IBL or Emissive in `after_node`) before `node` by commuting them
+ * with `node`'s additive passthrough channels. */
+static unsigned
+hoist_passthrough_block_before_node(nir_shader *shader, nir_cf_node *node,
+                                    nir_block *before_node,
+                                    nir_block *after_node,
+                                    const struct hoist_passthrough *pts,
+                                    unsigned n_pts)
+{
+   if (n_pts == 0)
+      return 0;
+
+   nir_def *end_def[MAX_HOIST_PASSTHROUGHS] = {0};
+   nir_src *out_read_src[MAX_HOIST_PASSTHROUGHS] = {0};
+   unsigned matched = 0;
+
+   for (unsigned k = 0; k < n_pts; ++k) {
+      nir_def *out = pts[k].out;
+      if (!list_is_singular(&out->uses))
+         continue;
+
+      nir_src *use = list_first_entry(&out->uses, nir_src, use_link);
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->block != after_node || ui->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(ui);
+      if (alu->def.num_components != 1 || alu->def.bit_size != out->bit_size ||
+          !alu_allows_fma_reassoc(alu) ||
+          (alu->op != nir_op_fadd && alu->op != nir_op_ffma))
+         continue;
+      if (alu->op == nir_op_ffma &&
+          (use != &alu->src[2].src || alu->src[2].swizzle[0] != 0 ||
+           alu->src[0].src.ssa == out || alu->src[1].src.ssa == out))
+         continue;
+      if (alu->op == nir_op_fadd &&
+          ((use == &alu->src[0].src &&
+            (alu->src[0].swizzle[0] != 0 || alu->src[1].src.ssa == out)) ||
+           (use == &alu->src[1].src &&
+            (alu->src[1].swizzle[0] != 0 || alu->src[0].src.ssa == out))))
+         continue;
+
+      nir_def *cur = &alu->def;
+      out_read_src[k] = use;
+
+      /* Advance along any further single-use fadd/ffma steps in after_node
+       * whose other operands don't depend on `node`. */
+      for (unsigned step = 0; step < 8; ++step) {
+         if (!list_is_singular(&cur->uses))
+            break;
+         nir_src *nu = list_first_entry(&cur->uses, nir_src, use_link);
+         if (nir_src_is_if(nu))
+            break;
+         nir_instr *ni = nir_src_use_instr(nu);
+         if (ni->block != after_node || ni->type != nir_instr_type_alu)
+            break;
+         nir_alu_instr *nalu = nir_instr_as_alu(ni);
+         if (nalu->def.num_components != 1 ||
+             nalu->def.bit_size != cur->bit_size ||
+             !alu_allows_fma_reassoc(nalu))
+            break;
+         if (nalu->op == nir_op_ffma && nu == &nalu->src[2].src &&
+             nalu->src[2].swizzle[0] == 0 &&
+             nalu->src[0].src.ssa != cur && nalu->src[1].src.ssa != cur) {
+            cur = &nalu->def;
+         } else if (nalu->op == nir_op_fadd &&
+                    ((nu == &nalu->src[0].src && nalu->src[0].swizzle[0] == 0 &&
+                      nalu->src[1].src.ssa != cur) ||
+                     (nu == &nalu->src[1].src && nalu->src[1].swizzle[0] == 0 &&
+                      nalu->src[0].src.ssa != cur))) {
+            cur = &nalu->def;
+         } else {
+            break;
+         }
+      }
+
+      end_def[k] = cur;
+      matched++;
+   }
+
+   /* Reject any passthrough channels whose additive chains merge into the same
+    * end_def (e.g., fadd(pts[0].out, pts[1].out)); commuting both through
+    * separate channels would duplicate the instruction and corrupt uses. */
+   for (unsigned k = 0; k < n_pts; ++k) {
+      if (!end_def[k])
+         continue;
+      bool collide = false;
+      for (unsigned j = k + 1; j < n_pts; ++j) {
+         if (end_def[j] == end_def[k]) {
+            end_def[j] = NULL;
+            out_read_src[j] = NULL;
+            matched--;
+            collide = true;
+         }
+      }
+      if (collide) {
+         end_def[k] = NULL;
+         out_read_src[k] = NULL;
+         matched--;
+      }
+   }
+
+   if (matched == 0)
+      return 0;
+
+   struct hoist_cone_ctx ctx = {
+      .before_node = before_node,
+      .min_blk = after_node,
+      .max_blk = after_node,
+      .parent_cf = node->parent,
+      .moved = _mesa_pointer_set_create(NULL),
+      .slice = UTIL_DYNARRAY_INIT,
+      .ext_inputs = _mesa_pointer_set_create(NULL),
+      .pts = pts,
+      .n_pts = n_pts,
+      .ok = true,
+   };
+
+   for (unsigned k = 0; k < n_pts; ++k) {
+      if (!end_def[k])
+         continue;
+      ctx.allow_pt_mask[k] = true;
+      _mesa_set_add(ctx.moved, end_def[k]);
+      util_dynarray_append(&ctx.slice, nir_def_instr(end_def[k]));
+   }
+
+   for (unsigned qi = 0;
+        qi < util_dynarray_num_elements(&ctx.slice, nir_instr *) && ctx.ok;
+        ++qi) {
+      nir_instr *ci = *util_dynarray_element(&ctx.slice, nir_instr *, qi);
+      nir_foreach_src(ci, hoist_cone_add_src, &ctx);
+   }
+
+   unsigned net_saved = 0;
+   if (ctx.ok) {
+      const unsigned barrier_idx = block_first_hoist_barrier_index(after_node);
+      util_dynarray_foreach(&ctx.slice, nir_instr *, ip) {
+         if ((*ip)->index >= barrier_idx) {
+            ctx.ok = false;
+            break;
+         }
+      }
+
+      /* Verify no moved instruction reads pts[k].out anywhere except
+       * out_read_src[k], and no moved instruction consumes any end_def[k]. */
+      for (unsigned k = 0; k < n_pts && ctx.ok; ++k) {
+         if (!end_def[k])
+            continue;
+         if (!list_is_singular(&pts[k].out->uses))
+            ctx.ok = false;
+         nir_foreach_use_including_if(u, end_def[k]) {
+            if (!nir_src_is_if(u)) {
+               nir_def *ud = nir_instr_def(nir_src_use_instr(u));
+               if (ud && _mesa_set_search(ctx.moved, ud)) {
+                  ctx.ok = false;
+                  break;
+               }
+            }
+         }
+      }
+
+      unsigned killed = 0;
+      unsigned added = 0;
+      if (ctx.ok) {
+         set_foreach(ctx.ext_inputs, he) {
+            nir_def *x = (nir_def *)he->key;
+            unsigned h = region_def_halves(x);
+            if (h && hoist_ext_input_is_killed(x, before_node, ctx.moved,
+                                               NULL, 0))
+               killed += h;
+         }
+
+         util_dynarray_foreach(&ctx.slice, nir_instr *, ip) {
+            nir_def *d = nir_instr_def(*ip);
+            if (!d)
+               continue;
+            bool is_pt_end = false;
+            for (unsigned k = 0; k < n_pts; ++k) {
+               if (end_def[k] == d) {
+                  is_pt_end = true;
+                  unsigned dh = region_def_halves(d);
+                  unsigned ih =
+                     hoist_pt_init_is_replaced(&pts[k], before_node, ctx.moved,
+                                               NULL, 0)
+                        ? region_def_halves(pts[k].init)
+                        : 0;
+                  if (dh > ih)
+                     added += dh - ih;
+                  break;
+               }
+            }
+            if (!is_pt_end &&
+                hoist_def_used_outside(d, ctx.moved, NULL, 0))
+               added += region_def_halves(d);
+         }
+      }
+
+      if (ctx.ok && killed > added) {
+         qsort(util_dynarray_begin(&ctx.slice),
+               util_dynarray_num_elements(&ctx.slice, nir_instr *),
+               sizeof(nir_instr *), cmp_instr_position);
+
+         util_dynarray_foreach(&ctx.slice, nir_instr *, ip) {
+            nir_instr_move(nir_after_block_before_jump(before_node), *ip);
+         }
+
+         for (unsigned k = 0; k < n_pts; ++k) {
+            if (!end_def[k])
+               continue;
+            nir_src_rewrite(out_read_src[k], pts[k].init);
+            nir_def_rewrite_uses(end_def[k], pts[k].out);
+            nir_src_rewrite(pts[k].chain_init_src, end_def[k]);
+            nir_src_rewrite(pts[k].phi_init_src, end_def[k]);
+         }
+         net_saved = killed - added;
+      }
+   }
+
+   util_dynarray_fini(&ctx.slice);
+   _mesa_set_destroy(ctx.moved, NULL);
+   _mesa_set_destroy(ctx.ext_inputs, NULL);
+   return net_saved;
+}
+
+/* Step 5B: Hoist a post-node `nir_if` (either strictly independent of `node`,
+ * or commuting via `node`'s additive passthrough channels) plus its producer
+ * slice before `node` when doing so kills strictly more live-through halves
+ * than it adds. */
+static unsigned
+hoist_if_before_node(nir_shader *shader, nir_cf_node *node, nir_if *nif,
+                     nir_block *before_node, nir_block *after_node,
+                     const struct hoist_passthrough *pts, unsigned n_pts)
+{
+   nir_block *before_if = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   nir_block *after_if = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   if (nir_block_is_unreachable(after_if) ||
+       !hoist_before_loop_cf_list_ok(&nif->then_list) ||
+       !hoist_before_loop_cf_list_ok(&nif->else_list))
+      return 0;
+
+   const unsigned nif_first = nir_if_first_then_block(nif)->index;
+   const unsigned nif_last = after_if->index - 1;
+
+   /* Match any join phis of `nif` that are additive passthroughs of `pts[k].out`. */
+   nir_phi_instr *pt_phi[MAX_HOIST_PASSTHROUGHS] = {0};
+   nir_src *pt_if_chain_src[MAX_HOIST_PASSTHROUGHS] = {0};
+   nir_src *pt_if_phi_src[MAX_HOIST_PASSTHROUGHS] = {0};
+
+   if (n_pts > 0) {
+      nir_foreach_phi(phi, after_if) {
+         if (phi->def.num_components != 1 ||
+             !fma_reassoc_allowed_for_shader(shader, phi->def.bit_size) ||
+             exec_list_length(&phi->srcs) != 2)
+            continue;
+
+         nir_phi_src *ps0 =
+            exec_node_data(nir_phi_src, exec_list_get_head(&phi->srcs), node);
+         nir_phi_src *ps1 =
+            exec_node_data(nir_phi_src, exec_node_get_next(&ps0->node), node);
+
+         for (unsigned k = 0; k < n_pts; ++k) {
+            if (pt_phi[k])
+               continue;
+            nir_def *out = pts[k].out;
+            nir_phi_src *pass_ps = NULL, *chain_ps = NULL;
+            if (ps0->src.ssa == out && ps1->src.ssa != out) {
+               pass_ps = ps0;
+               chain_ps = ps1;
+            } else if (ps1->src.ssa == out && ps0->src.ssa != out) {
+               pass_ps = ps1;
+               chain_ps = ps0;
+            } else {
+               continue;
+            }
+
+            nir_src *if_chain_src = NULL;
+            if (!trace_additive_passthrough_chain(chain_ps->src.ssa, out,
+                                                  nif_first, nif_last,
+                                                  &if_chain_src))
+               continue;
+
+            /* `out` must have no uses other than `if_chain_src` and `pass_ps`. */
+            bool only_here = true;
+            nir_foreach_use_including_if(u, out) {
+               if (u != if_chain_src && u != &pass_ps->src) {
+                  only_here = false;
+                  break;
+               }
+            }
+            if (!only_here)
+               continue;
+
+            pt_phi[k] = phi;
+            pt_if_chain_src[k] = if_chain_src;
+            pt_if_phi_src[k] = &pass_ps->src;
+            break;
+         }
+      }
+   }
+
+   struct hoist_cone_ctx ctx = {
+      .before_node = before_node,
+      .min_blk = after_node,
+      .max_blk = before_if,
+      .parent_cf = node->parent,
+      .moved = _mesa_pointer_set_create(NULL),
+      .slice = UTIL_DYNARRAY_INIT,
+      .ext_inputs = _mesa_pointer_set_create(NULL),
+      .pts = pts,
+      .n_pts = n_pts,
+      .allow_dep_ifs = true,
+      .ok = true,
+   };
+
+   for (unsigned k = 0; k < n_pts; ++k) {
+      if (pt_phi[k])
+         ctx.allow_pt_mask[k] = true;
+   }
+
+   /* Mark all defs inside `nif` and `after_if`'s phis as moved. */
+   for (nir_block *b = nir_if_first_then_block(nif); b != after_if;
+        b = nir_block_cf_tree_next(b)) {
+      nir_foreach_instr(instr, b) {
+         nir_def *d = nir_instr_def(instr);
+         if (d)
+            _mesa_set_add(ctx.moved, d);
+      }
+   }
+   nir_foreach_phi(phi, after_if)
+      _mesa_set_add(ctx.moved, &phi->def);
+
+   /* Seed producer slice from `nif` condition, body instructions, and phis. */
+   hoist_cone_add_src(&nif->condition, &ctx);
+   for (nir_block *b = nir_if_first_then_block(nif); b != after_if && ctx.ok;
+        b = nir_block_cf_tree_next(b)) {
+      nir_foreach_instr(instr, b) {
+         if (!nir_foreach_src(instr, hoist_cone_add_src, &ctx))
+            break;
+      }
+      nir_if *inner = nir_block_get_following_if(b);
+      if (inner && ctx.ok)
+         hoist_cone_add_src(&inner->condition, &ctx);
+   }
+   nir_foreach_phi(phi, after_if) {
+      if (!ctx.ok)
+         break;
+      nir_foreach_src(&phi->instr, hoist_cone_add_src, &ctx);
+   }
+
+   /* Transitively pull producers (instructions and pure sibling nir_ifs) in
+    * [after_node .. before_if]. */
+   unsigned qi = 0;
+   unsigned di = 0;
+   while (ctx.ok &&
+          (qi < util_dynarray_num_elements(&ctx.slice, nir_instr *) ||
+           di < ctx.n_dep_ifs)) {
+      while (ctx.ok &&
+             qi < util_dynarray_num_elements(&ctx.slice, nir_instr *)) {
+         nir_instr *ci = *util_dynarray_element(&ctx.slice, nir_instr *, qi++);
+         nir_foreach_src(ci, hoist_cone_add_src, &ctx);
+      }
+      while (ctx.ok && di < ctx.n_dep_ifs) {
+         nir_if *dep_if = ctx.dep_ifs[di++].nif;
+         nir_block *dep_after =
+            nir_cf_node_as_block(nir_cf_node_next(&dep_if->cf_node));
+         hoist_cone_add_src(&dep_if->condition, &ctx);
+         for (nir_block *b = nir_if_first_then_block(dep_if);
+              b != dep_after && ctx.ok; b = nir_block_cf_tree_next(b)) {
+            nir_foreach_instr(instr, b) {
+               if (!nir_foreach_src(instr, hoist_cone_add_src, &ctx))
+                  break;
+            }
+            nir_if *inner = nir_block_get_following_if(b);
+            if (inner && ctx.ok)
+               hoist_cone_add_src(&inner->condition, &ctx);
+         }
+         nir_foreach_phi(phi, dep_after) {
+            if (!ctx.ok)
+               break;
+            nir_foreach_src(&phi->instr, hoist_cone_add_src, &ctx);
+         }
+      }
+   }
+
+   unsigned net_saved = 0;
+   if (ctx.ok) {
+      struct hoist_if_span all_spans[MAX_HOIST_DEP_IFS + 1];
+      unsigned n_spans = 0;
+      for (unsigned i = 0; i < ctx.n_dep_ifs; ++i)
+         all_spans[n_spans++] = ctx.dep_ifs[i];
+      all_spans[n_spans++] = (struct hoist_if_span){
+         .nif = nif,
+         .first = nif_first,
+         .last = nif_last,
+      };
+
+      unsigned killed = 0;
+      set_foreach(ctx.ext_inputs, he) {
+         nir_def *x = (nir_def *)he->key;
+         unsigned h = region_def_halves(x);
+         if (h && hoist_ext_input_is_killed(x, before_node, ctx.moved,
+                                            all_spans, n_spans))
+            killed += h;
+      }
+
+      unsigned added = 0;
+      util_dynarray_foreach(&ctx.slice, nir_instr *, ip) {
+         nir_def *d = nir_instr_def(*ip);
+         if (d && hoist_def_used_outside(d, ctx.moved, all_spans, n_spans))
+            added += region_def_halves(d);
+      }
+      for (unsigned i = 0; i < ctx.n_dep_ifs; ++i) {
+         nir_block *dep_after =
+            nir_cf_node_as_block(nir_cf_node_next(&ctx.dep_ifs[i].nif->cf_node));
+         nir_foreach_phi(phi, dep_after) {
+            if (hoist_def_used_outside(&phi->def, ctx.moved, all_spans, n_spans))
+               added += region_def_halves(&phi->def);
+         }
+      }
+      nir_foreach_phi(phi, after_if) {
+         bool is_pt = false;
+         for (unsigned k = 0; k < n_pts; ++k) {
+            if (pt_phi[k] == phi) {
+               is_pt = true;
+               unsigned dh = region_def_halves(&phi->def);
+               unsigned ih =
+                  hoist_pt_init_is_replaced(&pts[k], before_node, ctx.moved,
+                                            all_spans, n_spans)
+                     ? region_def_halves(pts[k].init)
+                     : 0;
+               if (dh > ih)
+                  added += dh - ih;
+               break;
+            }
+         }
+         if (!is_pt &&
+             hoist_def_used_outside(&phi->def, ctx.moved, all_spans, n_spans))
+            added += region_def_halves(&phi->def);
+      }
+
+      if (killed > added) {
+         qsort(util_dynarray_begin(&ctx.slice),
+               util_dynarray_num_elements(&ctx.slice, nir_instr *),
+               sizeof(nir_instr *), cmp_instr_position);
+         if (ctx.n_dep_ifs > 1)
+            qsort(ctx.dep_ifs, ctx.n_dep_ifs, sizeof(ctx.dep_ifs[0]),
+                  cmp_hoist_if_span);
+
+         /* Snapshot pre-move block indices before nir_cf_extract merges blocks. */
+         const unsigned n_slice =
+            util_dynarray_num_elements(&ctx.slice, nir_instr *);
+         unsigned *slice_blk =
+            n_slice ? malloc(n_slice * sizeof(*slice_blk)) : NULL;
+         for (unsigned si = 0; si < n_slice; ++si) {
+            nir_instr *ci = *util_dynarray_element(&ctx.slice, nir_instr *, si);
+            slice_blk[si] = ci->block->index;
+         }
+
+         nir_block *ins_blk = before_node;
+         unsigned si = 0;
+         for (unsigned j = 0; j < ctx.n_dep_ifs; ++j) {
+            while (si < n_slice && slice_blk[si] < ctx.dep_ifs[j].first) {
+               nir_instr *ci =
+                  *util_dynarray_element(&ctx.slice, nir_instr *, si++);
+               nir_instr_move(nir_after_block_before_jump(ins_blk), ci);
+            }
+            nir_if *dep_if = ctx.dep_ifs[j].nif;
+            nir_block *dep_after =
+               nir_cf_node_as_block(nir_cf_node_next(&dep_if->cf_node));
+            nir_cf_list dep_list;
+            nir_cf_extract(&dep_list, nir_before_cf_node(&dep_if->cf_node),
+                           nir_after_phis(dep_after));
+            nir_cf_reinsert(&dep_list, nir_after_block_before_jump(ins_blk));
+            ins_blk = nir_cf_node_as_block(nir_cf_node_next(&dep_if->cf_node));
+         }
+         while (si < n_slice) {
+            nir_instr *ci =
+               *util_dynarray_element(&ctx.slice, nir_instr *, si++);
+            nir_instr_move(nir_after_block_before_jump(ins_blk), ci);
+         }
+         free(slice_blk);
+
+         after_if = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+         nir_cf_list list;
+         nir_cf_extract(&list, nir_before_cf_node(&nif->cf_node),
+                        nir_after_phis(after_if));
+         nir_cf_reinsert(&list, nir_after_block_before_jump(ins_blk));
+
+         for (unsigned k = 0; k < n_pts; ++k) {
+            if (!pt_phi[k])
+               continue;
+            nir_src_rewrite(pt_if_chain_src[k], pts[k].init);
+            nir_src_rewrite(pt_if_phi_src[k], pts[k].init);
+            nir_def_rewrite_uses(&pt_phi[k]->def, pts[k].out);
+            nir_src_rewrite(pts[k].chain_init_src, &pt_phi[k]->def);
+            nir_src_rewrite(pts[k].phi_init_src, &pt_phi[k]->def);
+         }
+         net_saved = killed - added;
+      }
+   }
+
+   util_dynarray_fini(&ctx.slice);
+   _mesa_set_destroy(ctx.moved, NULL);
+   _mesa_set_destroy(ctx.ext_inputs, NULL);
+   return net_saved;
+}
+
+/* Step 5C: Split non-exact fadd/ffma reduction chains in `after_node` into
+ * pre-node additive sub-sums hoisted to `before_node` + post-node remainder,
+ * when hoisting all independent pre-node terms kills strictly more halves
+ * than the hoisted sub-sum outputs keep live across `node`. */
+struct hoist_add_term {
+   bool is_mul;
+   nir_def *a;
+   unsigned swiz_a;
+   nir_def *b;
+   unsigned swiz_b;
+   bool indep;
+};
+
+#define MAX_ADD_TERMS 64
+#define MAX_ADD_ROOTS 16
+
+static bool
+collect_add_terms_rec(nir_def *def, unsigned swiz, nir_block *after_node,
+                      unsigned bit_size, bool is_root,
+                      struct hoist_add_term *terms, unsigned *n_terms)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->block == after_node && instr->type == nir_instr_type_alu &&
+       (is_root || list_is_singular(&def->uses))) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components == 1 && alu->def.bit_size == bit_size &&
+          alu_allows_fma_reassoc(alu)) {
+         if (alu->op == nir_op_fadd) {
+            return collect_add_terms_rec(alu->src[0].src.ssa,
+                                         alu->src[0].swizzle[0], after_node,
+                                         bit_size, false, terms, n_terms) &&
+                   collect_add_terms_rec(alu->src[1].src.ssa,
+                                         alu->src[1].swizzle[0], after_node,
+                                         bit_size, false, terms, n_terms);
+         }
+         if (alu->op == nir_op_ffma) {
+            if (*n_terms >= MAX_ADD_TERMS)
+               return false;
+            terms[(*n_terms)++] = (struct hoist_add_term){
+               .is_mul = true,
+               .a = alu->src[0].src.ssa,
+               .swiz_a = alu->src[0].swizzle[0],
+               .b = alu->src[1].src.ssa,
+               .swiz_b = alu->src[1].swizzle[0],
+            };
+            return collect_add_terms_rec(alu->src[2].src.ssa,
+                                         alu->src[2].swizzle[0], after_node,
+                                         bit_size, false, terms, n_terms);
+         }
+         if (alu->op == nir_op_fmul && !is_root) {
+            if (*n_terms >= MAX_ADD_TERMS)
+               return false;
+            terms[(*n_terms)++] = (struct hoist_add_term){
+               .is_mul = true,
+               .a = alu->src[0].src.ssa,
+               .swiz_a = alu->src[0].swizzle[0],
+               .b = alu->src[1].src.ssa,
+               .swiz_b = alu->src[1].swizzle[0],
+            };
+            return true;
+         }
+      }
+   }
+
+   if (*n_terms >= MAX_ADD_TERMS)
+      return false;
+   terms[(*n_terms)++] = (struct hoist_add_term){
+      .is_mul = false,
+      .a = def,
+      .swiz_a = swiz,
+   };
+   return true;
+}
+
+static bool
+collect_indep_cone_for_def(nir_def *d, nir_block *before_node,
+                           nir_block *after_node, struct set *cone_set,
+                           struct util_dynarray *cone_list,
+                           struct set *ext_inputs)
+{
+   if (_mesa_set_search(cone_set, d))
+      return true;
+   nir_instr *pi = nir_def_instr(d);
+   if (nir_block_dominates(pi->block, before_node)) {
+      _mesa_set_add(ext_inputs, d);
+      return true;
+   }
+   if (pi->block != after_node || !hoist_before_loop_instr_ok(pi))
+      return false;
+
+   /* Trial-collect into a small scratch list so failure does not pollute. */
+   struct hoist_cone_ctx tmp = {
+      .before_node = before_node,
+      .min_blk = after_node,
+      .max_blk = after_node,
+      .parent_cf = after_node->cf_node.parent,
+      .moved = _mesa_pointer_set_create(NULL),
+      .slice = UTIL_DYNARRAY_INIT,
+      .ext_inputs = _mesa_pointer_set_create(NULL),
+      .ok = true,
+   };
+   _mesa_set_add(tmp.moved, d);
+   util_dynarray_append(&tmp.slice, pi);
+   for (unsigned qi = 0;
+        qi < util_dynarray_num_elements(&tmp.slice, nir_instr *) && tmp.ok;
+        ++qi) {
+      nir_instr *ci = *util_dynarray_element(&tmp.slice, nir_instr *, qi);
+      nir_foreach_src(ci, hoist_cone_add_src, &tmp);
+   }
+
+   bool ok = tmp.ok;
+   if (ok) {
+      util_dynarray_foreach(&tmp.slice, nir_instr *, ip) {
+         nir_def *cd = nir_instr_def(*ip);
+         if (cd && !_mesa_set_search(cone_set, cd)) {
+            _mesa_set_add(cone_set, cd);
+            util_dynarray_append(cone_list, *ip);
+         }
+      }
+      set_foreach(tmp.ext_inputs, he)
+         _mesa_set_add(ext_inputs, he->key);
+   }
+
+   util_dynarray_fini(&tmp.slice);
+   _mesa_set_destroy(tmp.moved, NULL);
+   _mesa_set_destroy(tmp.ext_inputs, NULL);
+   return ok;
+}
+
+static unsigned
+hoist_reassoc_fadd_before_node(nir_shader *shader, nir_function_impl *impl,
+                               nir_block *before_node, nir_block *after_node)
+{
+   struct {
+      nir_alu_instr *root;
+      struct hoist_add_term terms[MAX_ADD_TERMS];
+      unsigned n_terms;
+      unsigned n_indep;
+      unsigned n_dep;
+   } roots[MAX_ADD_ROOTS];
+   unsigned n_roots = 0;
+
+   struct set *cone_set = _mesa_pointer_set_create(NULL);
+   struct util_dynarray cone_list = UTIL_DYNARRAY_INIT;
+   struct set *ext_inputs = _mesa_pointer_set_create(NULL);
+   struct set *old_chain_defs = _mesa_pointer_set_create(NULL);
+
+   const unsigned barrier_idx = block_first_hoist_barrier_index(after_node);
+
+   nir_foreach_instr(instr, after_node) {
+      if (instr->index >= barrier_idx)
+         break;
+      if (n_roots >= MAX_ADD_ROOTS)
+         break;
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 ||
+          (alu->op != nir_op_fadd && alu->op != nir_op_ffma) ||
+          !alu_allows_fma_reassoc(alu) ||
+          !fma_reassoc_allowed_for_shader(shader, alu->def.bit_size))
+         continue;
+
+      /* Only consider maximal roots of single-use fadd/ffma trees in
+       * after_node. */
+      if (list_is_singular(&alu->def.uses)) {
+         nir_src *u = list_first_entry(&alu->def.uses, nir_src, use_link);
+         if (!nir_src_is_if(u) && nir_src_use_instr(u)->block == after_node &&
+             nir_src_use_instr(u)->type == nir_instr_type_alu) {
+            nir_alu_instr *ua = nir_instr_as_alu(nir_src_use_instr(u));
+            if (alu_allows_fma_reassoc(ua) &&
+                ua->def.bit_size == alu->def.bit_size &&
+                ((ua->op == nir_op_fadd &&
+                  ((u == &ua->src[0].src && ua->src[0].swizzle[0] == 0) ||
+                   (u == &ua->src[1].src && ua->src[1].swizzle[0] == 0))) ||
+                 (ua->op == nir_op_ffma && u == &ua->src[2].src &&
+                  ua->src[2].swizzle[0] == 0)))
+               continue;
+         }
+      }
+
+      struct hoist_add_term terms[MAX_ADD_TERMS];
+      unsigned n_terms = 0;
+      if (!collect_add_terms_rec(&alu->def, 0, after_node, alu->def.bit_size,
+                                 true, terms, &n_terms) ||
+          n_terms < 3)
+         continue;
+
+      struct set *r_cone = _mesa_pointer_set_create(NULL);
+      struct util_dynarray r_list = UTIL_DYNARRAY_INIT;
+      struct set *r_ext = _mesa_pointer_set_create(NULL);
+      unsigned n_indep = 0, n_dep = 0;
+
+      for (unsigned i = 0; i < n_terms; ++i) {
+         struct set *t_cone = _mesa_pointer_set_create(NULL);
+         struct util_dynarray t_list = UTIL_DYNARRAY_INIT;
+         struct set *t_ext = _mesa_pointer_set_create(NULL);
+         bool ok = collect_indep_cone_for_def(terms[i].a, before_node,
+                                              after_node, t_cone, &t_list,
+                                              t_ext);
+         if (ok && terms[i].is_mul)
+            ok = collect_indep_cone_for_def(terms[i].b, before_node, after_node,
+                                            t_cone, &t_list, t_ext);
+         terms[i].indep = ok;
+         if (ok) {
+            n_indep++;
+            util_dynarray_foreach(&t_list, nir_instr *, ip) {
+               nir_def *cd = nir_instr_def(*ip);
+               if (cd && !_mesa_set_search(r_cone, cd)) {
+                  _mesa_set_add(r_cone, cd);
+                  util_dynarray_append(&r_list, *ip);
+               }
+            }
+            set_foreach(t_ext, he)
+               _mesa_set_add(r_ext, he->key);
+         } else {
+            n_dep++;
+         }
+         util_dynarray_fini(&t_list);
+         _mesa_set_destroy(t_cone, NULL);
+         _mesa_set_destroy(t_ext, NULL);
+      }
+
+      if (n_dep >= 1 &&
+          (n_indep >= 2 || (n_indep == 1 && r_list.size > 0))) {
+         roots[n_roots].root = alu;
+         memcpy(roots[n_roots].terms, terms, n_terms * sizeof(terms[0]));
+         roots[n_roots].n_terms = n_terms;
+         roots[n_roots].n_indep = n_indep;
+         roots[n_roots].n_dep = n_dep;
+         n_roots++;
+
+         util_dynarray_foreach(&r_list, nir_instr *, ip) {
+            nir_def *cd = nir_instr_def(*ip);
+            if (cd && !_mesa_set_search(cone_set, cd)) {
+               _mesa_set_add(cone_set, cd);
+               util_dynarray_append(&cone_list, *ip);
+            }
+         }
+         set_foreach(r_ext, he)
+            _mesa_set_add(ext_inputs, he->key);
+      }
+
+      util_dynarray_fini(&r_list);
+      _mesa_set_destroy(r_cone, NULL);
+      _mesa_set_destroy(r_ext, NULL);
+   }
+
+   unsigned net_saved = 0;
+   if (n_roots > 0) {
+      /* Mark all internal single-use chain defs of the matched roots so
+       * liveness kill checks recognize that those old references disappear. */
+      for (unsigned r = 0; r < n_roots; ++r) {
+         const unsigned bit_size = roots[r].root->def.bit_size;
+         struct util_dynarray stk = UTIL_DYNARRAY_INIT;
+         util_dynarray_append(&stk, &roots[r].root->def);
+         _mesa_set_add(old_chain_defs, &roots[r].root->def);
+         while (util_dynarray_num_elements(&stk, nir_def *) > 0) {
+            nir_def *d = util_dynarray_pop(&stk, nir_def *);
+            nir_instr *di = nir_def_instr(d);
+            if (di->block != after_node || di->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *da = nir_instr_as_alu(di);
+            if (da->op == nir_op_fadd) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  nir_def *sd = da->src[s].src.ssa;
+                  nir_instr *si = nir_def_instr(sd);
+                  if (si->block == after_node &&
+                      si->type == nir_instr_type_alu &&
+                      list_is_singular(&sd->uses) &&
+                      !_mesa_set_search(old_chain_defs, sd)) {
+                     nir_alu_instr *sa = nir_instr_as_alu(si);
+                     if (sa->def.num_components == 1 &&
+                         sa->def.bit_size == bit_size &&
+                         alu_allows_fma_reassoc(sa) &&
+                         (sa->op == nir_op_fadd || sa->op == nir_op_ffma ||
+                          sa->op == nir_op_fmul)) {
+                        _mesa_set_add(old_chain_defs, sd);
+                        util_dynarray_append(&stk, sd);
+                     }
+                  }
+               }
+            } else if (da->op == nir_op_ffma) {
+               nir_def *sd = da->src[2].src.ssa;
+               nir_instr *si = nir_def_instr(sd);
+               if (si->block == after_node &&
+                   si->type == nir_instr_type_alu &&
+                   list_is_singular(&sd->uses) &&
+                   !_mesa_set_search(old_chain_defs, sd)) {
+                  nir_alu_instr *sa = nir_instr_as_alu(si);
+                  if (sa->def.num_components == 1 &&
+                      sa->def.bit_size == bit_size &&
+                      alu_allows_fma_reassoc(sa) &&
+                      (sa->op == nir_op_fadd || sa->op == nir_op_ffma ||
+                       sa->op == nir_op_fmul)) {
+                     _mesa_set_add(old_chain_defs, sd);
+                     util_dynarray_append(&stk, sd);
+                  }
+               }
+            }
+         }
+         util_dynarray_fini(&stk);
+      }
+
+      /* Guard against cross-root dependent references to another matched
+       * root's old_chain_defs (rewriting root r0 would leave r1's cached term
+       * pointer stale). */
+      bool cross_root = false;
+      for (unsigned r = 0; r < n_roots && !cross_root; ++r) {
+         for (unsigned i = 0; i < roots[r].n_terms; ++i) {
+            if (!roots[r].terms[i].indep) {
+               if (_mesa_set_search(old_chain_defs, roots[r].terms[i].a) ||
+                   (roots[r].terms[i].is_mul &&
+                    _mesa_set_search(old_chain_defs, roots[r].terms[i].b))) {
+                  cross_root = true;
+                  break;
+               }
+            }
+         }
+      }
+
+      /* Union of moved cone + old chain defs (whose references vanish after
+       * rewriting). Exclude any external pre-node def still referenced by a
+       * dependent term of one of our roots! */
+      struct set *dep_uses = _mesa_pointer_set_create(NULL);
+      for (unsigned r = 0; r < n_roots; ++r) {
+         for (unsigned i = 0; i < roots[r].n_terms; ++i) {
+            if (!roots[r].terms[i].indep) {
+               _mesa_set_add(dep_uses, roots[r].terms[i].a);
+               if (roots[r].terms[i].is_mul)
+                  _mesa_set_add(dep_uses, roots[r].terms[i].b);
+            }
+         }
+      }
+
+      struct set *vanished = _mesa_pointer_set_create(NULL);
+      set_foreach(cone_set, he)
+         _mesa_set_add(vanished, he->key);
+      set_foreach(old_chain_defs, he)
+         _mesa_set_add(vanished, he->key);
+
+      unsigned killed = 0;
+      set_foreach(ext_inputs, he) {
+         nir_def *x = (nir_def *)he->key;
+         if (_mesa_set_search(dep_uses, x))
+            continue;
+         unsigned h = region_def_halves(x);
+         if (h && hoist_ext_input_is_killed(x, before_node, vanished,
+                                            NULL, 0))
+            killed += h;
+      }
+
+      unsigned added = 0;
+      for (unsigned r = 0; r < n_roots; ++r)
+         added += region_def_halves(&roots[r].root->def);
+      util_dynarray_foreach(&cone_list, nir_instr *, ip) {
+         nir_def *d = nir_instr_def(*ip);
+         if (d && hoist_def_used_outside(d, vanished, NULL, 0))
+            added += region_def_halves(d);
+      }
+
+      if (!cross_root && killed > added) {
+         qsort(util_dynarray_begin(&cone_list),
+               util_dynarray_num_elements(&cone_list, nir_instr *),
+               sizeof(nir_instr *), cmp_instr_position);
+         util_dynarray_foreach(&cone_list, nir_instr *, ip) {
+            nir_instr_move(nir_after_block_before_jump(before_node), *ip);
+         }
+
+         nir_builder b = nir_builder_create(impl);
+         for (unsigned r = 0; r < n_roots; ++r) {
+            b.cursor = nir_after_block_before_jump(before_node);
+            nir_def *pre_sum = NULL;
+            /* Emit non-mul independent terms first so mul terms fold into ffma. */
+            for (unsigned pass = 0; pass < 2; ++pass) {
+               for (unsigned i = 0; i < roots[r].n_terms; ++i) {
+                  if (!roots[r].terms[i].indep ||
+                      roots[r].terms[i].is_mul != (pass == 1))
+                     continue;
+                  nir_def *a =
+                     nir_channel(&b, roots[r].terms[i].a,
+                                 roots[r].terms[i].swiz_a);
+                  if (!roots[r].terms[i].is_mul) {
+                     pre_sum = pre_sum ? nir_fadd(&b, pre_sum, a) : a;
+                  } else {
+                     nir_def *bb =
+                        nir_channel(&b, roots[r].terms[i].b,
+                                    roots[r].terms[i].swiz_b);
+                     pre_sum = pre_sum ? nir_ffma(&b, a, bb, pre_sum)
+                                       : nir_fmul(&b, a, bb);
+                  }
+               }
+            }
+
+            b.cursor = nir_before_instr(&roots[r].root->instr);
+            nir_def *acc = pre_sum;
+            for (unsigned i = 0; i < roots[r].n_terms; ++i) {
+               if (roots[r].terms[i].indep)
+                  continue;
+               nir_def *a =
+                  nir_channel(&b, roots[r].terms[i].a,
+                              roots[r].terms[i].swiz_a);
+               if (!roots[r].terms[i].is_mul) {
+                  acc = nir_fadd(&b, a, acc);
+               } else {
+                  nir_def *bb =
+                     nir_channel(&b, roots[r].terms[i].b,
+                                 roots[r].terms[i].swiz_b);
+                  acc = nir_ffma(&b, a, bb, acc);
+               }
+            }
+            nir_def_rewrite_uses(&roots[r].root->def, acc);
+         }
+         net_saved = killed - added;
+      }
+
+      _mesa_set_destroy(dep_uses, NULL);
+      _mesa_set_destroy(vanished, NULL);
+   }
+
+   util_dynarray_fini(&cone_list);
+   _mesa_set_destroy(cone_set, NULL);
+   _mesa_set_destroy(ext_inputs, NULL);
+   _mesa_set_destroy(old_chain_defs, NULL);
+   return net_saved;
+}
+
+static unsigned
+hoist_one_step_in_cf_list(nir_shader *shader, nir_function_impl *impl,
+                          struct exec_list *cf_list, bool *cfg_changed,
+                          bool *need_dce)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block)
+         continue;
+
+      bool is_target = node->type == nir_cf_node_loop;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop(&nif->then_list) ||
+             cf_list_has_loop(&nif->else_list)) {
+            is_target = true;
+            unsigned sub = hoist_one_step_in_cf_list(
+               shader, impl, &nif->then_list, cfg_changed, need_dce);
+            if (sub)
+               return sub;
+            sub = hoist_one_step_in_cf_list(shader, impl, &nif->else_list,
+                                            cfg_changed, need_dce);
+            if (sub)
+               return sub;
+         }
+      }
+
+      if (!is_target)
+         continue;
+
+      nir_block *before_node = nir_cf_node_as_block(nir_cf_node_prev(node));
+      nir_block *after_node = nir_cf_node_as_block(nir_cf_node_next(node));
+      if (nir_block_is_unreachable(after_node) || cf_node_blocks_hoist(node, 0))
+         continue;
+
+      struct hoist_passthrough pts[MAX_HOIST_PASSTHROUGHS];
+      unsigned n_pts = find_node_additive_passthroughs(shader, node,
+                                                       before_node, after_node,
+                                                       pts);
+
+      /* Step 5A: Straight-line additive passthrough cone in after_node. */
+      unsigned saved =
+         hoist_passthrough_block_before_node(shader, node, before_node,
+                                             after_node, pts, n_pts);
+      if (saved)
+         return saved;
+
+      /* Step 5B: Post-node independent or passthrough nir_ifs. Do not hoist
+       * any cf_node across a side-effecting instruction or escaping jump in
+       * after_node or any intervening block/if. */
+      if (!cf_node_blocks_hoist(&after_node->cf_node, 0)) {
+         for (nir_cf_node *next = nir_cf_node_next(&after_node->cf_node); next;
+              next = nir_cf_node_next(next)) {
+            if (next->type == nir_cf_node_if) {
+               saved = hoist_if_before_node(shader, node,
+                                            nir_cf_node_as_if(next),
+                                            before_node, after_node, pts,
+                                            n_pts);
+               if (saved) {
+                  *cfg_changed = true;
+                  return saved;
+               }
+            }
+            if (cf_node_blocks_hoist(next, 0))
+               break;
+         }
+      }
+
+      /* Step 5C: General non-exact fadd/ffma chain splitting in after_node. */
+      saved =
+         hoist_reassoc_fadd_before_node(shader, impl, before_node, after_node);
+      if (saved) {
+         *need_dce = true;
+         return saved;
+      }
+   }
+
+   return 0;
+}
+
+/*
+ * Dual of sink_ifs_past_loops(): hoist side-effect-free post-loop regions
+ * (independent ifs, commutative additive passthrough blocks/ifs such as
+ * Diffuse/Specular IBL and Emissive, and non-exact fadd/ffma pre-accumulations)
+ * before high-pressure loop nodes when doing so kills strictly more pre-loop
+ * live-through register halves than the hoisted outputs keep live across the
+ * loops.
+ */
+bool
+agx_nir_opt_hoist_before_loops_ex(nir_shader *shader,
+                                  enum agx_isa_encoding encoding,
+                                  unsigned *saved_halves_out)
+{
+   (void)encoding;
+   bool progress = false;
+   unsigned total_saved = 0;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble || !cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      bool impl_progress = false;
+      for (unsigned iter = 0; iter < 32; ++iter) {
+         nir_metadata_require(impl, nir_metadata_block_index |
+                                       nir_metadata_instr_index |
+                                       nir_metadata_dominance);
+         bool cfg_changed = false;
+         bool need_dce = false;
+         unsigned saved = hoist_one_step_in_cf_list(
+            shader, impl, &impl->body, &cfg_changed, &need_dce);
+         if (!saved)
+            break;
+
+         total_saved += saved;
+         nir_progress(true, impl,
+                      cfg_changed ? nir_metadata_none
+                                  : nir_metadata_control_flow);
+         if (need_dce)
+            nir_opt_dce(shader);
+         impl_progress = true;
+         progress = true;
+      }
+
+      if (!impl_progress)
+         nir_no_progress(impl);
+   }
+
+   if (saved_halves_out)
+      *saved_halves_out = total_saved;
+   return progress;
+}
+
+bool
+agx_nir_opt_hoist_before_loops(nir_shader *shader,
+                               enum agx_isa_encoding encoding)
+{
+   return agx_nir_opt_hoist_before_loops_ex(shader, encoding, NULL);
 }
 
 /*
