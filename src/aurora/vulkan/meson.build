@@ -184,8 +184,12 @@ hk_files = files(
   'hk_tess_batch.h',
   'hk_video.c',
   'hk_video.h',
+  'hk_video_av1_fgs.c',
+  'hk_video_av1_fgs.h',
   'hk_video_v4l2.c',
   'hk_video_v4l2.h',
+  'hk_video_v4l2_dec.c',
+  'hk_video_v4l2_dec.h',
   'hk_wsi.c',
   'hk_wsi.h'
 )
@@ -1747,6 +1751,18 @@ if with_tests
     link_args : [hk_test_ld_args])
   hk_cclear_device_test = executable('hk_cclear_device_test',
     [files('tests/test-hk-cclear-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_layered_zclear_device_test = executable('hk_layered_zclear_device_test',
+    [files('tests/test-hk-layered-zclear-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -3833,6 +3849,31 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_pass_merge_unaccessed_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_write1' : ['-S', 'frag', '-DFRAG_WRITE1=1'],
+    'frag_write_red' : ['-S', 'frag', '-DFRAG_WRITE_RED=1'],
+    'frag_local_read' : ['-S', 'frag', '-DFRAG_LOCAL_READ=1'],
+  }
+    hk_vulkan_pass_merge_unaccessed_spv += custom_target(
+      'hk_vulkan_pass_merge_unaccessed_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_pass_merge_unaccessed.glsl',
+      output : 'hk_vulkan_pass_merge_unaccessed_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_pass_merge_unaccessed = executable(
+    'hk-vulkan-pass-merge-unaccessed',
+    files('tests/hk_vulkan_pass_merge_unaccessed.c'),
+    hk_vulkan_pass_merge_unaccessed_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_gpl_dup_zs_input_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
@@ -5213,6 +5254,15 @@ if with_tests
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_ta_flush_slayer', executable('hk_ta_flush_slayer_test',
+    files('tests/test-hk-ta-flush-slayer.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
 endif

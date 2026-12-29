@@ -4911,3 +4911,38 @@ TEST(SharedByteOffsets, BitfieldSlicesShiftedMasksAndInPlaceEmit)
    EXPECT_EQ(nir_def_as_alu(st[5]->src[0].ssa)->op, nir_op_ior);
    ralloc_free(b.shader);
 }
+
+TEST(SharedByteOffsets, Wide16BitOffsetLimit)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "wide-shared-offset");
+   b.shader->info.shared_size = 8192;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *idx0 = nir_u2u16(&b, lane);
+   nir_def *idx1 = nir_u2u16(&b, nir_iadd_imm(&b, lane, 128));   /* +256B */
+   nir_def *idx2 = nir_u2u16(&b, nir_iadd_imm(&b, lane, 1088));  /* +2176B */
+   nir_def *idx3 = nir_u2u16(&b, nir_iadd_imm(&b, lane, 16512)); /* +33024B > 32767B */
+
+   nir_intrinsic_instr *l0 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 2, 16, idx0, .align_mul = 4));
+   nir_intrinsic_instr *l1 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 2, 16, idx1, .align_mul = 4));
+   nir_intrinsic_instr *l2 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 2, 16, idx2, .align_mul = 4));
+   nir_intrinsic_instr *l3 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 2, 16, idx3, .align_mul = 4));
+
+   EXPECT_FALSE(agx_nir_opt_shared_byte_offsets(b.shader));
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets_limit(b.shader, 32767u));
+   nir_validate_shader(b.shader, "wide-shared-offset");
+
+   EXPECT_EQ(nir_intrinsic_base(l0), 0u);
+   EXPECT_EQ(nir_intrinsic_base(l1), 256u);
+   EXPECT_EQ(nir_intrinsic_base(l2), 2176u);
+   EXPECT_EQ(nir_intrinsic_base(l3), 0u);
+   ralloc_free(b.shader);
+}

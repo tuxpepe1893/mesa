@@ -551,23 +551,27 @@ struct hk_agx3_refit_direct_source {
 typedef struct hk_agx3_refit_direct_source hk_agx3_refit_direct_source;
 #else
 hk_agx3_refit_direct_source
-hk_agx3_refit_direct_load(uint64_t metadata)
+hk_agx3_refit_direct_load(uint64_t metadata, uint32_t node_bound)
 {
    hk_agx3_refit_direct_source src =
       hk_agx3_refit_direct_source(0ul, 0u, 0u, 0u, 0u);
    if (metadata != 0ul) {
       libagx_gen1_as_metadata live =
          DEREF(REF(libagx_gen1_as_metadata)(metadata));
-      if (live.retained_bytes != 0ul) {
-         src.retained = live.native_base + live.retained_offset;
+      if (live.version == LIBAGX_GEN1_AS_METADATA_VERSION &&
+          live.retained_bytes != 0ul && live.native_base != 0ul) {
+         uint64_t retained = live.native_base + live.retained_offset;
          hk_agx3_retained_state saved =
-            DEREF(REF(hk_agx3_retained_state)(src.retained));
-         src.job_count = saved.job_count;
-         src.active_leaves = saved.active_leaves;
-         src.leaf_jobs = saved.leaf_jobs;
-         if (src.leaf_jobs > src.job_count ||
-             src.leaf_jobs + saved.inner_jobs != src.job_count)
-            src.leaf_jobs = src.job_count;
+            DEREF(REF(hk_agx3_retained_state)(retained));
+         if (saved.job_count <= node_bound) {
+            src.retained = retained;
+            src.job_count = saved.job_count;
+            src.active_leaves = saved.active_leaves;
+            src.leaf_jobs = saved.leaf_jobs;
+            if (src.leaf_jobs > src.job_count ||
+                src.leaf_jobs + saved.inner_jobs != src.job_count)
+               src.leaf_jobs = src.job_count;
+         }
       }
    }
    return src;

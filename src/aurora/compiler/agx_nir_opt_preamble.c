@@ -712,7 +712,8 @@ if_provably_survives_flatten(nir_if *nif,
 static struct set *
 surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
                    const unsigned *sizes,
-                   const nir_opt_peephole_select_options *flatten)
+                   const nir_opt_peephole_select_options *flatten,
+                   bool *exceeded_480_out)
 {
    struct util_dynarray ifs = UTIL_DYNARRAY_INIT;
    collect_ifs(&nir_shader_get_entrypoint(nir)->body, &ifs);
@@ -742,6 +743,8 @@ surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
       nir_shader *clone = nir_shader_clone(NULL, nir);
       collect_ifs(&nir_shader_get_entrypoint(clone)->body, &clone_ifs);
       nir_opt_preamble(clone, options, used);
+      if (exceeded_480_out && used[nir_preamble_class_general] > 480u)
+         *exceeded_480_out = true;
       nir_opt_peephole_select(clone, flatten);
       collect_ifs(&nir_shader_get_entrypoint(clone)->body, &left);
 
@@ -5398,12 +5401,14 @@ compute_hot_pressure_defs(nir_shader *nir, const BITSET_WORD *stayed_in_main,
 }
 
 bool
-agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
-                            bool agx3c, bool agx3d, bool soft_fault,
-                            unsigned max_general_uniforms,
-                            const nir_opt_peephole_select_options *flatten)
+agx_nir_opt_preamble_capped_ex(nir_shader *nir, unsigned *sizes, bool g17p,
+                               bool agx3c, bool agx3d, bool soft_fault,
+                               unsigned max_general_uniforms,
+                               const nir_opt_peephole_select_options *flatten,
+                               bool *exceeded_480_out)
 {
    bool progress = false;
+   bool exceeded_480 = false;
    nir_opt_preamble_options options = preamble_options;
    /* Native M5 compiler specimens leave texture operations in main even
     * for uniform coordinates. Keep their dependent expressions there too;
@@ -5474,7 +5479,10 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                     promote_limit - const_reserve);
          }
       }
-      branches = surviving_branches(nir, &options, sizes, flatten);
+      const unsigned eff_limit =
+         options.preamble_storage_size[nir_preamble_class_general];
+      branches = surviving_branches(nir, &options, sizes, flatten,
+                                    eff_limit > 480u ? &exceeded_480 : NULL);
       weight_ctx.branches = branches;
       find_dominant_early_out_guards(nir, &weight_ctx);
       weight_ctx.min_weight = min_execution_weight(nir);
@@ -5512,13 +5520,16 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                     promote_limit - const_reserve);
          }
       }
+      const unsigned eff_limit =
+         options.preamble_storage_size[nir_preamble_class_general];
       nir_divergence_analysis(nir);
       options.avoid_instr_cb =
          agx3c_non_g18g ? agx3c_avoid_zero_hi_pack : agx3d_avoid_zero_hi_pack;
       if (agx3c_non_g18g) {
          nir_metadata_require(nir_shader_get_entrypoint(nir),
                               nir_metadata_block_index);
-         branches = surviving_branches(nir, &options, sizes, flatten);
+         branches = surviving_branches(nir, &options, sizes, flatten,
+                                       eff_limit > 480u ? &exceeded_480 : NULL);
          weight_ctx.branches = branches;
          find_dominant_early_out_guards(nir, &weight_ctx);
          weight_ctx.min_weight = min_execution_weight(nir);
@@ -5527,6 +5538,8 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       }
    }
 
+   const unsigned eff_limit =
+      options.preamble_storage_size[nir_preamble_class_general];
    bool speculative = false;
    struct set *promoted_speculative = NULL;
    /* AGX_ZERO_PAGE_ADDRESS is bound in every VM (agx_device.c), including
@@ -5543,7 +5556,6 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
          promoted_speculative = NULL;
       }
    }
-
    if (agx3b || agx3c_non_g18g) {
       const unsigned sat_threshold = 16u;
       const unsigned collect_threshold =
@@ -5563,6 +5575,9 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
          nir, &options, sizes, collect_threshold,
          need_stayed ? &stayed_in_main : NULL,
          need_stayed ? &stayed_alloc : NULL);
+      if (eff_limit > 480u &&
+          cached_free_halves < sat_threshold + (eff_limit - 480u))
+         exceeded_480 = true;
       bool saturated = cached_free_halves < sat_threshold;
       if (saturated) {
          bool compacted = false;
@@ -5582,6 +5597,9 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                nir, &options, sizes, collect_threshold,
                need_stayed ? &stayed_in_main : NULL,
                need_stayed ? &stayed_alloc : NULL);
+            if (eff_limit > 480u &&
+                cached_free_halves < sat_threshold + (eff_limit - 480u))
+               exceeded_480 = true;
             saturated = cached_free_halves < sat_threshold;
          }
          if (saturated && use_hot_pressure && stayed_in_main) {
@@ -5605,8 +5623,10 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
    } else if (speculative) {
       BITSET_WORD *stayed_in_main = NULL;
       unsigned stayed_alloc = 0;
-      analyze_preamble_trial(nir, &options, sizes, UINT_MAX, &stayed_in_main,
-                             &stayed_alloc);
+      const unsigned free_halves = analyze_preamble_trial(
+         nir, &options, sizes, UINT_MAX, &stayed_in_main, &stayed_alloc);
+      if (eff_limit > 480u && free_halves < (eff_limit - 480u))
+         exceeded_480 = true;
       if (stayed_in_main) {
          speculative = prune_stayed_speculative_loads(
             nir, promoted_speculative, stayed_in_main, stayed_alloc);
@@ -5634,6 +5654,10 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
          nir, &sizes[nir_preamble_class_general],
          options.preamble_storage_size[nir_preamble_class_general]);
    }
+   if (eff_limit > 480u && sizes[nir_preamble_class_general] > 480u)
+      exceeded_480 = true;
+   if (exceeded_480_out)
+      *exceeded_480_out = exceeded_480;
 
    if (progress && g17p)
       NIR_PASS(_, nir, agx_nir_export_select_flags_as_halves, false);
@@ -5658,6 +5682,17 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
    free(hot_pressure_mid);
    free(hot_pressure_peak);
    return progress;
+}
+
+bool
+agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
+                            bool agx3c, bool agx3d, bool soft_fault,
+                            unsigned max_general_uniforms,
+                            const nir_opt_peephole_select_options *flatten)
+{
+   return agx_nir_opt_preamble_capped_ex(nir, sizes, g17p, agx3c, agx3d,
+                                         soft_fault, max_general_uniforms,
+                                         flatten, NULL);
 }
 
 bool

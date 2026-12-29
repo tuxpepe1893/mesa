@@ -592,6 +592,132 @@ hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
    return false;
 }
 
+static bool hk_single_queue_has_pending_host_wait(struct hk_device *dev,
+                                                  struct hk_queue *queue);
+static bool hk_single_queue_has_pending_external_wait_atomic(
+   struct hk_device *dev, struct hk_queue *queue);
+
+/* Inspect whether `queue` has any prior unsignalled external wait, and if so,
+ * whether every pending prior external wait is wholly represented by a single
+ * wait-only syncobj point (ext_wait_syncobj or empty_wait_syncobj).
+ * Returns false if an uncovered external, sparse, unmaterialized, host, or
+ * multi-syncobj external wait is still pending (caller must fail closed).
+ * Returns true with *out zeroed when no prior external wait is pending, or
+ * with *out naming the single wait-only syncobj point covering all prior
+ * external waits on `queue`. */
+static bool
+hk_queue_prior_ext_wait_source_slow(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    struct hk_gpu_wait_ext_source *out)
+{
+   *out = (struct hk_gpu_wait_ext_source){0};
+
+   bool has_empty = false;
+   uint64_t empty_pt = 0;
+   if (queue->drm.empty_wait_external_point) {
+      uint64_t done = 0;
+      const bool queried =
+         queue->drm.empty_wait_syncobj &&
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done,
+                         1) == 0;
+      if (!queried || done < queue->drm.empty_wait_external_point) {
+         if (!queue->drm.empty_wait_syncobj)
+            return false;
+         has_empty = true;
+         empty_pt = queue->drm.empty_wait_external_point;
+      } else {
+         queue->drm.empty_wait_external_point = 0;
+         if (queue->drm.empty_wait_point && done >= queue->drm.empty_wait_point)
+            queue->drm.empty_wait_point = 0;
+      }
+   }
+
+   if (queue->drm.sparse_wait_external_point) {
+      uint64_t done = 0;
+      const bool queried =
+         queue->drm.sparse_wait_syncobj &&
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.sparse_wait_syncobj, &done,
+                         1) == 0;
+      if (!queried || done < queue->drm.sparse_wait_external_point)
+         return false;
+      queue->drm.sparse_wait_external_point = 0;
+      if (queue->drm.sparse_wait_point && done >= queue->drm.sparse_wait_point)
+         queue->drm.sparse_wait_point = 0;
+   }
+
+   bool has_ext = false;
+   uint64_t ext_pt = 0;
+   if (queue->drm.ext_wait_pending_point) {
+      uint64_t done = 0;
+      const bool queried =
+         queue->drm.ext_wait_syncobj &&
+         drmSyncobjQuery(dev->dev.fd, &queue->drm.ext_wait_syncobj, &done,
+                         1) == 0;
+      if (!queried || done < queue->drm.ext_wait_pending_point) {
+         if (!queue->drm.ext_wait_syncobj)
+            return false;
+         has_ext = true;
+         ext_pt = queue->drm.ext_wait_pending_point;
+      } else {
+         queue->drm.ext_wait_pending_point = 0;
+      }
+   }
+
+   if (queue->drm.external_wait_point > queue->drm.ext_wait_covered_point) {
+      if (p_atomic_read(&queue->drm.signalled_value) >=
+          queue->drm.external_wait_point) {
+         queue->drm.external_wait_point = 0;
+         queue->drm.ext_wait_covered_point = 0;
+      } else {
+         uint64_t done = 0;
+         const bool queried = hk_queue_query_syncobj_done(dev, queue, &done);
+         if (!queried || done < queue->drm.external_wait_point)
+            return false;
+         queue->drm.external_wait_point = 0;
+         queue->drm.ext_wait_covered_point = 0;
+      }
+   }
+
+   if (hk_single_queue_has_pending_external_wait_atomic(dev, queue) ||
+       hk_single_queue_has_pending_host_wait(dev, queue))
+      return false;
+
+   if (has_empty && has_ext)
+      return false;
+
+   if (has_ext) {
+      *out = (struct hk_gpu_wait_ext_source){
+         .queue = queue,
+         .point = ext_pt,
+         .is_empty = false,
+      };
+   } else if (has_empty) {
+      *out = (struct hk_gpu_wait_ext_source){
+         .queue = queue,
+         .point = empty_pt,
+         .is_empty = true,
+      };
+   }
+   return true;
+}
+
+static inline bool
+hk_queue_prior_ext_wait_source(struct hk_device *dev, struct hk_queue *queue,
+                               struct hk_gpu_wait_ext_source *out)
+{
+   if (likely(!queue->drm.empty_wait_external_point &&
+              !queue->drm.sparse_wait_external_point &&
+              !queue->drm.ext_wait_pending_point &&
+              queue->drm.external_wait_point <=
+                 queue->drm.ext_wait_covered_point &&
+              !hk_single_queue_has_pending_external_wait_atomic(dev, queue) &&
+              !hk_single_queue_has_pending_host_wait(dev, queue))) {
+      *out = (struct hk_gpu_wait_ext_source){0};
+      return true;
+   }
+   return hk_queue_prior_ext_wait_source_slow(dev, queue, out);
+}
+
 /* True iff this wait is already signalled on the host OR proven to be
  * satisfied by a pure device-internal GPU signal on this device (no
  * unsignalled host/external/event wait in its causal cone). */
@@ -839,16 +965,28 @@ hk_queue_track_external_waits(struct hk_device *dev, struct hk_queue *queue,
          break;
       }
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
+      uint32_t src_handle = syncobj->syncobj;
+      uint64_t src_point = wait->wait_value;
+      uint32_t ext_src_handle = 0;
+      uint64_t ext_src_pt = 0;
+      if (hk_gpu_waits_get_ext_wait_source(dev, wait->sync, wait->wait_value,
+                                           &ext_src_handle, &ext_src_pt)) {
+         if (ext_src_handle == queue->drm.ext_wait_syncobj) {
+            ext_wait_new_point = MAX2(ext_wait_new_point, ext_src_pt);
+            continue;
+         }
+         src_handle = ext_src_handle;
+         src_point = ext_src_pt;
+      }
       next_ext_pt++;
       if (drmSyncobjTransfer(dev->dev.fd, queue->drm.ext_wait_syncobj,
-                             next_ext_pt, syncobj->syncobj, wait->wait_value,
-                             0) != 0) {
+                             next_ext_pt, src_handle, src_point, 0) != 0) {
          next_ext_pt--;
          ext_wait_tracked = false;
          break;
       }
       queue->drm.ext_wait_value = next_ext_pt;
-      ext_wait_new_point = next_ext_pt;
+      ext_wait_new_point = MAX2(ext_wait_new_point, next_ext_pt);
    }
    if (!ext_wait_new_point)
       ext_wait_tracked = false;
@@ -868,8 +1006,16 @@ hk_queue_note_external_wait_submit(struct hk_queue *queue,
       !prev_ext || prev_ext <= queue->drm.ext_wait_covered_point ||
       p_atomic_read(&queue->drm.signalled_value) >= prev_ext;
    queue->drm.external_wait_point = queue->drm.timeline_value;
+   if (ext_wait_tracked && ext_wait_new_point != 0) {
+      queue->drm.last_submit_ext_wait_tracked = true;
+      queue->drm.last_submit_ext_wait_point =
+         MAX2(queue->drm.last_submit_ext_wait_point, ext_wait_new_point);
+   } else {
+      queue->drm.last_submit_ext_wait_uncovered = true;
+   }
    if (ext_wait_tracked && ext_wait_new_point) {
-      queue->drm.ext_wait_pending_point = ext_wait_new_point;
+      queue->drm.ext_wait_pending_point =
+         MAX2(queue->drm.ext_wait_pending_point, ext_wait_new_point);
       if (prev_covered)
          queue->drm.ext_wait_covered_point = queue->drm.timeline_value;
    }
@@ -933,7 +1079,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
    bool pure_gpu_internal =
       submit->signal_count > 0 &&
-      !hk_queue_has_pending_external_wait(dev, queue);
+      !hk_queue_has_pending_external_wait_for_pure_gpu(dev, queue);
 
    const bool has_bind = vk_queue_submit_has_bind(submit);
    const bool is_sparse = submit->is_bind_sparse || has_bind;
@@ -1188,8 +1334,21 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
    }
 
-   if (submit->signal_count > 0 && !pure_gpu_internal)
-      hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
+   struct hk_gpu_wait_ext_source empty_ext = {0};
+   if (submit->signal_count > 0 && !pure_gpu_internal) {
+      struct hk_gpu_wait_ext_source prior_ext = {0};
+      if (hk_queue_prior_ext_wait_source(dev, queue, &prior_ext)) {
+         if (prior_ext.queue && prior_ext.point) {
+            empty_ext = prior_ext;
+         } else {
+            pure_gpu_internal = true;
+         }
+      }
+      if (!pure_gpu_internal) {
+         hk_gpu_waits_taint_signals_ext(dev, submit->signal_count,
+                                        submit->signals, empty_ext);
+      }
+   }
 
    /* The signals also cover these waits, which no ordinal names: binary
     * signals get no record. Any wait transferred above is enforced by
@@ -1207,8 +1366,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
    hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
                              host_seq_gens, ARRAY_SIZE(host_seq_gens));
-   VkResult res = hk_queue_finish_submit_signals(
-      dev, queue, submit, 0, VK_SUCCESS, ordered, 0, queue_signal_timeline);
+   VkResult res = hk_queue_finish_submit_signals_ext(
+      dev, queue, submit, 0, VK_SUCCESS, ordered, 0, queue_signal_timeline,
+      empty_ext);
    if (res == VK_SUCCESS && submit->signal_count > 0 &&
        queue->drm.timeline_value != 0 &&
        p_atomic_read(&queue->drm.non_kick_timeline_point) <
@@ -1973,7 +2133,10 @@ hk_queue_select_fused_copy_vdms(
             if (!queue->cover_inputs_ready)
                continue;
 
-            struct hk_cover_order order = {.queue = queue};
+            struct hk_cover_order order = {
+               .queue = queue,
+               .waits = &queue->cover_wait_points,
+            };
             if (unlikely(queue->cover_pending)) {
                const struct vk_queue_submit *orig = queue->cover_submit;
                bool found = false;
@@ -2050,6 +2213,9 @@ struct hk_dead_clear_cand {
    unsigned prod_idx;
    const struct hk_dead_clear_info *dc;
    uint16_t remaining_mask;
+   uint16_t plane_avail_mask;
+   bool has_general;
+   uint8_t plane_reach[HK_DEAD_CLEAR_MAX_PLANES];
    unsigned consumer_count;
    unsigned consumers[HK_DEAD_CLEAR_MAX_PLANES];
 };
@@ -2083,13 +2249,49 @@ hk_dead_clear_att_set_overlaps_plane(const struct hk_drm_attachment_set *set,
    return false;
 }
 
+/* Destroying an unrelated image also advances image_va_alias_gen. In that
+ * case recheck the original binding under the VA lock. Overlapping image
+ * and buffer binds poison the image monotonically, even after unbinding. */
 static bool
-hk_dead_clear_plane_recorded(const struct hk_dead_clear_plane *p)
+hk_dead_clear_binding_intact(struct hk_device *dev,
+                             const struct hk_dead_clear_plane *p,
+                             uint64_t base)
 {
-   if (!p->mem)
+   if (!p->image || !p_atomic_read(&p->mem->has_image_va_binds))
+      return false;
+
+   const struct uinterval units = hk_va_bind_units(p->lo - base, p->hi - base);
+   bool intact = false;
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   uinterval_tree_foreach(struct hk_image, img, units, &p->mem->image_va_binds,
+                          va_bind_node) {
+      if (img != p->image)
+         continue;
+      intact = img->va_bind_mem == p->mem &&
+               img->va_bind_lo <= p->lo - base &&
+               p->hi - base <= img->va_bind_hi &&
+               (p->meta_hi <= p->meta_lo ||
+                (p->meta_lo >= base && img->va_bind_lo <= p->meta_lo - base &&
+                 p->meta_hi - base <= img->va_bind_hi)) &&
+               hk_cclear_image_is_non_aliased(img) &&
+               !__atomic_load_n(&img->has_buf_va_alias, __ATOMIC_SEQ_CST);
+      break;
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+   return intact;
+}
+
+static bool
+hk_dead_clear_plane_recorded(struct hk_device *dev,
+                             const struct hk_dead_clear_plane *p,
+                             uint64_t alias_gen)
+{
+   if (!p->mem || !p->alias_gen_valid || p->hi <= p->lo)
       return false;
    const uint64_t base = hk_device_memory_addr(p->mem);
    if (p->lo < base ||
+       (p->alias_gen != alias_gen &&
+        !hk_dead_clear_binding_intact(dev, p, base)) ||
        !hk_device_memory_writes_are_recorded(p->mem, p->lo - base,
                                              p->hi - base, false))
       return false;
@@ -2109,6 +2311,60 @@ hk_dead_clear_cand_drop(struct hk_dead_clear_cand *active,
    (*active_count)--;
    if (idx < *active_count)
       active[idx] = active[*active_count];
+}
+
+static void
+hk_dead_clear_drop_general(struct hk_dead_clear_cand *active,
+                           unsigned *active_count)
+{
+   for (unsigned ci = *active_count; ci-- > 0;) {
+      if (active[ci].has_general)
+         hk_dead_clear_cand_drop(active, active_count, ci);
+   }
+}
+
+static void
+hk_dead_clear_apply_sync_events(struct hk_dead_clear_cand *active,
+                                unsigned *active_count,
+                                const struct hk_cclear_sync_event *events,
+                                unsigned start, unsigned end)
+{
+   if (start >= end || *active_count == 0)
+      return;
+
+   for (unsigned ei = start; ei < end && *active_count > 0; ++ei) {
+      const struct hk_cclear_sync_event *ev = &events[ei];
+      for (unsigned ci = *active_count; ci-- > 0;) {
+         struct hk_dead_clear_cand *c = &active[ci];
+         if (!c->has_general)
+            continue;
+         if (ev->flags & HK_CSYNC_EV_ALL_EXPOSED) {
+            hk_dead_clear_cand_drop(active, active_count, ci);
+            continue;
+         }
+         bool drop = false;
+         u_foreach_bit(pi, c->remaining_mask) {
+            const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
+            if (!p->general_layout)
+               continue;
+            if ((c->plane_reach[pi] & ev->src_stages) == 0)
+               continue;
+            c->plane_reach[pi] |= ev->dst_stages;
+            const uint8_t avail_bit =
+               p->kind == HK_DEAD_CLEAR_COLOR ? HK_CSYNC_EV_COLOR_AVAIL
+                                              : HK_CSYNC_EV_DS_AVAIL;
+            if (ev->flags & avail_bit)
+               c->plane_avail_mask |= BITFIELD_BIT(pi);
+            if ((ev->flags & HK_CSYNC_EV_MEM_NON_ATT) &&
+                (c->plane_avail_mask & BITFIELD_BIT(pi))) {
+               drop = true;
+               break;
+            }
+         }
+         if (drop)
+            hk_dead_clear_cand_drop(active, active_count, ci);
+      }
+   }
 }
 
 static void
@@ -2303,7 +2559,6 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
    const uint64_t alias_gen =
       __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
    const bool has_frag_atts = agx_uses_fragment_attachments(&dev->dev);
-   const bool has_comp_atts = agx_chip_uses_attachment_hints(dev->dev.chip);
    const bool has_split_empty_tiles =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) != 0;
 
@@ -2331,6 +2586,8 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          cmdbuf->sync.alias_att_bloom_gen != alias_gen;
       uint8_t cb_expose_pos = 0;
       uint32_t cb_expose_gen = 0;
+      uint8_t cb_sync_pos = 0;
+      uint32_t cb_sync_gen = 0;
       uint32_t cb_unknown_gen = 0;
 
       list_for_each_entry(const struct hk_cs, cs, &cmdbuf->control_streams,
@@ -2353,21 +2610,49 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
             cb_expose_pos = cs_mark;
          }
 
+         const uint8_t cs_sync_mark =
+            MIN2(cs->sync_event_mark, cc->sync_event_count);
+         if (cs->sync_event_overflow_gen > cb_sync_gen) {
+            hk_dead_clear_drop_general(active, &active_count);
+            cb_sync_gen = cs->sync_event_overflow_gen;
+            cb_sync_pos = MAX2(cb_sync_pos, cs_sync_mark);
+         } else if (cs_sync_mark > cb_sync_pos) {
+            hk_dead_clear_apply_sync_events(active, &active_count,
+                                            cc->sync_events, cb_sync_pos,
+                                            cs_sync_mark);
+            cb_sync_pos = cs_sync_mark;
+         }
+
          if ((stripped_total && combined_strip_mask[cur_idx]) ||
              (fused_vdm_stripped && fused_vdm_mask[cur_idx]))
             continue;
 
          if (cs->type == HK_CS_CDM) {
+            /* Normal CDM streams leave compute_attachments.complete == false
+             * because compute_attachments only collects firmware attachment
+             * hints for known meta destinations. Every active dead-clear plane
+             * is proven non-aliased (alias_gen == dev->image_va_alias_gen and
+             * hk_dead_clear_plane_recorded()) and either in an attachment-only
+             * layout or tracked across GENERAL sync events. Cancel on
+             * dead_clear_cdm_unknown / compute_attachments.overflowed, on
+             * overlapping compute_attachments spans, or on storage-capable
+             * GENERAL planes reachable by compute stages. */
             if (active_count > 0) {
-               if (has_comp_atts && !cs->compute_attachments.complete) {
+               if (cs->dead_clear_cdm_unknown ||
+                   cs->compute_attachments.overflowed) {
                   active_count = 0;
-               } else if (cs->compute_attachments.count > 0) {
+               } else {
                   for (unsigned ci = active_count; ci-- > 0;) {
                      const struct hk_dead_clear_cand *c = &active[ci];
                      bool hit = false;
                      u_foreach_bit(pi, c->remaining_mask) {
-                        if (hk_dead_clear_att_set_overlaps_plane(
-                               &cs->compute_attachments, &c->dc->planes[pi])) {
+                        const struct hk_dead_clear_plane *p =
+                           &c->dc->planes[pi];
+                        if ((cs->compute_attachments.count > 0 &&
+                             hk_dead_clear_att_set_overlaps_plane(
+                                &cs->compute_attachments, p)) ||
+                            (p->general_layout && p->storage_capable &&
+                             (c->plane_reach[pi] & HK_CSYNC_COMPUTE) != 0)) {
                            hit = true;
                            break;
                         }
@@ -2386,8 +2671,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          if (active_count > 0) {
             const bool vdm_atts_unknown =
                has_frag_atts ? !cs->fragment_attachments.complete
-                             : (alias_att_bloom_stale ||
-                                cs->sync.att_bloom == UINT64_MAX);
+                             : cs->sync.att_bloom == UINT64_MAX;
             if (vdm_atts_unknown) {
                active_count = 0;
             } else {
@@ -2407,6 +2691,23 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
 
                for (unsigned ci = active_count; ci-- > 0;) {
                   struct hk_dead_clear_cand *c = &active[ci];
+                  if (cs->m5_shader_writes_memory && c->has_general) {
+                     bool shader_waw = false;
+                     u_foreach_bit(pi, c->remaining_mask) {
+                        const struct hk_dead_clear_plane *p =
+                           &c->dc->planes[pi];
+                        if (p->general_layout && p->storage_capable &&
+                            (c->plane_reach[pi] &
+                             (HK_CSYNC_PRE_FRAG | HK_CSYNC_FRAG)) != 0) {
+                           shader_waw = true;
+                           break;
+                        }
+                     }
+                     if (shader_waw) {
+                        hk_dead_clear_cand_drop(active, &active_count, ci);
+                        continue;
+                     }
+                  }
                   uint16_t consumed = 0;
                   if (consumer_ok) {
                      u_foreach_bit(pi, c->remaining_mask) {
@@ -2417,7 +2718,9 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                   }
 
                   const uint16_t left_mask = c->remaining_mask & ~consumed;
-                  bool conflict = false;
+                  /* Exact consumption does not consult att_bloom. Never
+                   * carry an unmatched plane across a stale bloom. */
+                  bool conflict = left_mask && alias_att_bloom_stale;
                   u_foreach_bit(pi, left_mask) {
                      if (hk_dead_clear_vdm_touches_plane(cs, has_frag_atts,
                                                          is_fused_prod,
@@ -2465,15 +2768,25 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                                            cb_expose_pos, dc_mark);
                cb_expose_pos = dc_mark;
             }
+            const uint8_t dc_sync_mark =
+               MIN2(dc->sync_event_mark, cc->sync_event_count);
+            if (dc->sync_event_overflow_gen > cb_sync_gen) {
+               hk_dead_clear_drop_general(active, &active_count);
+               cb_sync_gen = dc->sync_event_overflow_gen;
+               cb_sync_pos = MAX2(cb_sync_pos, dc_sync_mark);
+            } else if (dc_sync_mark > cb_sync_pos) {
+               hk_dead_clear_apply_sync_events(active, &active_count,
+                                               cc->sync_events, cb_sync_pos,
+                                               dc_sync_mark);
+               cb_sync_pos = dc_sync_mark;
+            }
 
             bool intact =
                dc->plane_count > 0 && dc->plane_count <= HK_DEAD_CLEAR_MAX_PLANES;
             for (unsigned pi = 0; pi < dc->plane_count && intact; ++pi) {
                const struct hk_dead_clear_plane *p = &dc->planes[pi];
-               if (!p->alias_gen_valid || p->alias_gen != alias_gen ||
-                   !hk_dead_clear_plane_recorded(p)) {
+               if (!hk_dead_clear_plane_recorded(dev, p, alias_gen))
                   intact = false;
-               }
             }
             if (intact) {
                if (active_count == HK_DEAD_CLEAR_MAX_ACTIVE) {
@@ -2481,13 +2794,24 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                           (HK_DEAD_CLEAR_MAX_ACTIVE - 1) * sizeof(active[0]));
                   active_count--;
                }
-               active[active_count++] = (struct hk_dead_clear_cand){
+               struct hk_dead_clear_cand *cand = &active[active_count++];
+               *cand = (struct hk_dead_clear_cand){
                   .prod_idx = cur_idx,
                   .dc = dc,
                   .remaining_mask =
                      (uint16_t)BITFIELD_MASK(dc->plane_count),
+                  .plane_avail_mask = 0,
+                  .has_general = false,
                   .consumer_count = 0,
                };
+               for (unsigned pi = 0; pi < dc->plane_count; ++pi) {
+                  const struct hk_dead_clear_plane *p = &dc->planes[pi];
+                  cand->plane_reach[pi] =
+                     p->kind == HK_DEAD_CLEAR_COLOR
+                        ? HK_CSYNC_COLOR
+                        : (HK_CSYNC_EARLY_Z | HK_CSYNC_LATE_Z);
+                  cand->has_general |= p->general_layout;
+               }
             }
          }
       }
@@ -2499,6 +2823,12 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          hk_dead_clear_cancel_ranges(active, &active_count,
                                      cc->att_only_expose_ranges, cb_expose_pos,
                                      cc->att_only_expose_count);
+      }
+      if (cc->sync_event_overflow_gen > cb_sync_gen) {
+         hk_dead_clear_drop_general(active, &active_count);
+      } else if (cc->sync_event_count > cb_sync_pos) {
+         hk_dead_clear_apply_sync_events(active, &active_count, cc->sync_events,
+                                         cb_sync_pos, cc->sync_event_count);
       }
    }
 
@@ -8316,6 +8646,8 @@ hk_queue_materialize_ts_aliases(
                scs->timestamp.end = *hk_cs_end_alias_get(src_cs, a);
                scs->att_only_expose_mark = dst_cs->att_only_expose_mark;
                scs->att_only_expose_gen = dst_cs->att_only_expose_gen;
+               scs->sync_event_mark = dst_cs->sync_event_mark;
+               scs->sync_event_overflow_gen = dst_cs->sync_event_overflow_gen;
                scs->zclear_unknown_gen = dst_cs->zclear_unknown_gen;
                scs->sync.seq = ++seq;
                scs->sync.submit_slot = submit_slot++;
@@ -8388,6 +8720,17 @@ hk_queue_materialize_ts_aliases(
             if (dst_cs->sync.skip_fallback[sq]) {
                dst_cs->sync.skip_fallback[sq] = hk_ts_mat_remap_cs(
                   dst_cs->sync.skip_fallback[sq], old_map, new_map, cb_streams);
+            }
+         }
+         if (dst_cs->sync.cdm_ro_fallback.cut) {
+            struct hk_cs *car = hk_ts_mat_last_carrier_up_to(
+               dst_cs->sync.cdm_ro_fallback.cut, old_map, car_prefix,
+               cb_streams);
+            dst_cs->sync.cdm_ro_fallback.cut = hk_ts_mat_remap_cs(
+               dst_cs->sync.cdm_ro_fallback.cut, old_map, new_map, cb_streams);
+            if (car) {
+               dst_cs->sync.cdm_ro_fallback.cut = hk_sync_later(
+                  dst_cs->sync.cdm_ro_fallback.cut, car);
             }
          }
          if (dst_cs->sync.dep_cdm_vdm_ta.cut) {
@@ -9984,9 +10327,13 @@ check_ts_aliases:
     * wait records. Skip the external-wait query when this submission carries
     * no signals and uses no heap slots, since external_wait_in_flight only
     * governs the purity of what others wait for. */
-   const bool external_wait_in_flight =
-      (submit->signal_count > 0 || heap_slots) &&
-      hk_queue_has_pending_external_wait(dev, queue);
+   struct hk_gpu_wait_ext_source prior_ext = {0};
+   bool prior_ext_ok = true;
+   bool external_wait_in_flight = false;
+   if (submit->signal_count > 0 || heap_slots) {
+      prior_ext_ok = hk_queue_prior_ext_wait_source(dev, queue, &prior_ext);
+      external_wait_in_flight = !prior_ext_ok || prior_ext.point != 0;
+   }
    const bool waits_gpu_internal =
       !heap_slots_external && hk_queue_submit_waits_internal(dev, queue, submit);
    const bool pure_gpu_internal =
@@ -9994,12 +10341,35 @@ check_ts_aliases:
 
    /* Copy materialized external wait fences (e.g. vkAcquireNextImageKHR) onto
     * queue->drm.ext_wait_syncobj before submission when host_qreset is enabled,
-    * so later host_qreset checks observe wait signalling directly without
-    * changing external_wait_point or pure_gpu_internal semantics. */
+    * so later host_qreset, cover_inputs_ready, and pure_gpu_internal checks
+    * observe wait signalling directly without waiting for unrelated in-flight
+    * GPU work on this queue. Never mark an unmaterialized wait as covered. */
    uint64_t ext_wait_new_point = 0;
    const bool ext_wait_tracked =
       !waits_gpu_internal && !heap_slots_external &&
+      p_atomic_read(&queue->drm.pending_external_wait_point) != UINT64_MAX &&
       hk_queue_track_external_waits(dev, queue, submit, &ext_wait_new_point);
+
+   /* When this submission's external wait (and any prior pending external wait
+    * on this queue) is wholly represented by a single wait-only syncobj point,
+    * attach that source to signalled timelines/binaries so downstream queues
+    * clear taint as soon as the external wait signals instead of waiting for
+    * GPU retirement. */
+   struct hk_gpu_wait_ext_source signal_ext = {0};
+   if (submit->signal_count > 0 && !pure_gpu_internal && !any_uses_events &&
+       !bound && !heap_slots_external && prior_ext_ok) {
+      if (waits_gpu_internal) {
+         if (prior_ext.queue && prior_ext.point)
+            signal_ext = prior_ext;
+      } else if (ext_wait_tracked && ext_wait_new_point != 0 &&
+                 (!prior_ext.queue || !prior_ext.is_empty)) {
+         signal_ext = (struct hk_gpu_wait_ext_source){
+            .queue = queue,
+            .point = MAX2(prior_ext.point, ext_wait_new_point),
+            .is_empty = false,
+         };
+      }
+   }
 
    bool wait_skip_stack[64];
    bool *wait_skip_heap = NULL;
@@ -11048,7 +11418,10 @@ check_ts_aliases:
             struct drm_asahi_cmd_render_with_prior cmd;
             const char *cover_miss = NULL;
             struct hk_cover_detail detail;
-            struct hk_cover_order order = {.queue = queue};
+            struct hk_cover_order order = {
+               .queue = queue,
+               .waits = &queue->cover_wait_points,
+            };
             if (unlikely(anatomy && dev->cover_notes)) {
                detail.text[0] = 0;
                order.detail = &detail;
@@ -11748,8 +12121,12 @@ check_ts_aliases:
       !flush_sstt && (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
 
+   const struct hk_gpu_wait_ext_source eff_signal_ext =
+      host_owns_signals ? (struct hk_gpu_wait_ext_source){0} : signal_ext;
+
    if (has_signals && (!pure_gpu_internal || host_owns_signals))
-      hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
+      hk_gpu_waits_taint_signals_ext(dev, submit->signal_count,
+                                     submit->signals, eff_signal_ext);
 
    hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count, submit->waits);
    uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
@@ -11900,13 +12277,13 @@ check_ts_aliases:
       host_job = NULL;
    }
    if (has_signals && !forward_signals) {
-      result = hk_queue_finish_submit_signals(
+      result = hk_queue_finish_submit_signals_ext(
          dev, queue, submit, gpu_waits_token, result,
          host_owns_signals ? 0 : signals_ordered,
          host_owns_signals
             ? 0
             : (completion_eligible ? queue->drm.timeline_value : 0),
-         NULL);
+         NULL, eff_signal_ext);
       if (result == VK_SUCCESS && !host_owns_signals && completion_eligible &&
           aurora_progress_anchor && !sib_target) {
          hk_queue_record_host_seq(dev, queue, submit->signal_count,
@@ -12041,10 +12418,10 @@ check_ts_aliases:
    if (forward_signals && !*untouched) {
       hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
                                 host_seq_gens, ARRAY_SIZE(host_seq_gens));
-      result = hk_queue_finish_submit_signals(
+      result = hk_queue_finish_submit_signals_ext(
          dev, queue, submit, 0, result, signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0,
-         queue_signal_timeline);
+         queue_signal_timeline, eff_signal_ext);
       if (result == VK_SUCCESS && completion_eligible &&
           aurora_progress_anchor && !sib_target) {
          hk_queue_record_host_seq(dev, queue, submit->signal_count,
@@ -13210,10 +13587,13 @@ hk_pack_fold_attachments(struct hk_cs *cs, const struct hk_cs *item)
    for (unsigned i = 0; i < item->compute_attachments.count; ++i) {
       const struct drm_asahi_attachment *attachment =
          &item->compute_attachments.list[i];
-      hk_drm_attachment_set_add(&cs->compute_attachments,
-                                attachment->pointer, attachment->size);
+      if (!hk_drm_attachment_set_add(&cs->compute_attachments,
+                                     attachment->pointer, attachment->size))
+         cs->dead_clear_cdm_unknown = true;
    }
    cs->compute_attachments.complete &= item->compute_attachments.complete;
+   cs->dead_clear_cdm_unknown |=
+      item->dead_clear_cdm_unknown || item->compute_attachments.overflowed;
 }
 
 static bool
@@ -16156,7 +16536,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             cmd->cclear.att_only_expose_all_gen++;
          for (uint8_t r_exp = 0; r_exp < source->cclear.att_only_expose_count;
               ++r_exp) {
-            if (cmd->cclear.att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
+            if (cmd->cclear.att_only_expose_count ==
+                HK_CCLEAR_ATT_ONLY_EXPOSE_RANGES) {
                cmd->cclear.att_only_expose_all_gen++;
                break;
             }
@@ -18783,6 +19164,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          for (unsigned j = 0; j < n_pre; ++j) {
             p->pre_cs[j].att_only_expose_mark = p->cs.att_only_expose_mark;
             p->pre_cs[j].att_only_expose_gen = p->cs.att_only_expose_gen;
+            p->pre_cs[j].sync_event_mark = p->cs.sync_event_mark;
+            p->pre_cs[j].sync_event_overflow_gen =
+               p->cs.sync_event_overflow_gen;
             p->pre_cs[j].zclear_unknown_gen = p->cs.zclear_unknown_gen;
             p->pre_cs[j].sync.seq = ++seq;
             list_addtail(&p->pre_cs[j].node, &p->cmd.control_streams);
@@ -18806,6 +19190,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             lcs->timestamp.end = lead_req;
             lcs->att_only_expose_mark = p->cs.att_only_expose_mark;
             lcs->att_only_expose_gen = p->cs.att_only_expose_gen;
+            lcs->sync_event_mark = p->cs.sync_event_mark;
+            lcs->sync_event_overflow_gen = p->cs.sync_event_overflow_gen;
             lcs->zclear_unknown_gen = p->cs.zclear_unknown_gen;
             lcs->sync.seq = ++seq;
             lcs->sync.kind = HK_SYNC_STAMP;
@@ -18830,6 +19216,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          for (unsigned j = 0; j < n_post; ++j) {
             p->post_cs[j].att_only_expose_mark = p->cs.att_only_expose_mark;
             p->post_cs[j].att_only_expose_gen = p->cs.att_only_expose_gen;
+            p->post_cs[j].sync_event_mark = p->cs.sync_event_mark;
+            p->post_cs[j].sync_event_overflow_gen =
+               p->cs.sync_event_overflow_gen;
             p->post_cs[j].zclear_unknown_gen = p->cs.zclear_unknown_gen;
             p->post_cs[j].sync.seq = ++seq;
             hk_render_pack_bind_post_cuts(&p->post_cs[j], &p->cs, p->pre_cs,
@@ -18857,6 +19246,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                scs->timestamp.end = overflow_reqs[j];
                scs->att_only_expose_mark = p->cs.att_only_expose_mark;
                scs->att_only_expose_gen = p->cs.att_only_expose_gen;
+               scs->sync_event_mark = p->cs.sync_event_mark;
+               scs->sync_event_overflow_gen = p->cs.sync_event_overflow_gen;
                scs->zclear_unknown_gen = p->cs.zclear_unknown_gen;
                scs->sync.seq = ++seq;
                scs->sync.kind = HK_SYNC_STAMP;
@@ -19197,6 +19588,20 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                                              target, carrier_addr, carrier_cpu,
                                              carrier_len, &built))
          return false;
+      w->cclear.sync_event_overflow_gen =
+         cmds[i]->cclear.sync_event_overflow_gen;
+      w->cclear.sync_event_count = cmds[i]->cclear.sync_event_count;
+      if (w->cclear.sync_event_count) {
+         memcpy(w->cclear.sync_events, cmds[i]->cclear.sync_events,
+                w->cclear.sync_event_count * sizeof(w->cclear.sync_events[0]));
+      }
+      list_for_each_entry(struct hk_cs, wcs, &w->control_streams, node) {
+         if (wcs->sync.kind == HK_SYNC_STAMP && wcs->addr == carrier_addr &&
+             wcs->sync_event_mark == 0 && wcs->sync_event_overflow_gen == 0) {
+            wcs->sync_event_mark = target->sync_event_mark;
+            wcs->sync_event_overflow_gen = target->sync_event_overflow_gen;
+         }
+      }
       cs_off += built;
       commands[i] = &w->vk;
    }
@@ -20300,10 +20705,31 @@ static bool
 hk_single_queue_has_unsignalled_wait(struct hk_device *dev,
                                      struct hk_queue *queue)
 {
-   return hk_single_queue_wait_points_pending(
-      dev, queue, &queue->drm.unsignalled_wait_point,
-      &queue->drm.unsignalled_empty_wait_point,
-      &queue->drm.unsignalled_sparse_wait_point);
+   if (hk_single_queue_wait_points_pending(
+          dev, queue, &queue->drm.unsignalled_uncovered_wait_point,
+          &queue->drm.unsignalled_empty_wait_point,
+          &queue->drm.unsignalled_sparse_wait_point))
+      return true;
+
+   const uint64_t ept = p_atomic_read(&queue->drm.unsignalled_ext_wait_point);
+   if (unlikely(ept)) {
+      uint64_t done = 0;
+      if (queue->drm.ext_wait_syncobj &&
+          drmSyncobjQuery(dev->dev.fd, &queue->drm.ext_wait_syncobj, &done,
+                          1) == 0 &&
+          done >= ept) {
+         uint64_t expected = ept;
+         if (!__atomic_compare_exchange_n(
+                &queue->drm.unsignalled_ext_wait_point, &expected, 0, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
+             expected != 0)
+            return true;
+      } else {
+         return true;
+      }
+   }
+
+   return false;
 }
 
 bool
@@ -20338,21 +20764,19 @@ hk_device_has_pending_external_wait(struct hk_device *dev,
    return false;
 }
 
-/* Whether a submission on any queue still has an unsignalled external wait,
- * materialized or not. */
-static bool
-hk_device_has_unsignalled_wait(struct hk_device *dev, struct hk_queue *queue)
+/* Whether `queue` still has an unsignalled external wait, an unmaterialized
+ * external wait, or a pending host VkEvent wait that could order a future
+ * host/external write ahead of work submitted now. Once a tracked materialized
+ * external wait (such as vkAcquireNextImageKHR) has signalled on
+ * ext_wait_syncobj, any external write ordered before it has already happened,
+ * even if the GPU work waiting on it is still in flight. */
+bool
+hk_queue_has_pending_external_wait_for_pure_gpu(struct hk_device *dev,
+                                                struct hk_queue *queue)
 {
-   if (hk_single_queue_has_unsignalled_wait(dev, queue))
-      return true;
-   if (dev->vk.queues.next) {
-      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
-         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
-         if (other != queue && hk_single_queue_has_unsignalled_wait(dev, other))
-            return true;
-      }
-   }
-   return false;
+   return hk_queue_has_pending_external_wait_for_qreset(dev, queue) ||
+          hk_single_queue_has_pending_external_wait_atomic(dev, queue) ||
+          hk_single_queue_has_pending_host_wait(dev, queue);
 }
 
 /* Whether a wait is unsignalled and not proven to be for this device's own GPU
@@ -20636,13 +21060,21 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
    const bool gen1_as_wait_added = gen1_as_prep_ctx.wait_added;
+   /* hk_g17p_storage_submit_prepare() only splices internal image-decompression
+    * command buffers and leaves submit->waits untouched; hk_gen1_as_table_*
+    * appends at most one internal wait at index submit->wait_count. */
+   const bool waits_match_orig =
+      gen1_as_wait_added
+         ? (effective_submit->wait_count == submit->wait_count + 1)
+         : (effective_submit->waits == submit->waits &&
+            effective_submit->wait_count == submit->wait_count);
    uint64_t effective_waits_internal_mask = waits_internal_mask;
-   if (gen1_as_wait_added && !storage_wrapped && submit->wait_count < 64)
+   if (gen1_as_wait_added && waits_match_orig && submit->wait_count < 64)
       effective_waits_internal_mask |= BITFIELD64_BIT(submit->wait_count);
    queue->waits_classified_active =
-      !storage_wrapped && (!gen1_as_wait_added || submit->wait_count < 64);
+      waits_match_orig && (!gen1_as_wait_added || submit->wait_count < 64);
    queue->waits_known_internal_active =
-      !storage_wrapped && !submit_has_external_wait;
+      waits_match_orig && !submit_has_external_wait;
    queue->waits_internal_mask = effective_waits_internal_mask;
    queue->waits_known_internal_waits = effective_submit->waits;
    queue->waits_known_internal_wait_count = effective_submit->wait_count;
@@ -20662,23 +21094,44 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    const bool check_bindings =
       dev->vk.enabled_features.sparseBinding &&
       (submit_flags & (HK_CMD_SUBMIT_HAS_CCLEAR | HK_CMD_SUBMIT_HAS_ZCLEAR));
-   const bool ready = (cover || check_bindings) && !storage_wrapped &&
-                      !force_full_lazy_twins && !submit_has_external_wait &&
-                      !hk_device_has_unsignalled_wait(dev, queue);
+   bool ready = false;
+   if ((cover || check_bindings) &&
+       !submit_has_host_wait && !submit_has_external_wait &&
+       !submit_has_unmaterialized_wait) {
+      /* Any semaphore signalled by a queue with a pending external wait,
+       * unmaterialized wait, or host VkEvent wait is excluded from
+       * HK_GPU_WAIT_CLASS_GPU_SUBMITTED and already caught as
+       * submit_has_external_wait above, so only this queue's own prior
+       * waits can order a future host or sparse write ahead of this submit. */
+      ready = !hk_single_queue_has_pending_host_wait(dev, queue) &&
+              !hk_single_queue_has_pending_external_wait_atomic(dev, queue) &&
+              !hk_single_queue_has_unsignalled_wait(dev, queue);
+   }
    queue->cover_inputs_ready = cover && ready;
    queue->clear_bindings_ready = !check_bindings || ready;
+   queue->cover_wait_points.count = 0;
+   if ((cover || (submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) &&
+       submit->wait_count > 0) {
+      hk_gpu_waits_collect_ordered_points(dev, submit->wait_count,
+                                          submit->waits,
+                                          &queue->cover_wait_points);
+   }
    struct hk_cover_shadow *pending_copies = NULL;
    struct hk_cover_shadow *claimed_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
-         hk_cover_prepare_copies((struct hk_cmd_buffer *)submit->command_buffers[i],
-                                 i, queue->cover_inputs_ready, &pending_copies,
-                                 &claimed_copies, queue);
+         hk_cover_prepare_copies_ordered(
+            (struct hk_cmd_buffer *)submit->command_buffers[i], i,
+            queue->cover_inputs_ready, &pending_copies, &claimed_copies, queue,
+            &queue->cover_wait_points);
    }
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
    queue->force_full_agx2_barriers = force_full_agx2_barriers;
    queue->sparse_inputs_waited = sparse_inputs_waited;
+   queue->drm.last_submit_ext_wait_tracked = false;
+   queue->drm.last_submit_ext_wait_uncovered = false;
+   queue->drm.last_submit_ext_wait_point = 0;
    uint64_t prev_host_wait = 0, prev_external_wait = 0;
    if (unlikely(submit_has_host_wait)) {
       prev_host_wait =
@@ -20695,6 +21148,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->force_full_agx2_barriers = false;
    queue->cover_pending = NULL;
    queue->cover_submit = NULL;
+   queue->cover_wait_points.count = 0;
    const uint64_t cover_submit_point =
       result == VK_SUCCESS && queue->drm.timeline_value > prev_timeline
          ? queue->drm.timeline_value : 0;
@@ -20724,6 +21178,18 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       const uint64_t sparse_point =
          result == VK_SUCCESS ? queue->drm.sparse_wait_external_point : 0;
       hk_atomic_max_u64(&queue->drm.unsignalled_wait_point, point);
+      if (point != 0) {
+         if (queue->drm.last_submit_ext_wait_tracked &&
+             !queue->drm.last_submit_ext_wait_uncovered &&
+             queue->drm.last_submit_ext_wait_point != 0 &&
+             !submit_has_unmaterialized_wait) {
+            hk_atomic_max_u64(&queue->drm.unsignalled_ext_wait_point,
+                              queue->drm.last_submit_ext_wait_point);
+         } else {
+            hk_atomic_max_u64(&queue->drm.unsignalled_uncovered_wait_point,
+                              point);
+         }
+      }
       hk_atomic_max_u64(&queue->drm.unsignalled_empty_wait_point, empty_point);
       hk_atomic_max_u64(&queue->drm.unsignalled_sparse_wait_point,
                         sparse_point);
@@ -21273,7 +21739,7 @@ hk_queue_create(struct hk_device *dev,
    const bool is_video =
       !kick &&
       (pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
-       VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
+       (VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_VIDEO_DECODE_BIT_KHR)) != 0;
    if (is_video) {
       queue->is_video_encode = true;
       p_atomic_set(&queue->drm.id, UINT32_MAX);

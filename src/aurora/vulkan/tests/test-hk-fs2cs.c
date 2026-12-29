@@ -4964,6 +4964,45 @@ check_multidraw_and_multitri_deferral(void)
       }
    }
 
+   /* A blended quad on a tiny target stays a render on M5, and only there. One
+    * triangle, an opaque quad and a larger target are dispatches as before. A
+    * partial write mask reads the target like blending does. */
+   static const struct {
+      uint32_t w, h, count;
+      bool blend, partial_mask, m5_render;
+   } tiny[] = {
+      {64, 64, 6, true, false, true},
+      {128, 128, 6, true, false, true},
+      {128, 128, 6, false, true, true},
+      {128, 128, 9, true, false, true},
+      {128, 129, 6, true, false, false},
+      {256, 256, 6, true, false, false},
+      {64, 64, 3, true, false, false},
+      {128, 128, 6, false, false, false},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      dev->dev.chip = chips[c];
+      for (unsigned i = 0; i < ARRAY_SIZE(tiny); ++i) {
+         const uint32_t w = tiny[i].w, h = tiny[i].h;
+         img->vk.extent = (VkExtent3D){w, h, 1};
+         render->area = (VkRect2D){{0, 0}, {w, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, w, h, 0.0f, 1.0f};
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         dyn->cb.attachments[0].blend_enable = tiny[i].blend;
+         dyn->cb.attachments[0].write_mask = tiny[i].partial_mask ? 0x7 : 0xf;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.draw_count = 0;
+         const bool deferred =
+            !tiny[i].m5_render || !agx_chip_g17_m5(chips[c]);
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, tiny[i].count, 1, 0, 0,
+                                       0) == deferred);
+         /* A refused draw leaves nothing behind. */
+         CHECK(cmd->state.fs2cs.pending == deferred);
+         CHECK(cmd->state.fs2cs.draw_count == (deferred ? 1 : 0));
+      }
+   }
+
    free(cmd->state.fs2cs.multidraw);
    free(iview);
    free(img);

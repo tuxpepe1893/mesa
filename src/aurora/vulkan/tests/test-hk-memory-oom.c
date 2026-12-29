@@ -1479,11 +1479,14 @@ main(void)
    vk_object_base_init(&dev->vk, &cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
    cmd.vk.pool = &cmd_pool.vk;
    util_dynarray_init(&cmd.large_bos, NULL);
+   util_dynarray_init(&cmd.pool_large_bos, NULL);
    struct agx_ptr slow = hk_pool_alloc_from_slow(
       &cmd, &cmd.uploader.main, HK_CMD_BO_SIZE + 4096, 16, HK_CMD_BO_MAIN);
    assert(slow.cpu == NULL && slow.gpu == 0);
    assert(cmd.vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(util_dynarray_num_elements(&cmd.large_bos, struct agx_bo *) == 0);
+   assert(util_dynarray_num_elements(&cmd.pool_large_bos, struct agx_bo *) == 0);
+   util_dynarray_fini(&cmd.pool_large_bos);
    util_dynarray_fini(&cmd.large_bos);
    agx_bo_cache_evict_all(&dev->dev);
    assert(!pinned && !dev->dev.bo_cache.size);

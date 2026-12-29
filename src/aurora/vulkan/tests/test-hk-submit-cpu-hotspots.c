@@ -756,6 +756,104 @@ test_uvs_stale(void)
    printf("PASS test_uvs_stale\n");
 }
 
+static void
+test_fast_link_l2_and_ordered_hazard_and_pass_merge(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+
+   /* 1. 64-entry direct-mapped L2 fast_link_{vs,fs} cache: cycle 16 VS and 16
+    * FS shaders (> 4-entry recent[] MRU), then hide shader->linked.fast_count
+    * to prove all 16 are served from the L2 cache without table lookups. */
+   struct hk_shader vs[16], fs[16];
+   struct hk_linked_shader vs_linked[16], fs_linked[16];
+   struct hk_fast_link_key_vs vs_keys[16];
+   struct hk_fast_link_key_fs fs_keys[16];
+   memset(vs, 0, sizeof(vs));
+   memset(fs, 0, sizeof(fs));
+   memset(vs_linked, 0, sizeof(vs_linked));
+   memset(fs_linked, 0, sizeof(fs_linked));
+   memset(vs_keys, 0, sizeof(vs_keys));
+   memset(fs_keys, 0, sizeof(fs_keys));
+
+   for (unsigned i = 0; i < 16; ++i) {
+      vs[i].info.stage = MESA_SHADER_VERTEX;
+      vs_keys[i].prolog.hw = true;
+      vs_keys[i].prolog.uniform_base = i + 1;
+      seed_fast_link_variant(&vs[i], &vs_linked[i], &vs_keys[i],
+                             sizeof(vs_keys[i]));
+      CHECK(hk_update_fast_linked(&f.cmd, &vs[i], &vs_keys[i]));
+
+      fs[i].info.stage = MESA_SHADER_FRAGMENT;
+      fs_keys[i].nr_samples_shaded = 1;
+      fs_keys[i].prolog.api_sample_mask = (uint8_t)(0xe0 | i);
+      fs_keys[i].epilog.nr_samples = 1;
+      seed_fast_link_variant(&fs[i], &fs_linked[i], &fs_keys[i],
+                             sizeof(fs_keys[i]));
+      CHECK(hk_update_fast_linked(&f.cmd, &fs[i], &fs_keys[i]));
+   }
+
+   for (unsigned i = 0; i < 16; ++i) {
+      vs[i].linked.fast_count = 0;
+      fs[i].linked.fast_count = 0;
+   }
+
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      for (unsigned i = 0; i < 16; ++i) {
+         CHECK(hk_update_fast_linked(&f.cmd, &vs[i], &vs_keys[i]));
+         CHECK(f.cmd.state.gfx.linked[MESA_SHADER_VERTEX] == &vs_linked[i]);
+         CHECK(hk_update_fast_linked(&f.cmd, &fs[i], &fs_keys[i]));
+         CHECK(f.cmd.state.gfx.linked[MESA_SHADER_FRAGMENT] == &fs_linked[i]);
+      }
+   }
+
+   /* Negative: graphics state invalidation bumps L2 cache_gen so stale entries
+    * are ignored until repopulated. */
+   const uint32_t vs_gen_before = f.cmd.state.gfx.fast_link_vs.cache_gen;
+   const uint32_t fs_gen_before = f.cmd.state.gfx.fast_link_fs.cache_gen;
+   f.cmd.used_gfx = true;
+   hk_cmd_invalidate_graphics_state(&f.cmd);
+   CHECK(f.cmd.state.gfx.fast_link_vs.cache_gen != vs_gen_before);
+   CHECK(f.cmd.state.gfx.fast_link_fs.cache_gen != fs_gen_before);
+
+   /* 2. O(1) hk_m5_ordered_draw_hazard() fast path (positive + negative). */
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) == NULL);
+
+   gfx->shaders_write_memory = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) != NULL);
+   gfx->shaders_write_memory = false;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) == NULL);
+
+   /* Direct untracked FS bind fallback (variant_flags_valid == false). */
+   struct hk_api_shader *direct_fs =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 1));
+   CHECK(direct_fs != NULL);
+   direct_fs->vk.stage = MESA_SHADER_FRAGMENT;
+   direct_fs->variants[0].info.writes_external_memory = true;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = direct_fs;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) != NULL);
+   gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+   free(direct_fs);
+
+   f.cmd.state.m5_ordered_split = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) != NULL);
+   f.cmd.state.m5_ordered_split = false;
+
+   /* 3. hk_pass_merge_buf_reads_add() containment fast path (positive +
+    * negative). */
+   struct hk_cs cs;
+   memset(&cs, 0, sizeof(cs));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1000, 0x2000));
+   CHECK(cs.pass_merge_buf_read_count == 1);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1200, 0x1800));
+   CHECK(cs.pass_merge_buf_read_count == 1);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x3000, 0x4000));
+   CHECK(cs.pass_merge_buf_read_count == 2);
+
+   printf("PASS test_fast_link_l2_and_ordered_hazard_and_pass_merge\n");
+}
+
 int
 main(void)
 {
@@ -764,5 +862,6 @@ main(void)
    test_vs_link_key_build_equivalence();
    test_uvs_fs_masks();
    test_uvs_stale();
+   test_fast_link_l2_and_ordered_hazard_and_pass_merge();
    return 0;
 }

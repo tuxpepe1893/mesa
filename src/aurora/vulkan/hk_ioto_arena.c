@@ -23,13 +23,13 @@ hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
    struct hk_ioto_arena *arena = &cmd->ioto;
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
-   hk_cmd_pool_free_ioto_span(pool, arena->span);
    if (arena->retired_spans.next) {
-      list_for_each_entry_safe(struct hk_vdm_allocation, span,
-                               &arena->retired_spans, link) {
-         list_del(&span->link);
-         hk_cmd_pool_free_ioto_span(pool, span);
-      }
+      /* First, so that the pool reuses the spans in the same order. */
+      if (arena->span)
+         list_add(&arena->span->link, &arena->retired_spans);
+      hk_cmd_pool_free_ioto_span_list(pool, &arena->retired_spans);
+   } else if (arena->span) {
+      hk_cmd_pool_free_ioto_span(pool, arena->span);
    }
    memset(arena, 0, sizeof(*arena));
 }

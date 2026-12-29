@@ -1278,7 +1278,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
-   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+   .support_indirect_outputs =
+      (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES) |
+      BITFIELD_BIT(MESA_SHADER_MESH),
    /* Compiler range bound covers M5's native eight-sample path. Device
     * properties retain each chip's supported sample counts. */
    .max_samples = 8,

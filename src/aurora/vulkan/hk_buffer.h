@@ -58,6 +58,9 @@ struct hk_buffer {
    /** Whether va_bind_node is in the backing memory's buffer tree. */
    bool va_bind_tracked;
 
+   /** True once hk_sync_note_buffer_va_bind() has run for this buffer. */
+   bool va_bind_checked;
+
    struct hk_device_memory *alias_fd_mem;
 
    /** Reserved VA for sparse buffers, NULL otherwise. */

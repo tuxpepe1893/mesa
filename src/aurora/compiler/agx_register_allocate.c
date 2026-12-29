@@ -827,21 +827,26 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
          if (ra_class_for_index(I->dest[d]) != RA_GPR)
             continue;
 
-         /* Live range splits allocate at power-of-two granularity. Round up
-          * destination sizes (temporarily) to powers-of-two.
-          */
-         unsigned real_width = info->widths[I->dest[d].value];
-         unsigned pot_width = util_next_power_of_two(real_width);
+         /* agx_demand_info_init() already rounded each non-zero GPR SSA width
+          * up to the next power of two for live-range splitting; remat=true
+          * leaves rematerializable widths at 0, which still incur a transient
+          * 1-half demand on the defining instruction. */
+         const unsigned width = info->widths[I->dest[d].value];
+         assert(util_is_power_of_two_or_zero(width));
 
-         demand += pot_width;
-         late_kill_count += (pot_width - real_width);
+         if (width) {
+            demand += width;
+         } else {
+            demand += 1;
+            late_kill_count += 1;
+         }
 
          /* An unread M5 query-entry result dies right after its write. */
          if (I->op == AGX_OPCODE_ENTER_QUERY_M5) {
             if (!info->read)
                info->read = agx_values_read(ctx);
             if (!BITSET_TEST(info->read, I->dest[d].value))
-               late_kill_count += real_width;
+               late_kill_count += width;
          }
       }
 
@@ -5468,8 +5473,9 @@ static uint8_t *agx_compute_loop_depths(const agx_context *ctx,
                                         unsigned *nr_blocks_out);
 
 void
-agx_ra(agx_context *ctx)
+agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
 {
+   const unsigned alloc_before = ctx->alloc;
    ctx->uniforms_written = agx_has_uniform_store(ctx);
    agx_lower_agx3b_atomic_returns(ctx);
 
@@ -5697,7 +5703,8 @@ agx_ra(agx_context *ctx)
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
     */
-   agx_compute_liveness(ctx);
+   if (!liveness_valid || ctx->alloc != alloc_before)
+      agx_compute_liveness(ctx);
    unsigned effective_demand = agx_calc_register_demand(ctx, false);
 
    /* Optional 576-thread occupancy cap for moderate-pressure AGX3B cube/cube-array
@@ -5823,6 +5830,15 @@ agx_ra(agx_context *ctx)
       agx_spill(ctx, max_possible_regs, remat);
       if (ctx->ra_failed)
          return;
+
+      /* Exact early-abort before post-spill LICM/CSE/RA when this remat-cap
+       * trial cannot fall back on ra_failed and already spilled to memory while
+       * the caller's pack gate requires zero spills. */
+      if (spilling && ctx->ra_gate_require_zero_spills &&
+          !ctx->sampled_cap_applied && ctx->occupancy_remat_cap != 0) {
+         ctx->ra_gate_rejected = true;
+         return;
+      }
 
       /* Exact early-abort for optional sampled-compute caps: every memory MOV
        * inserted by agx_spill() lowers 1:1 to STACK_STORE / STACK_LOAD in
@@ -5997,7 +6013,7 @@ agx_ra(agx_context *ctx)
                 agx_opt_cse_uniform_dom(ctx, licm_demand, licm_file))
                effective_demand = agx_calc_register_demand(ctx, false);
             if (effective_demand <= licm_demand &&
-                agx_opt_cse_bounded_cap(ctx, licm_demand))
+                agx_opt_cse_bounded_cap_with_liveness(ctx, licm_demand))
                effective_demand = agx_calc_register_demand(ctx, false);
          }
          assert(effective_demand <= max_possible_regs &&
@@ -6024,6 +6040,21 @@ agx_ra(agx_context *ctx)
          effective_demand = agx_calc_register_demand(ctx, false);
          assert(effective_demand <= max_possible_regs &&
                 "mov_imm16 pairing demand invariant");
+      }
+   }
+
+   /* Exact pre-assignment early-abort for occupancy-remat trials where no
+    * ra_failed fallback can trigger: physical allocation can only raise
+    * max_reg + 1 >= effective_demand and cannot remove existing scratch. */
+   if (!ctx->sampled_cap_applied && ctx->occupancy_remat_cap != 0) {
+      if ((ctx->ra_gate_max_gprs && effective_demand > ctx->ra_gate_max_gprs) ||
+          (ctx->ra_gate_require_zero_spills &&
+           (spilling || ctx->scratch_size_B > 0)) ||
+          (ctx->ra_gate_min_threads && !ctx->ra_gate_allow_192_cut &&
+           agx_occupancy_for_register_count(effective_demand).max_threads <
+              ctx->ra_gate_min_threads)) {
+         ctx->ra_gate_rejected = true;
+         return;
       }
    }
 
@@ -7440,6 +7471,12 @@ cleanup:
    free(web_matrix_group);
    if (ra_slab != (uint8_t *)ra_stack_slab)
       free(ra_slab);
+}
+
+void
+agx_ra(agx_context *ctx)
+{
+   agx_ra_with_liveness(ctx, false);
 }
 
 /* Optional occupancy-cap spill cost guard.

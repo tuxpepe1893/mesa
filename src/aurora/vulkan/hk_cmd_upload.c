@@ -35,17 +35,42 @@ hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
 static inline uint64_t
 hk_root_hash_span(uint64_t h, const uint8_t *p, size_t len)
 {
+   const uint64_t k0 = UINT64_C(0x9e3779b97f4a7c15);
+   const uint64_t k1 = UINT64_C(0xbf58476d1ce4e5b9);
+   const uint64_t k2 = UINT64_C(0x94d049bb133111eb);
+   const uint64_t k3 = UINT64_C(0x2545f4914f6cdd1d);
    size_t off = 0;
+
+   if (len >= 32) {
+      uint64_t h0 = h;
+      uint64_t h1 = h ^ k1;
+      uint64_t h2 = h ^ k2;
+      uint64_t h3 = h ^ k3;
+      do {
+         uint64_t v0, v1, v2, v3;
+         memcpy(&v0, p + off, 8);
+         memcpy(&v1, p + off + 8, 8);
+         memcpy(&v2, p + off + 16, 8);
+         memcpy(&v3, p + off + 24, 8);
+         h0 = (h0 ^ v0) * k0;
+         h1 = (h1 ^ v1) * k1;
+         h2 = (h2 ^ v2) * k2;
+         h3 = (h3 ^ v3) * k3;
+         off += 32;
+      } while (off + 32 <= len);
+      h = ((h0 ^ (h1 >> 17)) * k0) ^ ((h2 ^ (h3 >> 19)) * k1);
+   }
+
    while (off + 8 <= len) {
       uint64_t v;
       memcpy(&v, p + off, 8);
-      h = (h ^ v) * UINT64_C(0x9e3779b97f4a7c15);
+      h = (h ^ v) * k0;
       off += 8;
    }
    if (off < len) {
       uint64_t v = 0;
       memcpy(&v, p + off, len - off);
-      h = (h ^ v) * UINT64_C(0x9e3779b97f4a7c15);
+      h = (h ^ v) * k0;
    }
    return h;
 }
@@ -318,6 +343,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
 
    uint32_t root_hash = 0;
    bool root_hash_valid = false;
+   bool skip_history = false;
    if (can_reuse) {
       /* Fast path: check MRU without computing a hash. */
       if (desc->uploaded_root_size >= root_size &&
@@ -336,11 +362,20 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
             desc->uploaded_root_size = root_size;
             desc->uploaded_root_hash_valid = false;
          }
+         desc->root_history_miss_streak = 0;
          hk_root_finish_reuse(cmd, dev, desc, bind_point, verify);
          return desc->uploaded_root.gpu;
       }
 
-      if (desc->root_history_count) {
+      /* Streaming per-draw unique roots (push constants / dynbufs / VBs)
+       * miss the 7-slot LRU on every draw. After 16 consecutive history
+       * misses (strictly > LRU capacity so cyclic sets up to 8 roots always
+       * hit), probe history every 16th draw instead of hashing ~1 KiB on
+       * every draw, and resume full probing immediately on any hit. */
+      const uint16_t miss_streak = desc->root_history_miss_streak;
+      skip_history = miss_streak >= 16u && (miss_streak & 15u) != 0;
+
+      if (desc->root_history_count && !skip_history) {
          root_hash = hk_root_compute_hash(root, bind_point, root_size,
                                           desc->dynamic_buffer_end);
          root_hash_valid = true;
@@ -387,6 +422,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
             desc->uploaded_root_inval_gen = inval_gen;
             desc->uploaded_root_hash = full_match ? hit.hash : root_hash;
             desc->uploaded_root_hash_valid = true;
+            desc->root_history_miss_streak = 0;
             hk_root_finish_reuse(cmd, dev, desc, bind_point, verify);
             return desc->uploaded_root.gpu;
          }
@@ -442,9 +478,15 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    }
 
    if (can_reuse && root_cached) {
-      hk_root_history_demote_mru(desc, bind_point);
+      if (!skip_history)
+         hk_root_history_demote_mru(desc, bind_point);
+      if (desc->root_history_miss_streak < UINT16_MAX - 16u)
+         desc->root_history_miss_streak++;
+      else
+         desc->root_history_miss_streak = 16u;
    } else {
       desc->root_history_count = 0;
+      desc->root_history_miss_streak = 0;
    }
 
    desc->uploaded_root = root_ptr;

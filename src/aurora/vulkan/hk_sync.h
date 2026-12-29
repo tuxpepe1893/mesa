@@ -832,6 +832,13 @@ struct hk_sync_cdm_rec {
    /* Highest VDM ordinal this CDM command depended on (for transitive
     * VDM -> CDM -> VDM execution-chain checks in resolve_exact_cdm_ta()). */
    uint64_t vdm_wait;
+   /* Bloom of optimal storage images written when pure_opt_img is true
+    * (UINT64_MAX if unknown/unsafe). */
+   uint64_t write_img_bloom;
+   /* Device image_va_alias_gen at the time write_img_bloom was captured;
+    * if image_va_alias_gen advances before a later VDM submit checks this
+    * record, write_img_bloom is treated conservatively as UINT64_MAX. */
+   uint64_t write_img_alias_gen;
    /* Bitmask of enum hk_img_dim_bits written when pure_opt_img is true. */
    uint8_t write_img_dims;
    /* True only when every launch in the CDM stream was positively proven to
@@ -956,8 +963,10 @@ struct hk_sync_stream {
    struct hk_cs *vtx_dim_vdm_fallback;
    /* Pure optimal-image CDM write tracking: when !cdm_pure_opt_img_poisoned
     * and cdm_pure_opt_img_cmds == cs->stats.cmds (> 0), every launch in this
-    * CDM stream writes only non-buffer VkImages of cdm_write_img_dims. */
+    * CDM stream writes only non-buffer VkImages of cdm_write_img_dims (and
+    * plane VA bloom cdm_write_img_bloom when non-zero and != UINT64_MAX). */
    uint32_t cdm_pure_opt_img_cmds;
+   uint64_t cdm_write_img_bloom;
    uint8_t cdm_write_img_dims;
    bool cdm_pure_opt_img_poisoned;
    /* Exact CDM image access bloom tracking (reads + writes): when
@@ -991,6 +1000,7 @@ struct hk_sync_stream {
     * checked against read_img_bloom for fragment-stage draws. */
    uint64_t read_img_desc_gen;
    uint32_t read_img_def_gen;
+   uint16_t read_img_sets_scanned;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -1037,6 +1047,10 @@ struct hk_sync_stream {
     * render started, applied retroactively if an in-pass query/timestamp
     * requires execution ordering. */
    struct hk_cs *att_barrier_fallback;
+   /* Deferred compute -> graphics read-only image barrier watermark saved when
+    * this render started so submit-time alias_att_bloom_stale degrades
+    * tracked-ALIAS_BIT cdm_ro_img_barriers[] safely to full waits. */
+   struct hk_sync_dep cdm_ro_fallback;
    /* hk_sync_state::barrier_skip when this graphics stream was created or last
     * continued (hk_sync_merge_rendering()): the stream waits for the part of
     * it that its attachments conflict with, and for all of it once it writes
@@ -2204,6 +2218,21 @@ static inline bool
 hk_sync_xfer_pending(const struct hk_sync_state *st)
 {
    return st->xfer_write_count || st->xfer_any;
+}
+
+static inline bool
+hk_sync_xfer_pending_in_cs(const struct hk_sync_state *st,
+                           const struct hk_cs *cs)
+{
+   if (!cs)
+      return false;
+   if (st->xfer_any == cs)
+      return true;
+   for (unsigned i = 0; i < st->xfer_write_count; ++i) {
+      if (st->xfer_writes[i].cs == cs)
+         return true;
+   }
+   return false;
 }
 
 /* Out-of-line scan of xfer_writes[]; callers use inline hk_sync_xfer_match()

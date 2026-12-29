@@ -368,7 +368,10 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *load,
    case MESA_SHADER_COMPUTE:
       root_offset = hk_root_descriptor_offset(cs.constant_data_addr);
       break;
+   /* A mesh pipeline has no vertex shader: its mesh shader is the hardware
+    * vertex program (hk_bound_hw_vs()) and takes the vertex blob's slot. */
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_MESH:
       root_offset = hk_root_descriptor_offset(draw.vs_constant_data_addr);
       break;
    case MESA_SHADER_FRAGMENT:

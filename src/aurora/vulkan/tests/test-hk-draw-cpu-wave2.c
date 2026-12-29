@@ -1068,6 +1068,44 @@ test_m5_fast_direct_draw_dyn_state(void)
    before = f->cs.current;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
    CHECK(f->cs.current == before);
+   fs->b.info.writes_sample_mask = false;
+   vk_dynamic_graphics_state_clear_dirty(dyn);
+   fast->dyn_generation = dyn->generation;
+
+   /* 9. Ordered-continuation & Guard (b) storage-merge fast-draw gating:
+    *   - hazard-free m5_ordered with fast->m5_ordered armed hits;
+    *   - !fast->m5_ordered, shaders_write_memory, or m5_ordered_split declines;
+    *   - m5_g17p_storage_merged && shaders_use_storage_images declines even on
+    *     non-ordered passes (matching hk_flush_gfx_state() Guard (b)). */
+   f->cs.m5_ordered = true;
+   fast->m5_ordered = true;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+
+   fast->m5_ordered = false;
+   before = f->cs.current;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+   CHECK(f->cs.current == before);
+
+   fast->m5_ordered = true;
+   f->cmd.state.gfx.shaders_write_memory = true;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+   CHECK(f->cs.current == before);
+   f->cmd.state.gfx.shaders_write_memory = false;
+
+   f->cmd.state.m5_ordered_split = true;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+   CHECK(f->cs.current == before);
+   f->cmd.state.m5_ordered_split = false;
+
+   f->cs.m5_ordered = false;
+   fast->m5_ordered = false;
+   f->cmd.state.m5_g17p_storage_merged = true;
+   f->cmd.state.gfx.shaders_use_storage_images = true;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+   CHECK(f->cs.current == before);
+   f->cmd.state.m5_g17p_storage_merged = false;
+   f->cmd.state.gfx.shaders_use_storage_images = false;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
 
    free(vs_api);
    free(fs_api);
@@ -1314,6 +1352,163 @@ test_compact_relocs_ldimm_and_rodata_elision(void)
    free(f);
 }
 
+static void
+test_per_launch_last_program_cache(void)
+{
+   struct wave2_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   wave2_fixture_init(f, AGX_CHIP_G17S);
+
+   const uint64_t m5_shader_base = UINT64_C(0x10000000000);
+   f->dev.dev.shader_base = m5_shader_base;
+   f->shader_va.addr = m5_shader_base + 0x40000;
+   f->shader_va.size_B = 4096;
+   f->arena_va.addr = m5_shader_base + 0x20000;
+   f->cmd.ioto.base = f->arena_va.addr;
+   f->dev.sampled_images.base_va = UINT64_C(0x1000500000);
+   f->dev.samplers.table.bo = &f->main_bo;
+   f->dev.rodata.indexed_heap_pointers = UINT64_C(0x1000600000);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+
+   /* 16 distinct VS pipelines (> HK_IOTO_HISTORY_SLOTS == 7) sharing a stable
+    * root: the 4-way set-associative per-stage Ioto program cache reuses
+    * CB-owned programs across all 16 even when direct-mapped g17p_launch[]
+    * slots collide, emitting zero duplicate Ioto programs after the first pass. */
+   enum { NUM_PIPES = 16, POOL_SIZE = 64 };
+   struct hk_api_shader *apis[NUM_PIPES];
+   struct hk_linked_shader *pool = calloc(POOL_SIZE, sizeof(*pool));
+   struct hk_linked_shader *linked[NUM_PIPES];
+   uint64_t progs[NUM_PIPES];
+   CHECK(pool != NULL);
+
+   /* Pick 16 distinct linked shaders with <= HK_IOTO_PROG_CACHE_WAYS per set so
+    * the test is deterministic across ASLR and struct-size changes, while still
+    * exercising direct-mapped g17p_launch[] collisions when they occur. */
+   unsigned set_counts[HK_IOTO_PROG_CACHE_SETS] = {0};
+   unsigned picked = 0;
+   for (unsigned idx = 0; idx < POOL_SIZE && picked < NUM_PIPES; ++idx) {
+      const unsigned set = hk_ioto_prog_cache_set_index(&pool[idx]);
+      if (set_counts[set] >= HK_IOTO_PROG_CACHE_WAYS)
+         continue;
+      set_counts[set]++;
+      linked[picked++] = &pool[idx];
+   }
+   CHECK(picked == NUM_PIPES);
+
+   const uint64_t root_a = UINT64_C(0x1000300000);
+   gfx->root = root_a;
+
+   for (unsigned i = 0; i < NUM_PIPES; ++i) {
+      apis[i] = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+      CHECK(apis[i] != NULL);
+      apis[i]->vk.stage = MESA_SHADER_VERTEX;
+      struct hk_shader *vs = &apis[i]->variants[HK_VS_VARIANT_HW];
+      vs->compiled = true;
+      vs->bo = &f->shader_bo;
+      vs->info.stage = MESA_SHADER_VERTEX;
+      vs->b.info.stage = MESA_SHADER_VERTEX;
+      vs->agx3_vdm_state_update.source_layout =
+         AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+      vs->info.agx3_indexed_sampler_valid = true;
+      vs->info.agx3_uses_root = true;
+      vs->info.agx3_root_uniform = 8;
+      vs->b.info.agx3_root_uniform_usage_valid = true;
+      vs->b.info.agx3_main_uses_root_uniform = true;
+      vs->b.info.binary_size = 4096;
+
+      linked[i]->b.bo = &f->shader_bo;
+      linked[i]->b.entry_offset = 0x40 * (i + 1);
+      linked[i]->b.size = 128;
+      linked[i]->b.nr_gprs = 16;
+      linked[i]->b.g17p_compiler_d_valid = true;
+      linked[i]->b.g17p_compiler_d = 16;
+
+      gfx->shaders[MESA_SHADER_VERTEX] = apis[i];
+      gfx->linked[MESA_SHADER_VERTEX] = linked[i];
+      progs[i] = hk_upload_usc_words(&f->cmd, vs, linked[i]);
+      CHECK(progs[i] != 0);
+   }
+
+   const uint32_t cursor_after_16 = f->cmd.ioto.cursor;
+   for (unsigned iter = 0; iter < 3; ++iter) {
+      for (unsigned i = 0; i < NUM_PIPES; ++i) {
+         struct hk_shader *vs = &apis[i]->variants[HK_VS_VARIANT_HW];
+         gfx->shaders[MESA_SHADER_VERTEX] = apis[i];
+         gfx->linked[MESA_SHADER_VERTEX] = linked[i];
+         CHECK(hk_upload_usc_words(&f->cmd, vs, linked[i]) == progs[i]);
+      }
+   }
+   CHECK(f->cmd.ioto.cursor == cursor_after_16);
+
+   /* Negative 0: even if all direct-mapped g17p_launch[] slots are evicted
+    * (simulating worst-case launch slot collisions), cycling all 16 pipelines
+    * still hits the 4-way per-stage program cache with zero new emits. */
+   gfx->g17p_launch_valid_mask[0] = 0;
+   for (unsigned i = 0; i < NUM_PIPES; ++i) {
+      struct hk_shader *vs = &apis[i]->variants[HK_VS_VARIANT_HW];
+      gfx->shaders[MESA_SHADER_VERTEX] = apis[i];
+      gfx->linked[MESA_SHADER_VERTEX] = linked[i];
+      CHECK(hk_upload_usc_words(&f->cmd, vs, linked[i]) == progs[i]);
+   }
+   CHECK(f->cmd.ioto.cursor == cursor_after_16);
+
+   /* Negative 1: changing root on pipeline 0 must miss the program cache, emit a
+    * fresh program, and update the entry so a subsequent revisit hits. */
+   const uint64_t root_b = UINT64_C(0x1000308000);
+   gfx->root = root_b;
+   gfx->shaders[MESA_SHADER_VERTEX] = apis[0];
+   gfx->linked[MESA_SHADER_VERTEX] = linked[0];
+   const uint64_t prog0_b =
+      hk_upload_usc_words(&f->cmd, &apis[0]->variants[HK_VS_VARIANT_HW],
+                          linked[0]);
+   CHECK(prog0_b != 0 && prog0_b != progs[0]);
+   CHECK(f->cmd.ioto.cursor > cursor_after_16);
+   const uint32_t cursor_after_b = f->cmd.ioto.cursor;
+
+   /* Switch to pipeline 1 (root_a) then back to pipeline 0 (root_b): both hit
+    * the per-stage program cache with zero new emits! */
+   gfx->root = root_a;
+   gfx->shaders[MESA_SHADER_VERTEX] = apis[1];
+   gfx->linked[MESA_SHADER_VERTEX] = linked[1];
+   CHECK(hk_upload_usc_words(&f->cmd, &apis[1]->variants[HK_VS_VARIANT_HW],
+                             linked[1]) == progs[1]);
+   gfx->root = root_b;
+   gfx->shaders[MESA_SHADER_VERTEX] = apis[0];
+   gfx->linked[MESA_SHADER_VERTEX] = linked[0];
+   CHECK(hk_upload_usc_words(&f->cmd, &apis[0]->variants[HK_VS_VARIANT_HW],
+                             linked[0]) == prog0_b);
+   CHECK(f->cmd.ioto.cursor == cursor_after_b);
+
+   /* Negative 2: invalidating caches (as on CB reset / indirect republish)
+    * drops stale program cache entries cleanly. */
+   gfx->g17p_launch_valid_mask[0] = 0;
+   gfx->g17p_ioto[0].loader_program = 0;
+   gfx->g17p_ioto[0].history_count = 0;
+   hk_gfx_invalidate_ioto_prog_cache_stage(gfx, 0);
+   const uint64_t prog0_reset =
+      hk_upload_usc_words(&f->cmd, &apis[0]->variants[HK_VS_VARIANT_HW],
+                          linked[0]);
+   CHECK(prog0_reset != 0 && prog0_reset != prog0_b);
+   CHECK(f->cmd.ioto.cursor > cursor_after_b);
+
+   for (unsigned i = 0; i < NUM_PIPES; ++i) {
+      hk_g17p_linked_graphics_cache_finish(&f->dev, linked[i]);
+      free(apis[i]);
+   }
+   free(pool);
+   wave2_fixture_fini(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -1323,6 +1518,7 @@ main(void)
    test_vdm_update_16_entry_cache();
    test_m5_fast_direct_draw_dyn_state();
    test_compact_relocs_ldimm_and_rodata_elision();
+   test_per_launch_last_program_cache();
    printf("hk_draw_cpu_wave2: PASS (%u checks)\n", checks);
    return 0;
 }

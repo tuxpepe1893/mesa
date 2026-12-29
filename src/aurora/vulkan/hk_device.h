@@ -849,6 +849,9 @@ struct hk_device {
       simple_mtx_t lock;
       struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
       uint32_t num_free_bos[HK_CMD_BO_TYPE_COUNT];
+      /* Every pool's idle large allocations (hk_cmd_pool::free_large_bos),
+       * most recently returned first, linked by agx_bo::lru_link. */
+      struct list_head large_lru;
    } cmd_bos;
 
    bool cmd_pending_ready;

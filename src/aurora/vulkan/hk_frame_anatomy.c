@@ -907,9 +907,17 @@ hk_fa_position_op(unsigned op)
 }
 
 static bool
-hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+hk_fa_first_vs_miss_key(struct hk_frame_anatomy *fa, const struct hk_shader *vs,
+                        uint64_t extra_key)
 {
-   uint32_t hash = vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   uint32_t hash =
+      vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   if (extra_key) {
+      uint32_t mix[3] = {
+         hash, (uint32_t)extra_key, (uint32_t)(extra_key >> 32),
+      };
+      hash = _mesa_hash_data(mix, sizeof(mix));
+   }
    simple_mtx_lock(&fa->lock);
    bool first = fa->vs_miss_count < ARRAY_SIZE(fa->vs_misses);
    for (unsigned i = 0; first && i < fa->vs_miss_count; ++i)
@@ -918,6 +926,12 @@ hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
       fa->vs_misses[fa->vs_miss_count++] = hash;
    simple_mtx_unlock(&fa->lock);
    return first;
+}
+
+static bool
+hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+{
+   return hk_fa_first_vs_miss_key(fa, vs, 0);
 }
 
 void
@@ -1086,10 +1100,20 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       } else {
          bool bda_miss = !strcmp(cover_miss, "gpu_written(bda)");
          HK_FA_APPEND(" cover_miss=%s", cover_miss);
-         if (detail && detail->text[0] && vs && hk_fa_first_vs_miss(fa, vs)) {
-            const struct hk_cover_draw *d = &cs->cover_draw;
-            HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
-                         detail->text, d->first_instance, d->format, d->stride);
+         if (detail && detail->text[0] && vs) {
+            /* Deduplicate no_static_copy/unmapped per (vs, cb, i) so distinct
+             * cover-clear passes sharing one VS (e.g. cb=10 i=18 and cb=12
+             * i=22) each report their exact miss details once. */
+            const uint64_t detail_key =
+               (!strcmp(cover_miss, "no_static_copy") ||
+                !strcmp(cover_miss, "unmapped"))
+                  ? (((uint64_t)cmdbuf_index << 32) | (command_index + 1u))
+                  : 0;
+            if (hk_fa_first_vs_miss_key(fa, vs, detail_key)) {
+               const struct hk_cover_draw *d = &cs->cover_draw;
+               HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
+                            detail->text, d->first_instance, d->format, d->stride);
+            }
          }
          if (!strcmp(cover_miss, "gpu_written(copy)")) {
             const struct hk_cover_draw *d = &cs->cover_draw;

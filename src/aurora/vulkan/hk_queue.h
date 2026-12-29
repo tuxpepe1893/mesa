@@ -337,10 +337,19 @@ struct hk_queue {
 
       /* The same for any unsignalled wait not proven pure device-internal GPU
        * work, whether or not the kernel had its fence. While live,
-       * cover_inputs_ready stays off on every device queue. */
+       * cover_inputs_ready stays off on dependent submissions. When
+       * ext_wait_syncobj tracks a materialized external wait directly,
+       * unsignalled_ext_wait_point observes the wait fence itself without
+       * waiting for the GPU submission to retire; uncovered waits fall back to
+       * unsignalled_uncovered_wait_point. */
       uint64_t unsignalled_wait_point;
+      uint64_t unsignalled_uncovered_wait_point;
+      uint64_t unsignalled_ext_wait_point;
       uint64_t unsignalled_empty_wait_point;
       uint64_t unsignalled_sparse_wait_point;
+      bool last_submit_ext_wait_tracked;
+      bool last_submit_ext_wait_uncovered;
+      uint64_t last_submit_ext_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
@@ -402,6 +411,7 @@ struct hk_queue {
    bool waits_classified_active;
    struct hk_cover_shadow *cover_pending;
    const struct vk_queue_submit *cover_submit;
+   struct hk_cover_wait_points cover_wait_points;
    bool cover_inputs_ready; /* No pending host or external dependencies. */
    bool clear_bindings_ready; /* No late sparse bind can precede the clears. */
    /* AGX2: unresolved host/external wait with may_alias_memory; force full
@@ -677,12 +687,13 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 /* gpu_waits_token is what hk_gpu_waits_begin_submit() returned before the
  * submit ioctl on the direct path; with forward it is unused. */
 static inline VkResult
-hk_queue_finish_submit_signals(
+hk_queue_finish_submit_signals_ext(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
    uint64_t gpu_waits_token, VkResult result, unsigned ordered,
    uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
-                       struct vk_queue_submit *))
+                       struct vk_queue_submit *),
+   struct hk_gpu_wait_ext_source ext)
 {
    /* With fallback transfers, this is where the payload becomes visible.
     * The direct path began before the submit ioctl. */
@@ -699,9 +710,23 @@ hk_queue_finish_submit_signals(
          result = signal_result;
    }
 
-   hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
-                           submit->signals, result, ordered, queue_point);
+   hk_gpu_waits_end_submit_ext(dev, queue, gpu_waits_token,
+                               submit->signal_count, submit->signals, result,
+                               ordered, queue_point, ext);
    return result;
+}
+
+static inline VkResult
+hk_queue_finish_submit_signals(
+   struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
+   uint64_t gpu_waits_token, VkResult result, unsigned ordered,
+   uint64_t queue_point,
+   VkResult (*forward)(struct hk_device *, struct hk_queue *,
+                       struct vk_queue_submit *))
+{
+   return hk_queue_finish_submit_signals_ext(
+      dev, queue, submit, gpu_waits_token, result, ordered, queue_point,
+      forward, (struct hk_gpu_wait_ext_source){0});
 }
 
 /* Give the scheduler a cost class only for a single known grid. A
@@ -987,6 +1012,8 @@ bool hk_submit_forces_full_lazy_twins(struct hk_device *dev,
                                       bool *submit_has_external_wait_out);
 bool hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
                                                    struct hk_queue *queue);
+bool hk_queue_has_pending_external_wait_for_pure_gpu(struct hk_device *dev,
+                                                     struct hk_queue *queue);
 bool hk_queue_track_external_waits(struct hk_device *dev,
                                    struct hk_queue *queue,
                                    const struct vk_queue_submit *submit,

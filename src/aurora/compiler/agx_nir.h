@@ -169,6 +169,12 @@ bool agx_nir_has_pack_disjoint_phi_candidate(struct nir_shader *shader);
 bool agx_nir_opt_pack_disjoint_phis(struct nir_shader *shader);
 bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
 bool agx_nir_opt_phi_loads(struct nir_shader *shader);
+bool agx_nir_has_phi_vertex_outputs(struct nir_shader *shader,
+                                    bool allow_before_tex);
+bool agx_nir_all_vertex_outputs_phi_trapped(struct nir_shader *shader,
+                                            bool allow_before_tex);
+bool agx_nir_opt_split_phi_vertex_outputs(struct nir_shader *shader,
+                                          bool allow_before_tex);
 bool agx_nir_fold_u16_layer(struct nir_shader *shader);
 bool agx_nir_fuse_algebraic_late(struct nir_shader *shader);
 bool agx_nir_fuse_doubled_add(struct nir_shader *shader);
@@ -205,6 +211,8 @@ struct nir_def *agx_nir_quad_ddy(struct nir_builder *b, struct nir_def *v);
  * still guarantees it for any AGX3 target. */
 bool agx_nir_lower_shared_element_index(struct nir_shader *s);
 bool agx_nir_opt_shared_byte_offsets(struct nir_shader *s);
+bool agx_nir_opt_shared_byte_offsets_limit(struct nir_shader *s,
+                                           unsigned max_byte_offset);
 bool agx_nir_opt_shared_index_reassoc(struct nir_shader *s);
 /* Byte stride of the index immediate of AGX2 I32 lload/lstore (four 32-bit
  * elements per unit). */
@@ -299,7 +307,9 @@ bool agx_nir_lower_global_atomic64_ex(struct nir_shader *s,
                                       uint32_t lock_table_root_offset,
                                       bool native_minmax64);
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
+bool agx_nir_opt_open_coded_fminmax_sz(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
+bool agx_nir_opt_fmulz_guards_early(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);
 bool agx_nir_opt_abs_minmax_compare(struct nir_shader *s);
 bool agx_nir_opt_factor_offset_minmax(struct nir_shader *s);

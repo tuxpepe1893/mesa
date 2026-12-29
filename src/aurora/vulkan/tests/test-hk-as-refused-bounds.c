@@ -1274,6 +1274,80 @@ test_refits(struct context *ctx, enum family family)
    }
 }
 
+static void
+test_gen1_null_blas_instance(struct context *ctx)
+{
+   set_scope("GEN1 TLAS build with null BLAS instance");
+   ctx->used = 0;
+   struct as tlas = create_as(ctx, GEN1, INSTANCES);
+   const struct leaf inst = {unit, 0, 0.0f};
+   build(ctx, &tlas, &inst, 1, 1, false);
+   check_as(ctx, &tlas, FITS);
+   /* Single-node TLAS places its first instance record at slot 3 (offset 192). */
+   const uint32_t *rec = tlas.image + 3 * 16;
+   check(rec[0] == 26u, "record marker is %u, not 26", rec[0]);
+   check(rec[1] == 0u, "null BLAS root_flags is %u, not 0", rec[1]);
+   check(rec[3] == 0u, "null BLAS inst_mask is %u, not 0", rec[3]);
+   for (unsigned i = 0; i < 6; ++i)
+      check(rec[16 + i] == 0u, "null BLAS bounds[%u] is 0x%x, not 0", i, rec[16 + i]);
+   check(rec[22] == 0u && rec[23] == 0u, "null BLAS address words are non-zero");
+}
+
+static void
+test_gen1_refit_invalid_metadata(struct context *ctx)
+{
+   enum { CASE_VERSION, CASE_RETAINED_ZERO, CASE_BASE_ZERO, CASE_JOB_OVERFLOW, CASE_COUNT };
+   static const char *const names[CASE_COUNT] = {
+      "version=0", "retained_bytes=0", "native_base=0", "job_count>node_bound",
+   };
+   for (unsigned c = 0; c < CASE_COUNT; ++c) {
+      ctx->used = 0;
+      struct as as = create_gen1_refit(ctx, 2);
+      if (c == CASE_VERSION)
+         as.metadata->version = 0;
+      else if (c == CASE_RETAINED_ZERO)
+         as.metadata->retained_bytes = 0;
+      else if (c == CASE_BASE_ZERO)
+         as.metadata->native_base = 0;
+      else if (c == CASE_JOB_OVERFLOW) {
+         struct hk_agx3_retained_state *saved =
+            (void *)((uint8_t *)as.image + as.retained_offset);
+         saved->job_count = as.jobs + 1;
+      }
+
+      struct hk_agx3_refit_state *refit = reserve(ctx, sizeof(*refit));
+      uint32_t *counters = reserve(ctx, 64);
+      uint32_t (*grids)[6] = reserve(ctx, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
+      memset(refit, 0xff, sizeof(*refit));
+      memset(counters, 0xa5, 64);
+      memset(grids, 0xff, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
+      const struct hk_agx3_refit_args prepare = {
+         .metadata = va(ctx, as.metadata), .refit = va(ctx, refit),
+         .counters = va(ctx, counters), .output_bvh = va(ctx, as.image),
+         .grids = va(ctx, grids), .leaf_bound = as.leaf_bound,
+         .node_bound = as.jobs, .phase = HK_AGX3_REFIT_PREPARE,
+         .geometry_type = as.type, .level = HK_AGX3_REFIT_LEVELS,
+      };
+      begin(ctx);
+      dispatch(ctx, GEN1_REFIT, &prepare, sizeof(prepare), 1);
+      submit(ctx);
+
+      set_scope("Gen1 prepare rejects invalid metadata (%s)", names[c]);
+      check(refit->job_count == 0u && refit->retained == 0u &&
+               refit->dispatch[0] == 0u,
+            "refit state not zeroed: jobs=%u retained=0x%llx dispatch=%u",
+            refit->job_count, (unsigned long long)refit->retained,
+            refit->dispatch[0]);
+      for (unsigned g = 0; g < HK_AGX3_REFIT_GRID_COUNT; ++g) {
+         check(grids[g][0] == 0u && grids[g][1] == 1u && grids[g][2] == 1u,
+               "grid %u not zeroed: {%u, %u, %u}", g, grids[g][0],
+               grids[g][1], grids[g][2]);
+      }
+      for (unsigned i = 0; i < 16; ++i)
+         check(counters[i] == 0xa5a5a5a5u, "counters[%u] modified to 0x%x", i, counters[i]);
+   }
+}
+
 int
 main(void)
 {
@@ -1290,9 +1364,11 @@ main(void)
          test_refits(&ctx, family);
    }
    if (ctx.can_encode) {
+      test_gen1_null_blas_instance(&ctx);
       test_gen1_refit_grids(&ctx);
       test_gen1_prepare_writes(&ctx, true);
       test_gen1_prepare_writes(&ctx, false);
+      test_gen1_refit_invalid_metadata(&ctx);
    }
 
    finish(&ctx);

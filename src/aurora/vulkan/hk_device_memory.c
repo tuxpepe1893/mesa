@@ -6,6 +6,7 @@
  */
 #include "hk_device_memory.h"
 
+#include "hk_cmd_pool.h"
 #include "hk_device.h"
 #include "hk_descriptor_set.h"
 #include "hk_agx3b_storage_decomp.h"
@@ -769,7 +770,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (!(flags & AGX_BO_SHAREABLE) && !wsi_alloc && dedicated_info &&
           dedicated_info->image != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
-         if (ded_img->vk.usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR)
+         if (ded_img->vk.usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                                  VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                                  VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR))
             flags |= AGX_BO_SHAREABLE;
       }
       /* A failed WSI export must not leave pinned backing in the BO cache.
@@ -793,7 +796,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          flags |= AGX_BO_GPU_CACHED;
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
-      if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
+      if ((mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) ||
+          hk_physical_device_instance(pdev)->drirc.debug.zero_vram)
          flags |= AGX_BO_ZERO_ON_REUSE;
 
       /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
@@ -818,19 +822,25 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
          if (!kernel_reclaims && !hk_system_memory_fits(aligned_size)) {
+            hk_device_evict_cmd_large_bos(dev);
             agx_bo_cache_evict_all(&dev->dev);
             mem_rejected = !hk_system_memory_fits(aligned_size);
          }
       } else {
-         errno = 0;
-         mem->bo = agx_bo_create_checked(
-            &dev->dev, aligned_size, va_align, flags, "App memory",
-            kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
-         if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
-             errno == ENOSPC) {
+         for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
+            /* Nor may idle command-pool memory, which it does not see. */
+            if (attempt && !hk_device_evict_cmd_large_bos(dev))
+               break;
+            errno = 0;
             mem->bo = agx_bo_create_checked(
-               &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+               &dev->dev, aligned_size, va_align, flags, "App memory",
                kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+            if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
+                errno == ENOSPC) {
+               mem->bo = agx_bo_create_checked(
+                  &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+                  kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+            }
          }
       }
 
@@ -854,8 +864,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
           * cached BOs and tries once more; with bit 49 this is the only
           * eviction. A failed agx_bo_create_at() frees its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
-            if (attempt)
+            if (attempt) {
+               hk_device_evict_cmd_large_bos(dev);
                agx_bo_cache_evict_all(&dev->dev);
+            }
             struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size,
                                              cr_va_align, va_flags, fixed_addr);
             if (!va && !fixed_addr && cr_va_align > 64 * 1024)
@@ -1459,6 +1471,7 @@ hk_cover_note_gaps(struct hk_device_memory *mem, uint64_t lo, uint64_t hi,
       ranges = writes->data;
       memmove(ranges + i + 1, ranges + i, (count - i) * sizeof(*ranges));
       ranges[i++] = (struct hk_cover_write){lo, end, cause, copy};
+      mem->cover_writes_gen++;
       count++;
       lo = end;
    }
@@ -1528,9 +1541,11 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
    simple_mtx_lock(&mem->shader_reach.lock);
    /* The proof belongs to one upload, even if a later draw binds only a
     * subrange. A conflicting write may race publication of a pending copy. */
-   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      if (s->offset < offset + size && offset < s->offset + s->size)
-         s->invalid = true;
+   hk_cover_foreach_overlap_locked(s, mem, offset, offset + size) {
+      s->invalid = true;
+      if (!s->invalid_cause)
+         s->invalid_cause = HK_COVER_RETIRE_GPU_WRITE;
+      hk_cover_shadow_update_reclaim_locked(mem, s);
    }
    if (unlikely(mem->cover_notes)) {
       hk_cover_note_gaps(mem, offset, offset + size, cause, copy);
@@ -1559,6 +1574,9 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
       }
       ranges = writes->data;
       memmove(ranges + first + 1, ranges + end, (count - end) * sizeof(*ranges));
+      mem->cover_writes_gen++;
+   } else if (ranges[first].lo != offset || ranges[first].hi != hi) {
+      mem->cover_writes_gen++;
    }
    ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
    simple_mtx_unlock(&mem->shader_reach.lock);
@@ -1639,8 +1657,10 @@ hk_cover_retired_lower_bound(const struct hk_cover_retired_range *ranges,
 }
 
 bool
-hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
-                                   uint64_t offset, uint64_t size)
+hk_cover_retired_range_note_locked_ex(struct hk_device_memory *mem,
+                                      uint64_t offset, uint64_t size,
+                                      enum hk_cover_retire_reason reason,
+                                      bool priority)
 {
    if (!size || offset > UINT64_MAX - size)
       return true;
@@ -1667,12 +1687,121 @@ hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
       } else {
          memmove(ranges + first + 1, ranges + end,
                  (count - end) * sizeof(*ranges));
-         util_dynarray_resize(retired, struct hk_cover_retired_range, n);
+         if (!util_dynarray_resize(retired, struct hk_cover_retired_range, n))
+            return false;
          ranges = retired->data;
       }
    }
    ranges[first] = (struct hk_cover_retired_range){lo, hi};
+
+   if (reason < HK_COVER_RETIRE_COUNT)
+      mem->cover_retire_reason_counts[reason]++;
+   if (unlikely(mem->cover_notes)) {
+      const uint64_t rlo = offset, rhi = offset + size;
+      const uint32_t orig_sz = size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
+      const uint8_t prio =
+         priority ? 2u
+         : (reason != HK_COVER_RETIRE_BO_ENTRIES &&
+            reason != HK_COVER_RETIRE_BO_BYTES)
+            ? 1u
+            : 0u;
+      int slot = -1;
+      for (unsigned i = 0; i < mem->cover_retire_log_count; ++i) {
+         struct hk_cover_retire_note *e = &mem->cover_retire_log[i];
+         if (e->lo == rlo && e->hi == rhi) {
+            e->reason = reason;
+            e->orig_size = orig_sz;
+            if (prio > e->priority)
+               e->priority = prio;
+            return true;
+         }
+         if (!prio && !e->priority && e->reason == reason &&
+             e->lo <= rhi && rlo <= e->hi) {
+            e->lo = MIN2(e->lo, rlo);
+            e->hi = MAX2(e->hi, rhi);
+            e->orig_size = orig_sz;
+            return true;
+         }
+      }
+      if (mem->cover_retire_log_count < HK_COVER_RETIRE_LOG_MAX) {
+         slot = (int)mem->cover_retire_log_count++;
+      } else {
+         for (uint8_t target_p = 0; target_p <= prio && slot < 0; ++target_p) {
+            if (target_p == prio && prio == 0) {
+               /* Level-0 bulk churn only replaces other level-0 entries. */
+            }
+            for (unsigned k = 0; k < HK_COVER_RETIRE_LOG_MAX; ++k) {
+               unsigned idx =
+                  (mem->cover_retire_log_cursor + k) % HK_COVER_RETIRE_LOG_MAX;
+               if (mem->cover_retire_log[idx].priority == target_p) {
+                  slot = (int)idx;
+                  mem->cover_retire_log_cursor =
+                     (idx + 1) % HK_COVER_RETIRE_LOG_MAX;
+                  break;
+               }
+            }
+         }
+      }
+      if (slot >= 0) {
+         mem->cover_retire_log[slot] = (struct hk_cover_retire_note){
+            .lo = rlo, .hi = rhi, .orig_size = orig_sz,
+            .reason = reason, .priority = prio,
+         };
+      }
+   }
    return true;
+}
+
+bool
+hk_cover_retired_range_note_locked(struct hk_device_memory *mem,
+                                   uint64_t offset, uint64_t size)
+{
+   return hk_cover_retired_range_note_locked_ex(
+      mem, offset, size, HK_COVER_RETIRE_UNKNOWN, false);
+}
+
+enum hk_cover_retire_reason
+hk_cover_retired_range_reason_locked(const struct hk_device_memory *mem,
+                                     uint64_t offset, uint64_t size,
+                                     uint64_t *orig_off_out,
+                                     uint32_t *orig_sz_out)
+{
+   if (orig_off_out)
+      *orig_off_out = 0;
+   if (orig_sz_out)
+      *orig_sz_out = 0;
+   if (!size || offset > UINT64_MAX - size)
+      return HK_COVER_RETIRE_UNKNOWN;
+   const uint64_t lo = offset, hi = offset + size;
+   int best = -1;
+   uint64_t best_span = UINT64_MAX;
+   for (unsigned i = 0; i < mem->cover_retire_log_count; ++i) {
+      const struct hk_cover_retire_note *e = &mem->cover_retire_log[i];
+      if (e->lo < hi && lo < e->hi) {
+         const uint64_t span = e->hi - e->lo;
+         if (span < best_span) {
+            best = (int)i;
+            best_span = span;
+         }
+      }
+   }
+   if (best >= 0) {
+      const struct hk_cover_retire_note *e = &mem->cover_retire_log[best];
+      if (orig_off_out)
+         *orig_off_out = e->lo;
+      if (orig_sz_out)
+         *orig_sz_out = e->orig_size;
+      return (enum hk_cover_retire_reason)e->reason;
+   }
+   enum hk_cover_retire_reason dom = HK_COVER_RETIRE_UNKNOWN;
+   uint32_t dom_count = 0;
+   for (unsigned r = 1; r < HK_COVER_RETIRE_COUNT; ++r) {
+      if (mem->cover_retire_reason_counts[r] > dom_count) {
+         dom_count = mem->cover_retire_reason_counts[r];
+         dom = (enum hk_cover_retire_reason)r;
+      }
+   }
+   return dom;
 }
 
 bool

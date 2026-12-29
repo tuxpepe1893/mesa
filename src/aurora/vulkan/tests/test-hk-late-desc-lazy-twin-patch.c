@@ -6932,6 +6932,60 @@ test_g18g_combined_tables_rejects_uab_pool_layout(void)
    free(f);
 }
 
+static void
+test_reset_trims_oversized_lazy_twin_arrays(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G17P);
+
+   struct hk_lazy_twin_ref ref = {
+      .refcnt = 2,
+   };
+   struct hk_lazy_twin_ref *ref_ptr = &ref;
+   struct util_dynarray *arrays[] = {
+      &f->cmd.lazy_twin_sites,
+      &f->cmd.lazy_twin_refs,
+      &f->cmd.lazy_twin_border_uab_sets,
+      &f->cmd.lazy_twin_minmax_uab_sets,
+      &f->cmd.lazy_twin_bos,
+   };
+
+   /* Steady-state capacities (<= 128 KiB) stay warm across reset. */
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
+      CHECK(util_dynarray_ensure_cap(arrays[i], 64u * 1024u) != NULL);
+   util_dynarray_append(&f->cmd.lazy_twin_refs, ref_ptr);
+   f->cmd.lazy_twin_held[0] = &ref;
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(p_atomic_read(&ref.refcnt) == 1);
+   CHECK(f->cmd.lazy_twin_held[0] == NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i) {
+      CHECK(arrays[i]->size == 0);
+      CHECK(arrays[i]->capacity >= 64u * 1024u);
+      CHECK(arrays[i]->data != NULL);
+   }
+
+   /* Oversized burst capacities (> 128 KiB) are released on reset. */
+   p_atomic_set(&ref.refcnt, 2);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
+      CHECK(util_dynarray_ensure_cap(arrays[i], 256u * 1024u) != NULL);
+   util_dynarray_append(&f->cmd.lazy_twin_refs, ref_ptr);
+   f->cmd.lazy_twin_held[0] = &ref;
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(p_atomic_read(&ref.refcnt) == 1);
+   CHECK(f->cmd.lazy_twin_held[0] == NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i) {
+      CHECK(arrays[i]->size == 0);
+      CHECK(arrays[i]->capacity == 0);
+      CHECK(arrays[i]->data == NULL);
+   }
+
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6943,6 +6997,7 @@ main(int argc, char **argv)
       printf("PASS hk_batch_indirect_late_lazy\n");
       return 0;
    }
+   test_reset_trims_oversized_lazy_twin_arrays();
    test_nested_cdm_site_moves();
    test_compute_end_to_end(AGX_CHIP_G14G);
    test_compute_end_to_end(AGX_CHIP_G17P);

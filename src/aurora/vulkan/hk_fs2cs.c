@@ -110,6 +110,20 @@ hk_fs2cs_stats_enabled(void)
    return v != 0;
 }
 
+/* HK_FS2CS_TINY_QUADS=1 dispatches the draws that
+ * hk_fs2cs_tiny_blend_quad_prefers_render() keeps in renders, to compare both
+ * with one build and to test the dispatches on small targets. */
+static bool
+fs2cs_dispatches_tiny_quads(void)
+{
+   static int cache = -1;
+   int v = p_atomic_read_relaxed(&cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_FS2CS_TINY_QUADS", false) ? 1 : 0;
+      p_atomic_set(&cache, v);
+   }
+   return v != 0;
+}
 static inline void
 fs2cs_stat_refuse(struct hk_device *dev, enum hk_fs2cs_refusal r)
 {
@@ -541,6 +555,7 @@ fs2cs_restore_gfx_desc_snap(struct hk_graphics_state *gfx,
    gfx->shaders_dirty |=
       BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
    gfx->linked_varyings_vs = NULL;
+   gfx->uvs_index_root_synced = false;
 }
 
 static bool
@@ -835,8 +850,10 @@ fs2cs_pass_writes_read_image(const struct hk_sync_state *st,
  * the caller then sets pending_att_flush again after the launch, unless the
  * launch flushed the stream. */
 bool
-hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
-                         struct hk_cs *open_cs, bool overlaps_open_cs)
+hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
+                               const struct hk_cs *vdm_cs,
+                               struct hk_cs *open_cs, bool overlaps_open_cs,
+                               uint64_t read_bloom, uint64_t write_bloom)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -890,9 +907,23 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       return att_deferred;
    }
 
+   const uint64_t eff_pending_bloom =
+      open_cs->pending_img_flush_bloom ? open_cs->pending_img_flush_bloom
+                                       : UINT64_MAX;
+   const uint64_t pass_access_bloom =
+      read_bloom | (write_bloom ? write_bloom : UINT64_MAX);
+   const bool pending_bloom_overlaps =
+      alias_scope || open_cs->pending_gfx_visibility_alias ||
+      open_cs->has_unflushed_sparse_xfer_dst || open_cs->unflushed_avail ||
+      (eff_pending_bloom & pass_access_bloom) != 0;
+   const bool gfx_vis_needs_flush =
+      open_cs->pending_gfx_visibility_flush &&
+      (!open_cs->pending_gfx_vis_images_only || pending_bloom_overlaps);
+   const bool img_write_needs_flush =
+      open_cs->pending_image_write_flush && pending_bloom_overlaps;
+
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
-       open_cs->pending_gfx_visibility_flush ||
-       open_cs->pending_image_write_flush ||
+       gfx_vis_needs_flush || img_write_needs_flush ||
        (open_cs->pending_xfer_visibility_flush &&
         open_cs->has_unflushed_sparse_xfer_dst) ||
        (open_cs->pending_att_flush && !att_deferred)) {
@@ -917,6 +948,7 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
             cmd, open_cs, opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0);
       open_cs->pending_att_flush = false;
       open_cs->pending_gfx_visibility_flush = false;
+      open_cs->pending_gfx_vis_images_only = false;
       open_cs->pending_gfx_visibility_alias = false;
       open_cs->pending_image_write_flush = false;
       open_cs->pending_img_flush_bloom = 0;
@@ -925,6 +957,14 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
 
    open_cs->pending_att_flush = false;
    return att_deferred;
+}
+
+bool
+hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
+                         struct hk_cs *open_cs, bool overlaps_open_cs)
+{
+   return hk_fs2cs_order_in_stream_bloom(cmd, vdm_cs, open_cs, overlaps_open_cs,
+                                         UINT64_MAX, UINT64_MAX);
 }
 
 static bool
@@ -1416,6 +1456,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !vdm_cs ||
        vdm_cs != cmd->sync.pass_vdm || vdm_cs->stats.cmds != 0 ||
        !vdm_cs->g17p_pass_begins || vdm_cs->m5_continued_pass ||
+       vdm_cs->bg_clear_rect ||
        cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_NOT_FIRST_DRAW);
       return false;
@@ -1845,6 +1886,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
+   if (hk_fs2cs_tiny_blend_quad_prefers_render(dev->dev.chip, num_tris,
+                                               any_blend_or_mask, pixels) &&
+       !fs2cs_dispatches_tiny_quads()) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
+      return false;
+   }
    /* With one triangle, the loop has nothing to repeat. */
    if (multi_tri && num_tris > 1 &&
        pixels * num_tris > HK_FS2CS_MULTI_TRI_MAX_PIXEL_TRIS) {
@@ -1929,6 +1976,19 @@ fs2cs_emit_deferred_clear(struct hk_cmd_buffer *cmd,
    } else {
       hk_cmd_clear_attachments_emit(cmd, 1, att, 1, rect);
    }
+}
+
+void
+hk_fs2cs_fold_pending_clear(struct hk_cmd_buffer *cmd)
+{
+   struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
+   if (p->pending || !p->pending_clear ||
+       p->pending_clear_from_begin_rendering)
+      return;
+
+   if (hk_try_fold_clear_rect(cmd, &p->pending_clear_att,
+                              &p->pending_clear_rect))
+      p->pending_clear = false;
 }
 
 void
@@ -2763,20 +2823,55 @@ hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
    }
 
    uint64_t gfx_bloom = 0;
+   const struct hk_device *dev =
+      hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
    uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
    u_foreach_bit(s, active_sets) {
       if (desc->push_active & BITFIELD_BIT(s)) {
-         if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (!push) {
             gfx_bloom = UINT64_MAX;
             break;
          }
-         gfx_bloom |= desc->push[s]->gfx_img_bloom;
+         if (push->gfx_img_unsafe) {
+            const uint64_t alias_state = push->gfx_img_alias_state;
+            if (push->gfx_img_alias_unsafe ||
+                alias_state == HK_VS_IMG_ALIAS_NONE ||
+                alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen,
+                                   __ATOMIC_ACQUIRE)) {
+               gfx_bloom = UINT64_MAX;
+               break;
+            }
+            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                         alias_state - 1);
+            gfx_bloom |= push->gfx_img_alias_bloom;
+         }
+         gfx_bloom |= push->gfx_img_bloom;
       } else {
          const struct hk_descriptor_set *set = desc->sets[s];
-         if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-             __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+         if (!set || !set->layout || set->layout->has_uab_gfx_images) {
             gfx_bloom = UINT64_MAX;
             break;
+         }
+         if (__atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+            const uint64_t alias_state =
+               __atomic_load_n(&set->gfx_img_alias_state, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&set->gfx_img_alias_unsafe,
+                                __ATOMIC_RELAXED) ||
+                alias_state == HK_VS_IMG_ALIAS_NONE ||
+                alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (alias_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen,
+                                   __ATOMIC_ACQUIRE)) {
+               gfx_bloom = UINT64_MAX;
+               break;
+            }
+            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                         alias_state - 1);
+            gfx_bloom |=
+               __atomic_load_n(&set->gfx_img_alias_bloom, __ATOMIC_RELAXED);
          }
          gfx_bloom |= __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
       }
@@ -3801,19 +3896,32 @@ fs2cs_dispatch_prepared(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!reset_ok)
       return false;
 
+   uint64_t dispatch_read_bloom = p->read_bloom;
+   if (p->uses_stencil || (p->cdm_ro_stages && dispatch_read_bloom == 0) ||
+       p->fs2cs_cs->info.reads_texel_buffers ||
+       p->fs2cs_cs->info.writes_texel_buffers ||
+       cmd->state.gfx.descriptors.buffer_active != 0)
+      dispatch_read_bloom = UINT64_MAX;
+   cmd->state.fs2cs.dispatch_read_bloom = dispatch_read_bloom;
+   cmd->state.fs2cs.has_dispatch_read_bloom = true;
+
+   bool ok;
    if (agx2) {
-      return hk_fs2cs_dispatch_agx2(cmd, cs, p->fs2cs_cs, p->root_alloc.gpu,
-                                    p->tiles_x, p->tiles_y, p->wg_sz,
-                                    dispatch_record_out);
-   }
-   if (agx_chip_hal300_path(dev->dev.chip)) {
-      return hk_fs2cs_dispatch_m5(cmd, cs, p->fs2cs_cs, &p->root_copy,
+      ok = hk_fs2cs_dispatch_agx2(cmd, cs, p->fs2cs_cs, p->root_alloc.gpu,
+                                  p->tiles_x, p->tiles_y, p->wg_sz,
+                                  dispatch_record_out);
+   } else if (agx_chip_hal300_path(dev->dev.chip)) {
+      ok = hk_fs2cs_dispatch_m5(cmd, cs, p->fs2cs_cs, &p->root_copy,
+                                p->root_alloc.gpu, p->tiles_x, p->tiles_y,
+                                p->wg_sz, dispatch_record_out);
+   } else {
+      ok = hk_fs2cs_dispatch_g17p(cmd, cs, p->fs2cs_cs, &p->root_copy,
                                   p->root_alloc.gpu, p->tiles_x, p->tiles_y,
                                   p->wg_sz, dispatch_record_out);
    }
-   return hk_fs2cs_dispatch_g17p(cmd, cs, p->fs2cs_cs, &p->root_copy,
-                                 p->root_alloc.gpu, p->tiles_x, p->tiles_y,
-                                 p->wg_sz, dispatch_record_out);
+   cmd->state.fs2cs.has_dispatch_read_bloom = false;
+   cmd->state.fs2cs.dispatch_read_bloom = 0;
+   return ok;
 }
 
 bool
@@ -3929,8 +4037,24 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
        * this pass overlaps an attachment already written by open_cs, or when
        * an internal hk_sync_barrier() cut on open_cs bypassed
        * hk_CmdPipelineBarrier2() (leaving app_dispatch_end armed). */
-      const bool att_deferred =
-         hk_fs2cs_order_in_stream(cmd, vdm_cs, open_cs, overlaps_open_cs);
+      uint64_t pass_read_bloom =
+         (any_uses_stencil || (cdm_ro_stages && read_bloom == 0) ||
+          gfx->descriptors.buffer_active != 0)
+            ? UINT64_MAX
+            : read_bloom;
+      uint64_t pass_write_bloom = hk_fs2cs_color_att_write_bloom(cmd);
+      for (uint32_t d = 0; d < draw_count; ++d) {
+         if ((prep[d].cdm_ro_stages && prep[d].read_bloom == 0) ||
+             prep[d].fs2cs_cs->info.reads_texel_buffers ||
+             prep[d].fs2cs_cs->info.writes_texel_buffers) {
+            pass_read_bloom = UINT64_MAX;
+            if (prep[d].fs2cs_cs->info.writes_texel_buffers)
+               pass_write_bloom = UINT64_MAX;
+         }
+      }
+      const bool att_deferred = hk_fs2cs_order_in_stream_bloom(
+         cmd, vdm_cs, open_cs, overlaps_open_cs, pass_read_bloom,
+         pass_write_bloom);
       const void *const last_flush = open_cs->strong_flush_end;
 
       bool dispatched = true;
@@ -3984,6 +4108,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       target_cs = open_cs;
       open_cs->fs2cs_flushed = false;
       open_cs->compute_attachments.complete = false;
+      open_cs->dead_clear_cdm_unknown = true;
       if (vdm_cs->sync.alias_image_render)
          open_cs->sync.alias_image_render = true;
       uint64_t color_att_bloom = 0;
@@ -4070,6 +4195,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       target_cs = cdm_cs;
       cdm_cs->fs2cs_flushed = false;
       cdm_cs->compute_attachments.complete = false;
+      cdm_cs->dead_clear_cdm_unknown = true;
       cmd->sync.kind_override = 0;
       if (vdm_cs->sync.alias_image_render)
          cdm_cs->sync.alias_image_render = true;
@@ -4088,6 +4214,30 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                                 cdm_ro_stages);
       if (any_uses_stencil)
          hk_sync_pass_prune_zs_footprints(cmd);
+   }
+
+   /* FS2CS accesses attachments that are still in attachment-only layouts from
+    * a CDM stream. Record non-attachment uses for every touched color/stencil
+    * image so submit-time dead-clear VDM stripping cancels any prior clear on
+    * those planes across both AGX2 and AGX3. */
+   for (unsigned i = 0; i < rt_count; ++i) {
+      const struct hk_image_view *iv = render->color_att[i].iview;
+      if (iv && iv->vk.image) {
+         hk_cclear_note_image_non_att_use(
+            cmd, container_of(iv->vk.image, struct hk_image, vk));
+      }
+   }
+   if (any_uses_stencil && render->stencil_att.iview &&
+       render->stencil_att.iview->vk.image) {
+      hk_cclear_note_image_non_att_use(
+         cmd, container_of(render->stencil_att.iview->vk.image,
+                           struct hk_image, vk));
+   }
+   if (target_cs && target_cs->node.next == &cmd->control_streams) {
+      target_cs->att_only_expose_mark =
+         MAX2(target_cs->att_only_expose_mark, cmd->cclear.att_only_expose_count);
+      target_cs->att_only_expose_gen = MAX2(target_cs->att_only_expose_gen,
+                                            cmd->cclear.att_only_expose_all_gen);
    }
 
    for (uint32_t d = 0; d < draw_count; ++d) {

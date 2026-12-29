@@ -345,7 +345,8 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                       VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT))
       alignment = MAX2(alignment, HK_MIN_UBO_ALIGNMENT);
 
-   if (usage_flags & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR)
+   if (usage_flags & (VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR |
+                      VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR))
       alignment = MAX2(alignment, 64);
 
    if (create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
@@ -939,7 +940,8 @@ hk_GetDeviceBufferMemoryRequirements(
       hk_get_buffer_alignment(pdev, usage, pInfo->pCreateInfo->flags);
 
    uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
-   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR) {
+   if (usage & (VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR |
+                VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR)) {
       memory_types = 0;
       for (unsigned i = 0; i < pdev->mem_type_count; i++) {
          if (pdev->mem_types[i].propertyFlags &

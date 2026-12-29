@@ -282,26 +282,37 @@ static VkFormatFeatureFlags2
 hk_video_encode_format_features(const struct hk_physical_device *pdev,
                                 VkFormat vk_format, VkImageTiling tiling)
 {
-   if (!pdev->video_encode.supported)
-      return 0;
+   VkFormatFeatureFlags2 features = 0;
 
-   const bool has_8bit =
-      pdev->video_encode.has_nv12 || pdev->video_encode.has_nv12m;
-   const bool has_10bit =
-      pdev->video_encode.has_main10_profile &&
-      (pdev->video_encode.has_p010 || pdev->video_encode.has_p010m);
+   if (pdev->video_encode.supported) {
+      const bool has_8bit =
+         pdev->video_encode.has_nv12 || pdev->video_encode.has_nv12m;
+      const bool has_10bit =
+         pdev->video_encode.has_main10_profile &&
+         (pdev->video_encode.has_p010 || pdev->video_encode.has_p010m);
 
-   if ((vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && has_8bit) ||
-       (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
-        has_10bit)) {
-      VkFormatFeatureFlags2 features =
-         VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
-      if (tiling == VK_IMAGE_TILING_OPTIMAL)
-         features |= VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
-      return features;
+      if ((vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && has_8bit) ||
+          (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+           has_10bit)) {
+         features |= VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
+         if (tiling == VK_IMAGE_TILING_OPTIMAL)
+            features |= VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
+      }
    }
 
-   return 0;
+   if (pdev->video_decode.supported) {
+      const bool has_dec_8bit = pdev->video_decode.has_nv12;
+      const bool has_dec_10bit = pdev->video_decode.has_p010;
+      if ((vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && has_dec_8bit) ||
+          (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+           has_dec_10bit)) {
+         features |= VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR;
+         if (tiling == VK_IMAGE_TILING_OPTIMAL)
+            features |= VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
+      }
+   }
+
+   return features;
 }
 
 VkFormatFeatureFlags2
@@ -432,6 +443,10 @@ vk_image_usage_to_format_features(VkImageUsageFlagBits2KHR usage_flag)
       return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
    case VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR:
       return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
    default:
       return 0;
    }
@@ -532,7 +547,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_STORAGE_BIT |
                  VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
-                 VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR)) ||
+                 VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR |
+                 VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                 VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) ||
        ((usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
         !depth_feedback)) {
 
@@ -1180,18 +1197,28 @@ hk_GetPhysicalDeviceImageFormatProperties2(
                                                pImageFormatInfo->tiling);
 
    if (all_usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
-                    VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR)) {
+                    VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) {
       if ((all_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
           !(features & VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
       if ((all_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR) &&
           !(features & VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
       const VkVideoProfileListInfoKHR *profile_list =
          vk_find_struct_const(pImageFormatInfo->pNext,
                               VIDEO_PROFILE_LIST_INFO_KHR);
       if (profile_list && profile_list->profileCount > 0) {
+         if (!profile_list->pProfiles)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
          const VkVideoComponentBitDepthFlagsKHR fmt_depth =
             pImageFormatInfo->format ==
                VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
@@ -1920,6 +1947,8 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
       vk_find_struct_const(pCreateInfo->pNext,
                            IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   image->zero_vram = hk_physical_device_instance(hk_device_physical(dev))
+                         ->drirc.debug.zero_vram;
 
    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -2038,7 +2067,9 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
     * them zero-copy via DMABUF while multi-layer arrays stay GPU-tiled to
     * satisfy linear view limits. */
    const bool video_encode_src_linear =
-      (app_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
+      (app_usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) &&
       (pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL ||
        pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) &&
       pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
@@ -2203,6 +2234,13 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       if (!image->disjoint)
          implicit_plane_cursor_B = MAX2(implicit_plane_cursor_B, plane_end_B);
    }
+
+   image->undefined_reads_zero =
+      image->zero_vram &&
+      (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+      image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+      !image->vk.external_handle_types && !image->swapchain_memory &&
+      image->planes[0].layout.compressed && !image->g17p_storage_decomp;
 
    return VK_SUCCESS;
 }

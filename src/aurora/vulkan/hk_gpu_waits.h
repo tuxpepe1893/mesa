@@ -81,6 +81,7 @@ struct hk_queue;
 #define HK_SYNC_DONE_HIST 8
 #define HK_GPU_WAIT_TIMELINES 128
 #define HK_GPU_WAIT_TIMELINE_RECORDS 4
+#define HK_COVER_MAX_WAIT_QUEUES 8
 
 /* Which signals of a submission its ordinals cover, for
  * hk_gpu_waits_end_submit(). A submission without control streams covers
@@ -115,6 +116,38 @@ struct hk_gpu_wait_record {
    uint64_t submitted[HK_SYNC_NUM_SQ];
 };
 
+struct hk_sync_done_entry {
+   /* Every value in this interval was signalled at consecutive queue points. */
+   uint64_t first_value;
+   uint64_t last_value;
+   uint64_t last_point;
+};
+
+/* Wait-only syncobj provenance for a submission whose causal wait cone
+ * contains only device-internal GPU waits plus materialized external wait(s)
+ * already transferred onto queue's wait-only syncobj (empty_wait_syncobj if
+ * is_empty, else ext_wait_syncobj) at point. Once that syncobj reaches point,
+ * every external write ordered before the submission has happened, without
+ * waiting for in-flight GPU work on the signalled timeline to retire. */
+struct hk_gpu_wait_ext_source {
+   const struct hk_queue *queue;
+   uint64_t point;
+   bool is_empty;
+};
+
+/* Cross-queue completion points proven to happen-before a submission via its
+ * semaphore waits (per producer queue, separated by stage-mask scope). */
+struct hk_cover_wait_point {
+   const struct hk_queue *queue;
+   uint64_t draw_point;
+   uint64_t copy_point;
+};
+
+struct hk_cover_wait_points {
+   uint8_t count;
+   struct hk_cover_wait_point entries[HK_COVER_MAX_WAIT_QUEUES];
+};
+
 struct hk_gpu_wait_timeline {
    const struct vk_sync *sync;
    /* The only queue that has signalled the payload, NULL before the first
@@ -137,15 +170,26 @@ struct hk_gpu_wait_timeline {
    const struct hk_queue *done_queue;
    uint64_t done_last_value;
    bool done_foreign;
+   /* Per-timeline monotonic (value -> cumulative queue point) history kept in
+    * the LRU timeline table so binary semaphore churn in done_tags[] cannot
+    * disable cross-queue ordering proofs for active single-producer timelines. */
+   uint8_t done_hist_next;
+   uint8_t done_hist_count;
+   struct hk_sync_done_entry done_hist[HK_GPU_WAIT_TIMELINE_RECORDS];
    /* Device-internal GPU signal provenance (valid across multiple queues of
     * this device). gpu_only_perm_tainted is set permanently on shared/imported/
     * exported/moved/copied/reset/failed/evicted payloads. Transient external
     * waits on a GPU submission record gpu_only_ext_value, which clears once
-    * the timeline reaches that point on the host. Host vkSignalSemaphore
-    * resets gpu_only_value without permanently tainting future GPU signals. */
+    * either the timeline reaches that point on the host or (when
+    * gpu_only_ext_queue != NULL) its wait-only syncobj reaches
+    * gpu_only_ext_wait_point. Host vkSignalSemaphore resets gpu_only_value
+    * without permanently tainting future GPU signals. */
    bool gpu_only_perm_tainted;
    uint64_t gpu_only_value;
    uint64_t gpu_only_ext_value;
+   const struct hk_queue *gpu_only_ext_queue;
+   uint64_t gpu_only_ext_wait_point;
+   bool gpu_only_ext_is_empty;
    /* Highest GPU-submitted signal value ever begun on this timeline while
     * untainted (valid across queues of this device). */
    uint64_t gpu_max_value;
@@ -154,19 +198,15 @@ struct hk_gpu_wait_timeline {
    struct hk_gpu_wait_record records[HK_GPU_WAIT_TIMELINE_RECORDS];
 };
 
-struct hk_sync_done_entry {
-   /* Every value in this interval was signalled at consecutive queue points. */
-   uint64_t first_value;
-   uint64_t last_value;
-   uint64_t last_point;
-};
-
 struct hk_sync_done_tag {
    const struct vk_sync *sync;
    struct hk_queue *queue;
    bool is_timeline;
    bool multi_queue;
    bool binary_gpu_only;
+   const struct hk_queue *binary_ext_queue;
+   uint64_t binary_ext_wait_point;
+   bool binary_ext_is_empty;
    uint64_t binary_point;
    uint64_t seq;
    uint8_t hist_next;
@@ -318,12 +358,40 @@ void hk_gpu_waits_end_submit(struct hk_device *dev, struct hk_queue *queue,
                              const struct vk_sync_signal *signals,
                              VkResult result, unsigned ordered,
                              uint64_t queue_point);
+void hk_gpu_waits_end_submit_ext(struct hk_device *dev, struct hk_queue *queue,
+                                 uint64_t token, uint32_t signal_count,
+                                 const struct vk_sync_signal *signals,
+                                 VkResult result, unsigned ordered,
+                                 uint64_t queue_point,
+                                 struct hk_gpu_wait_ext_source ext);
 
 /* Mark signals whose submission carried an unsignalled external/host wait or
  * event wait as tainted for device-internal GPU provenance before the kernel
  * installs their payloads. */
 void hk_gpu_waits_taint_signals(struct hk_device *dev, uint32_t signal_count,
                                 const struct vk_sync_signal *signals);
+void hk_gpu_waits_taint_signals_ext(struct hk_device *dev,
+                                    uint32_t signal_count,
+                                    const struct vk_sync_signal *signals,
+                                    struct hk_gpu_wait_ext_source ext);
+
+/* Read-only lookup: if wait (sync, wait_value) is an ext-wait-backed GPU
+ * signal whose only unresolved external wait(s) live on a queue wait-only
+ * syncobj, return that syncobj handle and point so transitive ext-wait
+ * tracking observes the external wait directly rather than GPU retirement. */
+bool hk_gpu_waits_get_ext_wait_source(struct hk_device *dev,
+                                      const struct vk_sync *sync,
+                                      uint64_t wait_value,
+                                      uint32_t *syncobj_out,
+                                      uint64_t *point_out);
+
+/* Read-only lookup (consumes nothing): extract per-producer-queue completion
+ * points proven to happen-before this submission via private single-producer
+ * timeline or binary semaphore waits, respecting each wait's stage_mask. */
+void hk_gpu_waits_collect_ordered_points(struct hk_device *dev,
+                                         uint32_t wait_count,
+                                         const struct vk_sync_wait *waits,
+                                         struct hk_cover_wait_points *out);
 
 /* Read-only check (consumes nothing): returns true iff this wait is guaranteed
  * to be satisfied by an already-submitted device-internal GPU signal on this

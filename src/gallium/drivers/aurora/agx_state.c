@@ -9635,11 +9635,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
             tex->base.swizzle_g == PIPE_SWIZZLE_Y &&
             tex->base.swizzle_b == PIPE_SWIZZLE_Z &&
             tex->base.swizzle_a == PIPE_SWIZZLE_W;
-         const uint32_t rgb32 = is_rgb32    ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
-                                : is_rgba32 ? AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
-                                : is_r32    ? AGX_G17P_BUFFER_TEXTURE_RAW_R32
-                                : is_rg32   ? AGX_G17P_BUFFER_TEXTURE_RAW_RG32
-                                            : AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+         const bool is_float = util_format_is_float(tex->format);
+         const uint32_t rgb32 =
+            is_rgb32    ? (is_float ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT
+                                    : AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)
+            : is_rgba32 ? AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
+            : is_r32    ? (is_float ? AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT
+                                    : AGX_G17P_BUFFER_TEXTURE_RAW_R32)
+            : is_rg32   ? (is_float ? AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT
+                                    : AGX_G17P_BUFFER_TEXTURE_RAW_RG32)
+                        : AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
          memcpy(entry, &tex->desc, descriptor_size);
          memcpy(entry + AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, &elements, 4);
          memcpy(entry + AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, &address, 8);

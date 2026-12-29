@@ -385,6 +385,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'HK_FS2CS_STATS=true',
+        # M5 renders blended quads this small unless told not to.
+        'HK_FS2CS_TINY_QUADS=true',
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
       suite : ['asahi'],
@@ -629,6 +631,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'HK_FRAME_ANATOMY=/dev/null',
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A pass that clears several depth layers, and passes that load one each.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
+                  'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-layered-zclear',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_layered_zclear_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )
   endforeach
@@ -1349,6 +1366,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_pass_merge_barrier_layout,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A pass that leaves a render target alone (LOAD_OP_NONE, STORE_OP_NONE)
+  # continues the pass before it, also with its draws in a secondary.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-pass-merge-unaccessed',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_pass_merge_unaccessed,
         '--shim',
       ],
       env : [

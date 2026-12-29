@@ -21,6 +21,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_divmod64.c',
   'agx_nir_lower_atomics.c',
   'agx_nir_opt_divergent_atomics.c',
+  'agx_nir_opt_early_vertex_outputs.c',
   'agx_nir_lower_shared_atomic64.c',
   'agx_nir_lower_global_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',

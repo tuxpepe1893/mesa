@@ -1397,6 +1397,251 @@ check_chip(enum agx_chip chip)
       free(l_ssbo);
    }
 
+   /* 11c. Per-shader img_read_sets_mask / img_write_sets_mask: exact set bits
+    *      across multiple descriptor sets, ignoring texel buffers and unused
+    *      sets, preserved across serialize/deserialize, and fail-closed on
+    *      use_lowered_image_to_global. */
+   {
+      const VkDescriptorType tex_tbuf_types[] = {
+         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      };
+      const VkDescriptorType img_types[] = {
+         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      };
+      struct hk_descriptor_set_layout *l0 = make_layout(&f, 2, tex_tbuf_types);
+      struct hk_descriptor_set_layout *l1 = make_layout(&f, 2, img_types);
+      struct vk_descriptor_set_layout *layouts2[2] = {&l0->vk, &l1->vk};
+
+      /* CS writing Set 1 storage image only (no image reads in Set 0). */
+      {
+         const nir_shader_compiler_options *opts =
+            hk_device_shader_ops.get_nir_options(
+               &f.pdev->vk, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs set1 write only");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 8;
+         b.shader->info.workgroup_size[1] = 8;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_variable *img = nir_variable_create(
+            b.shader, nir_var_image,
+            glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
+            "dst_set1");
+         img->data.descriptor_set = 1;
+         img->data.binding = 0;
+         img->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         nir_deref_instr *deref = nir_build_deref_var(&b, img);
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                   nir_channel(&b, gid, 1),
+                                   nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0),
+                               nir_imm_vec4(&b, 1.0f, 0.0f, 0.0f, 1.0f),
+                               nir_imm_int(&b, 0),
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .src_type = nir_type_float32,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         hk_device_shader_ops.preprocess_nir(&f.pdev->vk, b.shader,
+                                             &vk_robustness_disabled);
+         struct vk_shader_compile_info info = {
+            .stage = MESA_SHADER_COMPUTE,
+            .nir = b.shader,
+            .robustness = &vk_robustness_disabled,
+            .set_layout_count = 2,
+            .set_layouts = layouts2,
+         };
+         struct vk_shader *vk_cs = NULL;
+         CHECK(hk_device_shader_ops.compile(
+                  &f.dev->vk, 1, &info, NULL, &f.dev->vk.enabled_features,
+                  &f.dev->vk.alloc, &vk_cs) == VK_SUCCESS &&
+               vk_cs != NULL);
+         struct hk_api_shader *cs =
+            container_of(vk_cs, struct hk_api_shader, vk);
+         const struct hk_shader_info *si = &hk_only_variant(cs)->info;
+         CHECK(si->img_read_sets_mask == BITFIELD_BIT(1));
+         CHECK(si->img_write_sets_mask == BITFIELD_BIT(1));
+         struct hk_api_shader *rt = round_trip(&f, cs);
+         CHECK(hk_only_variant(rt)->info.img_read_sets_mask == BITFIELD_BIT(1));
+         CHECK(hk_only_variant(rt)->info.img_write_sets_mask == BITFIELD_BIT(1));
+         hk_api_shader_destroy(&f.dev->vk, &rt->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &cs->vk, &f.dev->vk.alloc);
+      }
+
+      /* CS sampling Set 0 tex + writing Set 1 storage image: read mask has
+       * bits 0|1, write mask has ONLY bit 1 (Set 0 UAB cannot poison wb!). */
+      {
+         const nir_shader_compiler_options *opts =
+            hk_device_shader_ops.get_nir_options(
+               &f.pdev->vk, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs read0 write1");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 8;
+         b.shader->info.workgroup_size[1] = 8;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_variable *tex = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false,
+                              GLSL_TYPE_FLOAT),
+            "src_set0");
+         tex->data.descriptor_set = 0;
+         tex->data.binding = 0;
+         nir_deref_instr *td = nir_build_deref_var(&b, tex);
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+         txl->op = nir_texop_txl;
+         txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         txl->coord_components = 2;
+         txl->dest_type = nir_type_float32;
+         txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &td->def);
+         txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &td->def);
+         txl->src[2] = nir_tex_src_for_ssa(
+            nir_tex_src_coord,
+            nir_vec2(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)),
+                     nir_u2f32(&b, nir_channel(&b, gid, 1))));
+         txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&txl->instr, &txl->def, 4, 32);
+         nir_builder_instr_insert(&b, &txl->instr);
+
+         nir_variable *img = nir_variable_create(
+            b.shader, nir_var_image,
+            glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
+            "dst_set1");
+         img->data.descriptor_set = 1;
+         img->data.binding = 0;
+         img->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         nir_deref_instr *id = nir_build_deref_var(&b, img);
+         nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                   nir_channel(&b, gid, 1),
+                                   nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_image_deref_store(&b, &id->def, coord, nir_imm_int(&b, 0),
+                               &txl->def, nir_imm_int(&b, 0),
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .src_type = nir_type_float32,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         hk_device_shader_ops.preprocess_nir(&f.pdev->vk, b.shader,
+                                             &vk_robustness_disabled);
+         struct vk_shader_compile_info info = {
+            .stage = MESA_SHADER_COMPUTE,
+            .nir = b.shader,
+            .robustness = &vk_robustness_disabled,
+            .set_layout_count = 2,
+            .set_layouts = layouts2,
+         };
+         struct vk_shader *vk_cs = NULL;
+         CHECK(hk_device_shader_ops.compile(
+                  &f.dev->vk, 1, &info, NULL, &f.dev->vk.enabled_features,
+                  &f.dev->vk.alloc, &vk_cs) == VK_SUCCESS &&
+               vk_cs != NULL);
+         struct hk_api_shader *cs =
+            container_of(vk_cs, struct hk_api_shader, vk);
+         const struct hk_shader_info *si = &hk_only_variant(cs)->info;
+         CHECK(si->img_read_sets_mask == (BITFIELD_BIT(0) | BITFIELD_BIT(1)));
+         CHECK(si->img_write_sets_mask == BITFIELD_BIT(1));
+         hk_api_shader_destroy(&f.dev->vk, &cs->vk, &f.dev->vk.alloc);
+      }
+
+      /* VS reading Set 0 texel buffer + Set 1 2D image -> img_read_sets_mask
+       * is strictly BIT(1) (texel buffer in Set 0 does not pollute set mask). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "vs tbuf0 img1");
+         b.shader->info.internal = false;
+         nir_variable *tbuf = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false,
+                              GLSL_TYPE_FLOAT),
+            "tbuf0");
+         tbuf->data.descriptor_set = 0;
+         tbuf->data.binding = 1;
+         nir_variable *tex = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false,
+                              GLSL_TYPE_FLOAT),
+            "tex1");
+         tex->data.descriptor_set = 1;
+         tex->data.binding = 1;
+
+         nir_def *vid = nir_load_vertex_id(&b);
+         nir_deref_instr *bd = nir_build_deref_var(&b, tbuf);
+         nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
+         txf->op = nir_texop_txf;
+         txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+         txf->coord_components = 1;
+         txf->dest_type = nir_type_float32;
+         txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &bd->def);
+         txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, vid);
+         nir_def_init(&txf->instr, &txf->def, 4, 32);
+         nir_builder_instr_insert(&b, &txf->instr);
+
+         nir_deref_instr *td = nir_build_deref_var(&b, tex);
+         nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+         txl->op = nir_texop_txl;
+         txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         txl->coord_components = 2;
+         txl->dest_type = nir_type_float32;
+         txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &td->def);
+         txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &td->def);
+         txl->src[2] = nir_tex_src_for_ssa(
+            nir_tex_src_coord,
+            nir_vec2(&b, nir_u2f32(&b, vid), nir_imm_float(&b, 0.0f)));
+         txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&txl->instr, &txl->def, 4, 32);
+         nir_builder_instr_insert(&b, &txl->instr);
+
+         emit_pos_out(&b, nir_fadd(&b, &txf->def, &txl->def));
+
+         hk_device_shader_ops.preprocess_nir(&f.pdev->vk, b.shader,
+                                             &vk_robustness_disabled);
+         struct vk_shader_compile_info info = {
+            .stage = MESA_SHADER_VERTEX,
+            .nir = b.shader,
+            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .robustness = &vk_robustness_disabled,
+            .set_layout_count = 2,
+            .set_layouts = layouts2,
+         };
+         struct vk_shader *vk_vs = NULL;
+         CHECK(hk_device_shader_ops.compile(
+                  &f.dev->vk, 1, &info, NULL, &f.dev->vk.enabled_features,
+                  &f.dev->vk.alloc, &vk_vs) == VK_SUCCESS &&
+               vk_vs != NULL);
+         struct hk_api_shader *vs =
+            container_of(vk_vs, struct hk_api_shader, vk);
+         const struct hk_shader_info *si = &vs->variants[HK_VS_VARIANT_HW].info;
+         CHECK(si->img_read_sets_mask == BITFIELD_BIT(1));
+         CHECK(si->img_write_sets_mask == 0);
+         struct hk_api_shader *rt = round_trip(&f, vs);
+         CHECK(rt->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask ==
+               BITFIELD_BIT(1));
+         CHECK(rt->variants[HK_VS_VARIANT_HW].info.img_write_sets_mask == 0);
+         hk_api_shader_destroy(&f.dev->vk, &rt->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+      }
+
+      /* Negative: use_lowered_image_to_global fails closed to all sets. */
+      {
+         nir_shader *n = build_storage_image_vs();
+         n->info.use_lowered_image_to_global = true;
+         CHECK(hk_shader_img_read_sets_mask(n) ==
+               (uint16_t)BITFIELD_MASK(HK_MAX_SETS));
+         CHECK(hk_shader_img_write_sets_mask(n) ==
+               (uint16_t)BITFIELD_MASK(HK_MAX_SETS));
+         ralloc_free(n);
+      }
+
+      free(l0);
+      free(l1);
+   }
+
    /* 12. Tier-1 background reopt, serialized recovery, and disk-cache reload
     *     preserve reads_external_memory, reads_ubo, cover_no_physical_writes,
     *     and no_physical_access on fragment and compute shaders. */

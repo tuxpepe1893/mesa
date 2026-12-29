@@ -3361,6 +3361,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
          cs.m5_ordered = false;
          cs.m5_shader_writes_memory = false;
          cmd->state.gfx.shaders_write_memory = true;
+         fast->m5_ordered = false;
          fast->dyn_generation = dyn->generation;
          fast->non_dynbuf_generation = desc->non_dynbuf_generation;
          fast->valid = true;
@@ -3370,19 +3371,35 @@ direct_draw_fast_path_correctness(struct fixture *f)
          CHECK(!cs.m5_shader_writes_memory);
          CHECK(fast->valid);
 
-         /* Ordered continuation must fall back to hk_draw_impl() so
-          * hk_flush_gfx_state() runs hk_m5_ordered_draw_hazard() and refuses
-          * to re-arm the fast path. */
+         /* Hazard-free ordered continuation hits the fast path once armed for
+          * m5_ordered. */
          cs.m5_ordered = true;
+         cmd->state.gfx.shaders_write_memory = false;
+         fast->m5_ordered = true;
          hk_CmdDraw(cb, 6, 1, 0, 0);
-         CHECK(cs.m5_shader_writes_memory);
+         CHECK(cs.stats.calls == calls_cont + 2);
+         CHECK(fast->valid);
+
+         /* Ordered continuation whose fast template was armed while
+          * !cs.m5_ordered must fall back to hk_draw_impl() so
+          * hk_flush_gfx_state() runs hk_m5_ordered_draw_hazard() instead of
+          * reusing the unverified fast template. */
+         fast->m5_ordered = false;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cs.stats.calls == calls_cont + 3);
          CHECK(!fast->valid);
          cmd->vk.record_result = VK_SUCCESS;
+
+         /* And a memory-writing shader on an ordered continuation must be
+          * flagged as a hazard by hk_m5_ordered_draw_hazard(). */
+         cmd->state.gfx.shaders_write_memory = true;
+         CHECK(hk_m5_ordered_draw_hazard(cmd) != NULL);
 
          cmd->state.gfx.shaders_write_memory = false;
          cs.m5_shader_writes_memory = false;
          cs.m5_continued_pass = false;
          cs.m5_ordered = false;
+         fast->m5_ordered = false;
       }
 
       if (chips[i].chip == AGX_CHIP_G15S)
