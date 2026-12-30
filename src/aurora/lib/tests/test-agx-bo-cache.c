@@ -2640,9 +2640,9 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    assert(dev.bo_cache.size == 128 * MIB);
    agx_bo_cache_evict_all(&dev);
 
-   /* Purgeable (bo_madvise != NULL) on 8 GiB keeps 256 MiB / 128 MiB cap,
-    * which caches 4K compressed RGBA8 targets (64 MiB + 512 KiB = 64.5 MiB)
-    * while still rejecting > 128 MiB allocations. */
+   /* Purgeable (bo_madvise != NULL) on 8 GiB scales down to 96 MiB total /
+    * 72 MiB single BO: 4K compressed RGBA8 targets (64.5 MiB) stay cacheable
+    * while per-client cache retention is bounded to 96 MiB. */
    dev.ops.bo_madvise = mock_bo_madvise;
    dev.total_ram_B = 8ull * 1024 * MIB;
    const size_t rt_4k_compressed = 64 * MIB + 512 * 1024;
@@ -2658,6 +2658,59 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    agx_bo_unreference(&dev, b4k_hit);
    agx_bo_cache_evict_all(&dev);
 
+   struct agx_bo *b72 =
+      agx_bo_create(&dev, 72 * MIB, 64 * 1024, 0, "72m-madv-8g");
+   agx_bo_unreference(&dev, b72);
+   assert(dev.bo_cache.size == 72 * MIB);
+   agx_bo_cache_evict_all(&dev);
+
+   struct agx_bo *b_over8 =
+      agx_bo_create(&dev, 72 * MIB + AIL_PAGESIZE, 64 * 1024, 0, "over-8g");
+   agx_bo_unreference(&dev, b_over8);
+   assert(dev.bo_cache.size == 0);
+   assert(!agx_bo_cache_has(&dev, 72 * MIB + AIL_PAGESIZE, 64 * 1024, 0));
+
+   struct agx_bo *p8[4];
+   for (unsigned i = 0; i < 4; ++i)
+      p8[i] = agx_bo_create(&dev, 32 * MIB, 64 * 1024, 0, "32m-madv-8g");
+   for (unsigned i = 0; i < 4; ++i)
+      agx_bo_unreference(&dev, p8[i]);
+   assert(dev.bo_cache.size == 96 * MIB);
+   agx_bo_cache_evict_all(&dev);
+
+   /* Runtime -ENOTTY downgrade (madvise < 0) drops 8 GiB to unpurgeable
+    * 64 MiB / 32 MiB limits immediately. */
+   p_atomic_set(&dev.bo_cache.madvise, -1);
+   struct agx_bo *b36_enotty =
+      agx_bo_create(&dev, 36 * MIB, 64 * 1024, 0, "36m-enotty");
+   agx_bo_unreference(&dev, b36_enotty);
+   assert(dev.bo_cache.size == 0);
+   p_atomic_set(&dev.bo_cache.madvise, 0);
+
+   /* Purgeable on 16 GiB scales to 128 MiB total / 96 MiB single BO. */
+   dev.total_ram_B = 16ull * 1024 * MIB;
+   struct agx_bo *b96 =
+      agx_bo_create(&dev, 96 * MIB, 64 * 1024, 0, "96m-madv-16g");
+   agx_bo_unreference(&dev, b96);
+   assert(dev.bo_cache.size == 96 * MIB);
+   agx_bo_cache_evict_all(&dev);
+
+   struct agx_bo *b_over16 =
+      agx_bo_create(&dev, 96 * MIB + AIL_PAGESIZE, 64 * 1024, 0, "over-16g");
+   agx_bo_unreference(&dev, b_over16);
+   assert(dev.bo_cache.size == 0);
+   assert(!agx_bo_cache_has(&dev, 96 * MIB + AIL_PAGESIZE, 64 * 1024, 0));
+
+   struct agx_bo *p16[5];
+   for (unsigned i = 0; i < 5; ++i)
+      p16[i] = agx_bo_create(&dev, 32 * MIB, 64 * 1024, 0, "32m-madv-16g");
+   for (unsigned i = 0; i < 5; ++i)
+      agx_bo_unreference(&dev, p16[i]);
+   assert(dev.bo_cache.size == 128 * MIB);
+   agx_bo_cache_evict_all(&dev);
+
+   /* Purgeable on > 16 GiB (e.g. 24 GiB) keeps full 256 MiB / 128 MiB cap. */
+   dev.total_ram_B = 24ull * 1024 * MIB;
    struct agx_bo *b128 =
       agx_bo_create(&dev, 128 * MIB, 64 * 1024, 0, "128m-madv");
    agx_bo_unreference(&dev, b128);

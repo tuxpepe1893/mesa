@@ -21,36 +21,71 @@
  * budgets, that lets the kernel's cgroup OOM kill arrive before bo_alloc()
  * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
  * command/resource reuse while making the cache a bounded optimization. */
-#define AGX_BO_CACHE_MAX_SIZE          (256ull * 1024 * 1024)
-#define AGX_BO_CACHE_MAX_SIZE_16G      (128ull * 1024 * 1024)
-#define AGX_BO_CACHE_MAX_SIZE_8G       (64ull * 1024 * 1024)
-#define AGX_BO_CACHE_TIGHT_THRESHOLD   (1024ull * 1024)
+#define AGX_BO_CACHE_MAX_SIZE           (256ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_PURGE_16G (128ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_PURGE_8G  (96ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_BO_PURGE_16G   (96ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_BO_PURGE_8G    (72ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_16G       (128ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_8G        (64ull * 1024 * 1024)
+#define AGX_BO_CACHE_TIGHT_THRESHOLD    (1024ull * 1024)
 
-static size_t
-agx_bo_cache_max_size(const struct agx_device *dev)
+struct agx_bo_cache_limits {
+   size_t max_cache;
+   size_t max_bo;
+};
+
+static struct agx_bo_cache_limits
+agx_bo_cache_limits(const struct agx_device *dev)
 {
-   /* When the backend cannot advise the kernel that cached BOs are purgeable
-    * under memory pressure, scale the cache ceiling conservatively with system
-    * RAM so 8-16 GiB machines do not pin 256 MiB of idle shmem pages. */
-   if ((!dev->ops.bo_madvise ||
-        p_atomic_read_relaxed(&dev->bo_cache.madvise) < 0) &&
-       dev->total_ram_B > 0) {
-      if (dev->total_ram_B <= 8ull * 1024 * 1024 * 1024)
-         return AGX_BO_CACHE_MAX_SIZE_8G;
-      if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024)
-         return AGX_BO_CACHE_MAX_SIZE_16G;
+   const bool purgeable =
+      dev->ops.bo_madvise &&
+      p_atomic_read_relaxed(&dev->bo_cache.madvise) >= 0;
+
+   /* Scale the BO cache ceiling with system RAM even when GEM_MADVISE is
+    * available. On Apple Silicon UMA desktops (8-16 GiB) many Wayland,
+    * OpenGL, and Vulkan clients each hold an independent bo_cache whose
+    * entries remain resident until kernel reclaim runs (and warm BOs wait
+    * 250 ms before DONTNEED). Keep 4K compressed RGBA8 targets (64.5 MiB)
+    * cache-eligible on 8-16 GiB machines when purgeable while cutting peak
+    * per-client cache retention by 50% on 16 GiB and 62.5% on 8 GiB.
+    *
+    * When the backend cannot advise the kernel that cached BOs are purgeable,
+    * tighten both the cache ceiling and the single-BO cap further so 8-16 GiB
+    * machines do not pin idle shmem pages. */
+   if (dev->total_ram_B > 0) {
+      if (dev->total_ram_B <= 8ull * 1024 * 1024 * 1024) {
+         if (purgeable) {
+            return (struct agx_bo_cache_limits){
+               .max_cache = AGX_BO_CACHE_MAX_SIZE_PURGE_8G,
+               .max_bo = AGX_BO_CACHE_MAX_BO_PURGE_8G,
+            };
+         }
+         return (struct agx_bo_cache_limits){
+            .max_cache = AGX_BO_CACHE_MAX_SIZE_8G,
+            .max_bo = AGX_BO_CACHE_MAX_SIZE_8G / 2,
+         };
+      }
+      if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024) {
+         if (purgeable) {
+            return (struct agx_bo_cache_limits){
+               .max_cache = AGX_BO_CACHE_MAX_SIZE_PURGE_16G,
+               .max_bo = AGX_BO_CACHE_MAX_BO_PURGE_16G,
+            };
+         }
+         return (struct agx_bo_cache_limits){
+            .max_cache = AGX_BO_CACHE_MAX_SIZE_16G,
+            .max_bo = AGX_BO_CACHE_MAX_SIZE_16G / 2,
+         };
+      }
    }
-   return AGX_BO_CACHE_MAX_SIZE;
-}
 
-static size_t
-agx_bo_cache_max_bo_size(size_t max_cache)
-{
-   /* Cap any single cached BO at half the cache ceiling so 4K compressed
-    * RGBA8 render targets (64.5 MiB) and 4K uncompressed FP16 attachments
-    * (128 MiB) stay cache-eligible when purgeable (max_cache = 256 MiB),
-    * while leaving half the ceiling available for other allocations. */
-   return max_cache / 2;
+   /* > 16 GiB (or unknown total RAM): full 256 MiB / 128 MiB ceiling, keeping
+    * 4K uncompressed FP16 attachments (128 MiB) cache-eligible. */
+   return (struct agx_bo_cache_limits){
+      .max_cache = AGX_BO_CACHE_MAX_SIZE,
+      .max_bo = AGX_BO_CACHE_MAX_SIZE / 2,
+   };
 }
 
 static bool
@@ -59,10 +94,10 @@ agx_bo_cache_eligible(const struct agx_device *dev, size_t size, uint32_t flags)
    /* Exclude AGX_BO_SHAREABLE: the kernel only accepts GEM_MADVISE(DONTNEED)
     * on VM-private objects, so caching shareable BOs would pin unpurgeable
     * backing pages in userspace under memory pressure. */
-   const size_t max_cache = agx_bo_cache_max_size(dev);
+   const struct agx_bo_cache_limits limits = agx_bo_cache_limits(dev);
    return !(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_NO_CACHE |
                      AGX_BO_HOST_PTR)) &&
-          size <= agx_bo_cache_max_bo_size(max_cache);
+          size <= limits.max_bo;
 }
 
 /* Helper to calculate the bucket index of a BO */
@@ -227,7 +262,7 @@ agx_bo_cache_finish_advise(struct agx_device *dev, struct list_head *to_advise,
 
    simple_mtx_lock(&dev->bo_cache.lock);
 
-   const size_t max_cache = agx_bo_cache_max_size(dev);
+   const struct agx_bo_cache_limits limits = agx_bo_cache_limits(dev);
    struct list_head *insert_before = &dev->bo_cache.lru;
    if (dev->bo_cache.next_unadvised) {
       struct agx_bo *cursor =
@@ -241,11 +276,11 @@ agx_bo_cache_finish_advise(struct agx_device *dev, struct list_head *to_advise,
       list_del(&entry->bucket_link);
 
       /* Drop entries that went stale or exceed capacity (e.g. concurrent puts
-       * filled the cache or -ENOTTY lowered max_cache) instead of evicting
+       * filled the cache or -ENOTTY lowered limits) instead of evicting
        * newer warm BOs to make room for an aged entry. */
       if (now_sec - entry->last_used > 2 ||
-          entry->size > agx_bo_cache_max_bo_size(max_cache) ||
-          dev->bo_cache.size > max_cache - entry->size) {
+          entry->size > limits.max_bo ||
+          dev->bo_cache.size > limits.max_cache - entry->size) {
          list_addtail(&entry->bucket_link, &overflow);
          continue;
       }
@@ -688,9 +723,9 @@ agx_bo_cache_put_collect(struct agx_device *dev, struct agx_bo *bo,
    simple_mtx_lock(&dev->bo_cache.lock);
 
    /* Re-check capacity ceiling under bo_cache.lock in case a concurrent
-    * bo_madvise(-ENOTTY) lowered agx_bo_cache_max_size(). */
-   const size_t max_cache = agx_bo_cache_max_size(dev);
-   if (bo->size > agx_bo_cache_max_bo_size(max_cache)) {
+    * bo_madvise(-ENOTTY) lowered agx_bo_cache_limits(). */
+   const struct agx_bo_cache_limits limits = agx_bo_cache_limits(dev);
+   if (bo->size > limits.max_bo) {
       simple_mtx_unlock(&dev->bo_cache.lock);
       return false;
    }
@@ -698,8 +733,8 @@ agx_bo_cache_put_collect(struct agx_device *dev, struct agx_bo *bo,
    /* Prefer the newly freed BO to older cache entries. Refusing it when
     * the cache is full makes a repeated large allocation miss forever.
     * Evict only zero-reference BOs, under the same locks as stale eviction,
-    * and keep the total-byte limit bounded by agx_bo_cache_max_size(). */
-   while (dev->bo_cache.size > max_cache - bo->size) {
+    * and keep the total-byte limit bounded by limits.max_cache. */
+   while (dev->bo_cache.size > limits.max_cache - bo->size) {
       struct agx_bo *entry =
          list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
       agx_bo_cache_remove_locked(dev, entry);
