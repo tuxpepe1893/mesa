@@ -1229,6 +1229,12 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" apibar_n=m%u:b%u:i%u", cs->anatomy_api_mem,
                    cs->anatomy_api_buf, cs->anatomy_api_img);
 
+   if (hk_cs_uses_rt(cs))
+      HK_FA_APPEND(" rt=1");
+   HK_FA_APPEND(" fs_active=%u mem_write=%u alias_att=%u exact_att=%u",
+                cs->sync.has_fs, !!(cs->sync.kind & HK_SYNC_GFX_MEM),
+                cs->sync.alias_image_render, cs->sync.atts_exact);
+
    /* The vertex (tiling) half's own requirement, resolved for this ioctl
     * like bar=/prior=, the stream's sync kinds and whether they differ. */
    HK_FA_APPEND(" tak=%x/%x", cs->sync.dep_ta[HK_SYNC_VDM].prior,
@@ -1384,6 +1390,11 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
              (cs->gen1_native_rq || cs->m5_native_rq) ? 1 : 0,
              cs->m5_native_rq ? 1 : 0,
              cs->m5_matrix_ops ? 1 : 0, has_helper ? 'c' : '-');
+   /* Tag every protected stream, including Classic builds without SCS. */
+   if (hk_cs_uses_rt(cs))
+      HK_FA_FMT(" rt=1");
+   if (cs->as_build)
+      HK_FA_FMT(" as_build=1");
    if (cs->anatomy_m5_rt_trace_rays)
       HK_FA_FMT(" m5_rt_trace_rays=%u", cs->anatomy_m5_rt_trace_rays);
    if (cs->anatomy_m5_rt_inline_rq)
@@ -1445,6 +1456,16 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
    }
    if (cs->anatomy_precomp_other)
       HK_FA_FMT(" pre_other=%u", cs->anatomy_precomp_other);
+   /* Stage masks alone cannot tell an image-free shader from an
+    * unclassified helper or distinguish a local cut from an inherited
+    * requirement. Report evidence without exposing GPU addresses. */
+   HK_FA_FMT(" kind=0x%x images=r%u:w%u:tracked%u/%u"
+             " cut=v%u,c%u scope=v%x,c%x",
+             cs->sync.kind, cs->sync.reads_images, cs->sync.writes_images,
+             cs->sync.cdm_img_access_cmds, cs->stats.cmds,
+             cs->sync.dep[HK_SYNC_VDM].cut != NULL,
+             cs->sync.dep[HK_SYNC_CDM].cut != NULL,
+             cs->sync.dep[HK_SYNC_VDM].prior, cs->sync.dep[HK_SYNC_CDM].prior);
 #undef HK_FA_FMT
    return len;
 }

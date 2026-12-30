@@ -96,9 +96,10 @@ extern "C" {
  * 96 / 82 on AGX3 and CLASSIC distinguish float and integer raw 32-bit texel
  * buffer metadata kinds (shifting RAW_LONG_* from 5 to 9).
  * 97 / 83 / 76 add img_read_sets_mask and img_write_sets_mask in
- * hk_shader_info. */
-#define HK_AGX3_SHADER_BINARY_VERSION 97u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 83u
+ * hk_shader_info. 98 / 84 / 77 add per-shader buffer set and set-0 SSBO
+ * binding masks. */
+#define HK_AGX3_SHADER_BINARY_VERSION 98u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 84u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -113,8 +114,9 @@ extern "C" {
  * push-constant sampler array indexing), fs.flat_inputs, single_instance_zero,
  * per-shader border_set_mask, reads_global_memory, writes_texel_buffers,
  * M5 lazy store-window masks/source, vs.covers_clip_z_{mask,},
- * image-dimension / write-class flags, and per-shader image set masks. */
-#define HK_AGX2_SHADER_BINARY_VERSION 76u
+ * image-dimension / write-class flags, per-shader image set masks, and
+ * per-shader buffer set / set-0 SSBO binding masks. */
+#define HK_AGX2_SHADER_BINARY_VERSION 77u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

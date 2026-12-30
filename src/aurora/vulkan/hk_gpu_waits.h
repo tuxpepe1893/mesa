@@ -76,6 +76,40 @@ struct hk_queue;
  * Waits never consume a timeline record. CPU waits are unchanged.
  */
 
+/* Host query copies a semaphore payload depends on.
+ *
+ * The kernel signals private semaphores when the GPU work of a submission
+ * completes, which can be before a queue's host worker has run the query
+ * copies stripped from it (hk_host_qcopy_worker). Work ordered after such a
+ * semaphore must still observe those copies. Which copies these are is a
+ * vector clock: per queue with a host worker, the last of its copy jobs
+ * (hk_host_qcopy_worker::op_seq) that happens-before. A queue adds the clocks
+ * of the payloads it waits on to its own, and stamps its clock, with its own
+ * last job added, on every payload it signals.
+ *
+ * A single device-wide sequence number cannot express this. Jobs of different
+ * queues are unordered, so "every job up to N" also names jobs that the
+ * waiting queue has no dependency on, and those may in turn depend on what
+ * the waiting queue is about to submit.
+ */
+#define HK_QCOPY_CLOCK_QUEUES 32
+
+struct hk_qcopy_clock {
+   uint64_t seq[HK_QCOPY_CLOCK_QUEUES];
+};
+
+/* The copies one signal of sync depends on. The signal satisfies the waits
+ * for values above after, the highest value signalled before it. The payload
+ * of a timeline reaches a value only after every lower point, so a wait takes
+ * the clocks of all the signals whose after it exceeds. A binary payload has
+ * at most one, and value and after are unused. */
+struct hk_qcopy_sync_clock {
+   const struct vk_sync *sync;
+   uint64_t value;
+   uint64_t after;
+   struct hk_qcopy_clock clock;
+};
+
 #define HK_GPU_WAIT_TAGS 32
 #define HK_SYNC_DONE_TAGS 32
 #define HK_SYNC_DONE_HIST 8
@@ -250,6 +284,20 @@ struct hk_gpu_waits {
    uint64_t timeline_clock;
    struct hk_gpu_wait_timeline timelines[HK_GPU_WAIT_TIMELINES];
    struct hk_gpu_wait_reservation reserved[HK_GPU_WAIT_RESERVATIONS];
+   /* Payloads that depend on host query copies still in flight. An entry whose
+    * copies have finished changes nothing, so stale ones are harmless and are
+    * only removed to make room. */
+   struct {
+      struct hk_qcopy_sync_clock *entries;
+      uint32_t count;
+      uint32_t capacity;
+      /* Atomic mirror of (count + has_lost) so hot submit paths skip gw->lock
+       * when no stamped payloads are tracked. */
+      uint32_t active;
+      /* Clocks no entry could be allocated for: every wait takes them. */
+      bool has_lost;
+      struct hk_qcopy_clock lost;
+   } qcopy;
 };
 
 /* Wrap a drm_syncobj sync type's payload-changing operations. The finish
@@ -257,6 +305,7 @@ struct hk_gpu_waits {
  * still holds. base keeps the original operations. */
 void hk_gpu_waits_wrap_type(struct vk_sync_type *type,
                             const struct vk_sync_type *base);
+bool hk_gpu_waits_type_is_wrapped(const struct vk_sync_type *type);
 
 void hk_gpu_waits_init(struct hk_device *dev);
 void hk_gpu_waits_finish(struct hk_device *dev);
@@ -426,6 +475,21 @@ struct hk_gpu_wait_class {
 void hk_gpu_waits_classify_waits(struct hk_device *dev, uint32_t wait_count,
                                  const struct vk_sync_wait *waits,
                                  struct hk_gpu_wait_class *out);
+
+/* Add the host query copies that the payloads of waits depend on to clock.
+ * Consumes nothing. Returns true if any live dependency was added. Only needed
+ * while VkBuffer copies are in flight: a signal is stamped after its copies are
+ * counted and before its payload is installed. */
+bool hk_gpu_waits_collect_qcopies(struct hk_device *dev, uint32_t wait_count,
+                                  const struct vk_sync_wait *waits,
+                                  struct hk_qcopy_clock *clock);
+
+/* The payloads that signals are about to install depend on the host query
+ * copies in clock (or none when clock is NULL, e.g. host-deferred signals).
+ * Call before the kernel can install them. */
+void hk_gpu_waits_stamp_qcopies(struct hk_device *dev, uint32_t signal_count,
+                                const struct vk_sync_signal *signals,
+                                const struct hk_qcopy_clock *clock);
 
 /* A queue is being destroyed: drop every record referencing it. */
 void hk_gpu_waits_clear_queue(struct hk_device *dev,

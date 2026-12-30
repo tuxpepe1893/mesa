@@ -2298,6 +2298,14 @@ fs2cs_defer_cmd(struct vk_command_buffer *vk_cmd, enum vk_cmd_type type)
    case VK_CMD_BEGIN_DEBUG_UTILS_LABEL_EXT:
    case VK_CMD_END_DEBUG_UTILS_LABEL_EXT:
    case VK_CMD_INSERT_DEBUG_UTILS_LABEL_EXT:
+      if (!cmd->vk.cmd_queue.ctx) {
+         vk_cmd_queue_init(&cmd->vk.cmd_queue);
+         if (!cmd->vk.cmd_queue.ctx) {
+            hk_fs2cs_release_end_slow(cmd, NULL, false);
+            return false;
+         }
+      }
+      cmd->state.fs2cs.has_cmd_queue_cmds = true;
       return true;
 
    /* These get here again as vkCmdPipelineBarrier2() and vkCmdBeginRendering(),
@@ -2323,6 +2331,9 @@ fs2cs_defer_cmd(struct vk_command_buffer *vk_cmd, enum vk_cmd_type type)
    }
 }
 
+static bool
+fs2cs_pass_a_can_carry_pending_clear(const struct hk_cmd_buffer *cmd);
+
 /* Returns whether the end of the pass waits. */
 bool
 hk_fs2cs_hold_end(struct hk_cmd_buffer *cmd)
@@ -2333,20 +2344,45 @@ hk_fs2cs_hold_end(struct hk_cmd_buffer *cmd)
    if (vk_command_buffer_has_error(&cmd->vk))
       return false;
 
-   if (!cmd->vk.cmd_queue.ctx) {
-      vk_cmd_queue_init(&cmd->vk.cmd_queue);
-      if (!cmd->vk.cmd_queue.ctx)
-         return false;
-   }
-   assert(list_is_empty(&cmd->vk.cmd_queue.cmds));
+   /* When only a pending_clear (no deferred FS2CS draw) would hold the pass
+    * end, pre-screen Pass A's static carry-clear eligibility so ineligible
+    * passes avoid the hold/defer/release overhead altogether. */
+   if (!p->pending && !fs2cs_pass_a_can_carry_pending_clear(cmd))
+      return false;
+
+   assert(!cmd->vk.cmd_queue.ctx || list_is_empty(&cmd->vk.cmd_queue.cmds));
 
    p->end_held = true;
    p->held_render_pass = cmd->vk.render_pass;
    p->held_subpass_idx = cmd->vk.subpass_idx;
+   p->inline_barrier_count = 0;
+   p->inline_mem_count = 0;
+   p->inline_buf_count = 0;
+   p->inline_img_count = 0;
+   p->inline_rp_mask = 0;
+   p->has_cmd_queue_cmds = false;
    p->held_barriers = 0;
    p->held_rp_barriers = 0;
    cmd->vk.defer_cmd = fs2cs_defer_cmd;
    return true;
+}
+
+static bool
+fs2cs_dep_has_sub_pnext(const VkDependencyInfo *info)
+{
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      if (unlikely(info->pMemoryBarriers[i].pNext != NULL))
+         return true;
+   }
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      if (unlikely(info->pBufferMemoryBarriers[i].pNext != NULL))
+         return true;
+   }
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      if (unlikely(info->pImageMemoryBarriers[i].pNext != NULL))
+         return true;
+   }
+   return false;
 }
 
 /* Returns whether the barrier waits. If not, the pass has ended, and the caller
@@ -2356,10 +2392,81 @@ hk_fs2cs_hold_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 {
    struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
    assert(p->end_held);
-   if (info->pNext || p->held_barriers == 8 * sizeof(p->held_rp_barriers)) {
+   if (info->pNext) {
       hk_fs2cs_release_end_slow(cmd, NULL, false);
       return false;
    }
+
+   /* Empty barriers are no-ops in hk_CmdPipelineBarrier2() unless frame
+    * anatomy is counting barriers; ignore them immediately so they neither
+    * consume inline queue slots nor force vk.cmd_queue allocation. */
+   if (unlikely(!info->memoryBarrierCount && !info->bufferMemoryBarrierCount &&
+                !info->imageMemoryBarrierCount) &&
+       likely(!hk_cmd_buffer_device(cmd)->frame_anatomy))
+      return true;
+
+   /* Inline fast queue: store small barriers directly inside hk_fs2cs_pending
+    * whenever vk.cmd_queue is still empty, avoiding vk_cmd_queue initialization,
+    * linear allocations, indirect vk_cmd_queue_execute(), and reset churn. */
+   if (likely(!p->has_cmd_queue_cmds &&
+              p->inline_barrier_count < HK_FS2CS_INLINE_BARRIERS_MAX &&
+              info->memoryBarrierCount <=
+                 HK_FS2CS_INLINE_MEM_MAX - p->inline_mem_count &&
+              info->bufferMemoryBarrierCount <=
+                 HK_FS2CS_INLINE_BUF_MAX - p->inline_buf_count &&
+              info->imageMemoryBarrierCount <=
+                 HK_FS2CS_INLINE_IMG_MAX - p->inline_img_count &&
+              !fs2cs_dep_has_sub_pnext(info))) {
+      const uint8_t idx = p->inline_barrier_count;
+      const uint8_t mem_off = p->inline_mem_count;
+      const uint8_t buf_off = p->inline_buf_count;
+      const uint8_t img_off = p->inline_img_count;
+      const uint8_t mem_cnt = (uint8_t)info->memoryBarrierCount;
+      const uint8_t buf_cnt = (uint8_t)info->bufferMemoryBarrierCount;
+      const uint8_t img_cnt = (uint8_t)info->imageMemoryBarrierCount;
+
+      if (mem_cnt) {
+         memcpy(&p->inline_mem[mem_off], info->pMemoryBarriers,
+                mem_cnt * sizeof(VkMemoryBarrier2));
+         p->inline_mem_count = (uint8_t)(mem_off + mem_cnt);
+      }
+      if (buf_cnt) {
+         memcpy(&p->inline_buf[buf_off], info->pBufferMemoryBarriers,
+                buf_cnt * sizeof(VkBufferMemoryBarrier2));
+         p->inline_buf_count = (uint8_t)(buf_off + buf_cnt);
+      }
+      if (img_cnt) {
+         memcpy(&p->inline_img[img_off], info->pImageMemoryBarriers,
+                img_cnt * sizeof(VkImageMemoryBarrier2));
+         p->inline_img_count = (uint8_t)(img_off + img_cnt);
+      }
+
+      p->inline_barriers[idx].dep_flags = info->dependencyFlags;
+      p->inline_barriers[idx].mem_off = mem_off;
+      p->inline_barriers[idx].mem_cnt = mem_cnt;
+      p->inline_barriers[idx].buf_off = buf_off;
+      p->inline_barriers[idx].buf_cnt = buf_cnt;
+      p->inline_barriers[idx].img_off = img_off;
+      p->inline_barriers[idx].img_cnt = img_cnt;
+      if (cmd->vk.runtime_rp_barrier)
+         p->inline_rp_mask |= BITFIELD_BIT(idx);
+      p->inline_barrier_count = (uint8_t)(idx + 1u);
+      return true;
+   }
+
+   if (p->held_barriers == 8 * sizeof(p->held_rp_barriers)) {
+      hk_fs2cs_release_end_slow(cmd, NULL, false);
+      return false;
+   }
+
+   if (!cmd->vk.cmd_queue.ctx) {
+      vk_cmd_queue_init(&cmd->vk.cmd_queue);
+      if (!cmd->vk.cmd_queue.ctx) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return true;
+      }
+   }
+   p->has_cmd_queue_cmds = true;
 
    if (!vk_enqueue_cmd_pipeline_barrier2(&cmd->vk.cmd_queue, info)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -2375,39 +2482,62 @@ hk_fs2cs_hold_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 static void
 fs2cs_record_held(struct hk_cmd_buffer *cmd)
 {
-   struct vk_cmd_queue *queue = &cmd->vk.cmd_queue;
-   if (list_is_empty(&queue->cmds))
+   struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
+   const uint8_t inline_count = p->inline_barrier_count;
+   const bool has_queued = p->has_cmd_queue_cmds;
+   if (!inline_count && !has_queued)
       return;
 
    const struct vk_device_dispatch_table *disp =
       cmd->vk.base.device->command_dispatch_table;
-   const uint32_t rp_barriers = cmd->state.fs2cs.held_rp_barriers;
+   const VkCommandBuffer handle = hk_cmd_buffer_to_handle(cmd);
    const bool runtime_rp_barrier = cmd->vk.runtime_rp_barrier;
-   uint32_t barrier = 0;
-   list_for_each_entry_safe(struct vk_cmd_queue_entry, entry, &queue->cmds,
-                            cmd_link) {
-      struct vk_cmd_queue one;
-      list_inithead(&one.cmds);
-      list_del(&entry->cmd_link);
-      list_addtail(&entry->cmd_link, &one.cmds);
-      cmd->vk.runtime_rp_barrier = entry->type == VK_CMD_PIPELINE_BARRIER2 &&
-                                   (rp_barriers & BITFIELD_BIT(barrier++));
-      vk_cmd_queue_execute(&one, hk_cmd_buffer_to_handle(cmd), disp);
+
+   if (inline_count) {
+      const uint8_t rp_mask = p->inline_rp_mask;
+      for (uint8_t i = 0; i < inline_count; ++i) {
+         VkDependencyInfo dep;
+         hk_fs2cs_inline_barrier_dep(p, i, &dep);
+         cmd->vk.runtime_rp_barrier = (rp_mask & BITFIELD_BIT(i)) != 0;
+         disp->CmdPipelineBarrier2(handle, &dep);
+      }
+      p->inline_barrier_count = 0;
+      p->inline_mem_count = 0;
+      p->inline_buf_count = 0;
+      p->inline_img_count = 0;
+      p->inline_rp_mask = 0;
    }
+
+   if (unlikely(has_queued)) {
+      p->has_cmd_queue_cmds = false;
+      struct vk_cmd_queue *queue = &cmd->vk.cmd_queue;
+      if (queue->ctx && !list_is_empty(&queue->cmds)) {
+         const uint32_t rp_barriers = p->held_rp_barriers;
+         uint32_t barrier = 0;
+         list_for_each_entry_safe(struct vk_cmd_queue_entry, entry,
+                                  &queue->cmds, cmd_link) {
+            struct vk_cmd_queue one;
+            list_inithead(&one.cmds);
+            list_del(&entry->cmd_link);
+            list_addtail(&entry->cmd_link, &one.cmds);
+            cmd->vk.runtime_rp_barrier =
+               entry->type == VK_CMD_PIPELINE_BARRIER2 &&
+               (rp_barriers & BITFIELD_BIT(barrier++));
+            vk_cmd_queue_execute(&one, handle, disp);
+         }
+         vk_cmd_queue_reset(queue);
+      }
+   }
+
    cmd->vk.runtime_rp_barrier = runtime_rp_barrier;
-   vk_cmd_queue_reset(queue);
 }
 
-/* Whether a held empty clear-only pass (Pass A) may retire its unused VDM and
- * carry its deferred clear directly into the immediately following LOAD_OP_LOAD
- * pass (Pass B) on the exact same single color attachment. */
 static bool
-fs2cs_can_carry_pending_clear(struct hk_cmd_buffer *cmd,
-                              const VkRenderingInfo *next)
+fs2cs_pass_a_can_carry_pending_clear(const struct hk_cmd_buffer *cmd)
 {
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_device *dev = hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
    const struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
-   if (!next || !dev || !hk_fs2cs_supported_chip(dev->dev.chip))
+   if (!dev || !hk_fs2cs_supported_chip(dev->dev.chip))
       return false;
    if (p->pending || !p->pending_clear || p->in_secondary_exec)
       return false;
@@ -2418,7 +2548,7 @@ fs2cs_can_carry_pending_clear(struct hk_cmd_buffer *cmd,
    if (cmd->state.deferred_clear_count || cmd->undef_contents.count)
       return false;
 
-   struct hk_cs *vdm_cs = cmd->current_cs.gfx;
+   const struct hk_cs *vdm_cs = cmd->current_cs.gfx;
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    if (!vdm_cs || vdm_cs != cmd->sync.pass_vdm || vdm_cs->stats.cmds != 0 ||
        !vdm_cs->g17p_pass_begins || vdm_cs->m5_continued_pass ||
@@ -2460,6 +2590,83 @@ fs2cs_can_carry_pending_clear(struct hk_cmd_buffer *cmd,
                                             render->stencil_att.store_op,
                                             render->stencil_att.resolve_mode))
       return false;
+
+   return true;
+}
+
+static bool
+fs2cs_carry_clear_barrier_ok(const VkDependencyInfo *dep,
+                             const struct hk_image *img, uint64_t img_lo,
+                             uint64_t img_hi, bool img_linear)
+{
+   if (!dep)
+      return true;
+   if (dep->bufferMemoryBarrierCount > 0 && img_linear)
+      return false;
+
+   const VkPipelineStageFlags2 allowed_color_stages =
+      VK_PIPELINE_STAGE_2_NONE |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 allowed_color_access =
+      VK_ACCESS_2_NONE | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   const VkAccessFlags2 color_write_src =
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *mb = &dep->pMemoryBarriers[i];
+      if (mb->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)
+         return false;
+      if ((mb->srcAccessMask & color_write_src) &&
+          (mb->dstAccessMask & ~allowed_color_access))
+         return false;
+      if ((mb->srcStageMask &
+           (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) &&
+          (mb->dstAccessMask & ~allowed_color_access))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *ib = &dep->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(hk_image, bimg, ib->image);
+      if (!bimg)
+         return false;
+      bool overlaps = (bimg == img);
+      if (!overlaps) {
+         uint64_t b_lo = 0, b_hi = 0;
+         hk_image_va_range(bimg, &b_lo, &b_hi);
+         overlaps = (img_lo >= img_hi || b_lo >= b_hi ||
+                     (img_lo < b_hi && b_lo < img_hi));
+      }
+      if (!overlaps)
+         continue;
+      if (ib->oldLayout != ib->newLayout)
+         return false;
+      if (ib->dstStageMask & ~allowed_color_stages)
+         return false;
+      if (ib->dstAccessMask & ~allowed_color_access)
+         return false;
+   }
+
+   return true;
+}
+
+/* Whether a held empty clear-only pass (Pass A) may retire its unused VDM and
+ * carry its deferred clear directly into the immediately following LOAD_OP_LOAD
+ * pass (Pass B) on the exact same single color attachment. */
+static bool
+fs2cs_can_carry_pending_clear(struct hk_cmd_buffer *cmd,
+                              const VkRenderingInfo *next)
+{
+   const struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
+   if (!next || !fs2cs_pass_a_can_carry_pending_clear(cmd))
+      return false;
+
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
 
    if ((next->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
@@ -2508,65 +2715,29 @@ fs2cs_can_carry_pending_clear(struct hk_cmd_buffer *cmd,
     * color target or makes its writes visible to a non-color-attachment
     * consumer. Barriers on disjoint images or color->color attachment barriers
     * leave the carried clear semantics unchanged. */
-   uint64_t img_lo = 0, img_hi = 0;
-   hk_image_va_range(img, &img_lo, &img_hi);
-   const bool img_linear = img->planes[0].layout.tiling == AIL_TILING_LINEAR;
-   const VkPipelineStageFlags2 allowed_color_stages =
-      VK_PIPELINE_STAGE_2_NONE |
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-   const VkAccessFlags2 allowed_color_access =
-      VK_ACCESS_2_NONE | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-   const VkAccessFlags2 color_write_src =
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+   if (p->inline_barrier_count || p->has_cmd_queue_cmds) {
+      uint64_t img_lo = 0, img_hi = 0;
+      hk_image_va_range(img, &img_lo, &img_hi);
+      const bool img_linear = img->planes[0].layout.tiling == AIL_TILING_LINEAR;
 
-   list_for_each_entry(struct vk_cmd_queue_entry, entry,
-                       &cmd->vk.cmd_queue.cmds, cmd_link) {
-      if (entry->type != VK_CMD_PIPELINE_BARRIER2)
-         continue;
-      const VkDependencyInfo *dep = entry->u.pipeline_barrier2.dependency_info;
-      if (!dep)
-         continue;
-      if (dep->bufferMemoryBarrierCount > 0 && img_linear)
-         return false;
-
-      for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
-         const VkMemoryBarrier2 *mb = &dep->pMemoryBarriers[i];
-         if (mb->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)
-            return false;
-         if ((mb->srcAccessMask & color_write_src) &&
-             (mb->dstAccessMask & ~allowed_color_access))
-            return false;
-         if ((mb->srcStageMask &
-              (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-               VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) &&
-             (mb->dstAccessMask & ~allowed_color_access))
+      for (uint8_t i = 0; i < p->inline_barrier_count; ++i) {
+         VkDependencyInfo dep;
+         hk_fs2cs_inline_barrier_dep(p, i, &dep);
+         if (!fs2cs_carry_clear_barrier_ok(&dep, img, img_lo, img_hi,
+                                           img_linear))
             return false;
       }
 
-      for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
-         const VkImageMemoryBarrier2 *ib = &dep->pImageMemoryBarriers[i];
-         VK_FROM_HANDLE(hk_image, bimg, ib->image);
-         if (!bimg)
-            return false;
-         bool overlaps = (bimg == img);
-         if (!overlaps) {
-            uint64_t b_lo = 0, b_hi = 0;
-            hk_image_va_range(bimg, &b_lo, &b_hi);
-            overlaps = (img_lo >= img_hi || b_lo >= b_hi ||
-                        (img_lo < b_hi && b_lo < img_hi));
+      if (p->has_cmd_queue_cmds && cmd->vk.cmd_queue.ctx) {
+         list_for_each_entry(struct vk_cmd_queue_entry, entry,
+                             &cmd->vk.cmd_queue.cmds, cmd_link) {
+            if (entry->type != VK_CMD_PIPELINE_BARRIER2)
+               continue;
+            if (!fs2cs_carry_clear_barrier_ok(
+                   entry->u.pipeline_barrier2.dependency_info, img, img_lo,
+                   img_hi, img_linear))
+               return false;
          }
-         if (!overlaps)
-            continue;
-         if (ib->oldLayout != ib->newLayout)
-            return false;
-         if (ib->dstStageMask & ~allowed_color_stages)
-            return false;
-         if (ib->dstAccessMask & ~allowed_color_access)
-            return false;
       }
    }
 
@@ -2620,13 +2791,20 @@ hk_fs2cs_release_end_slow(struct hk_cmd_buffer *cmd,
       cmd->current_cs.gfx = NULL;
    }
 
-   p->merge_follows =
-      !carry_clear && next &&
-      hk_pass_merge_expected(cmd, &cmd->vk.cmd_queue, next);
-   p->compute_follows = compute_follows;
-   p->stream_follows =
-      compute_follows ||
-      (next && fs2cs_may_follow(hk_cmd_buffer_device(cmd), next));
+   /* merge_follows / compute_follows / stream_follows are only consulted by
+    * hk_fs2cs_execute_pending() when a deferred FS2CS draw is pending. */
+   if (p->pending) {
+      p->merge_follows =
+         next && hk_pass_merge_expected(cmd, &cmd->vk.cmd_queue, next);
+      p->compute_follows = compute_follows;
+      p->stream_follows =
+         compute_follows ||
+         (next && fs2cs_may_follow(hk_cmd_buffer_device(cmd), next));
+   } else {
+      p->merge_follows = false;
+      p->compute_follows = false;
+      p->stream_follows = false;
+   }
 
    /* The next render pass object may have begun, but the draw is one of the
     * subpass that ended. */
@@ -4127,6 +4305,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       vdm_cs->sync.att_bloom = color_att_bloom;
       open_cs->sync.reads_images = true;
       open_cs->sync.writes_images = true;
+      open_cs->sync.cdm_access_uab_poisoned = true;
       hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
                                         read_bloom, cdm_ro_stages);
@@ -4143,6 +4322,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       if (cdm_cs) {
          cdm_cs->sync.reads_images = true;
          cdm_cs->sync.writes_images = true;
+         cdm_cs->sync.cdm_access_uab_poisoned = true;
       }
       bool dispatched = cdm_cs != NULL;
       uint32_t emitted = 0;

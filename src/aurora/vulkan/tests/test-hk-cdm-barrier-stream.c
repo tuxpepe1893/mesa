@@ -14,6 +14,7 @@
 
 #include "agx_nir.h"
 #include "aurora/libagx/query.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_barrier.h"
 #include "hk_buffer.h"
@@ -27,11 +28,13 @@
 #include "hk_event.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_instance.h"
 #include "hk_pack.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_shaders.h"
 #include "nir_builder.h"
+#include "wsi_common_private.h"
 
 static bool force_next_chunk_switch;
 static uint8_t alt_chunk[0x4000];
@@ -19224,6 +19227,868 @@ test_uab_set_isolation_and_coherent_xfer_barriers(void)
    }
 }
 
+static int
+mock_wsi_test_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                      uint32_t count)
+{
+   (void)dev;
+   (void)ops;
+   (void)count;
+   return 0;
+}
+
+static void
+test_wsi_linear_swapchain_alias_tracking(void)
+{
+   /* Verify that WSI-private linear swapchain images never poison device-wide
+    * linear-image/buffer alias counters (had_linear_shader_image and
+    * live_linear_image_buffer_aliases), while non-WSI external images,
+    * VK_NULL_HANDLE swapchain create info, and sparse images fail closed, and
+    * compute writes to linear WSI swapchain images still flush properly for
+    * fragment and compute consumers. */
+   struct hk_instance inst = {0};
+   struct hk_physical_device pdev = {0};
+   struct hk_device dev = {0};
+   struct agx_va zero_va = {.addr = UINT64_C(0x10000000)};
+   struct agx_va fill_va = {.addr = UINT64_C(0x20000000)};
+   struct agx_bo zero_bo = {.va = &zero_va, .size = AIL_PAGESIZE};
+   struct agx_bo fill_bo = {.va = &fill_va, .size = AIL_PAGESIZE};
+
+   inst.vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev.vk.instance = &inst.vk;
+   pdev.wsi_device.CreateImage = hk_CreateImage;
+
+   dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev.vk.physical = &pdev.vk;
+   dev.vk.alloc = *vk_default_allocator();
+   dev.dev.chip = AGX_CHIP_G16G;
+   dev.dev.params.gpu_generation = 16;
+   dev.dev.params.num_clusters_total = 2;
+   dev.dev.ops.bo_bind = mock_wsi_test_bo_bind;
+   dev.dev.zero_bo = &zero_bo;
+   dev.sparse_fill = &fill_bo;
+   dev.dev.sparse_ro_offset = UINT64_C(0x1000000000);
+   simple_mtx_init(&dev.dev.vma_lock, mtx_plain);
+   util_vma_heap_init(&dev.dev.main_heap, UINT64_C(0x100000000),
+                      UINT64_C(0x10000000));
+   simple_mtx_init(&dev.linear_alias_lock, mtx_plain);
+   simple_mtx_init(&dev.image_va_binds_lock, mtx_plain);
+   simple_mtx_init(&dev.sparse_alias.lock, mtx_plain);
+   simple_mtx_init(&dev.host_alias.cmd_lock, mtx_plain);
+   simple_mtx_init(&dev.g17p_storage_decomp.lock, mtx_plain);
+   list_inithead(&dev.host_alias.cmd_buffers);
+   u_rwlock_init(&dev.host_alias.patch_lock);
+   u_rwlock_init(&dev.descriptor_buffers.lock);
+   list_inithead(&dev.descriptor_buffers.list);
+
+   const VkDevice vk_dev = hk_device_to_handle(&dev);
+   const uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
+
+   struct agx_va wsi_bo_va = {.addr = UINT64_C(0x300000000)};
+   struct agx_bo wsi_bo = {
+      .va = &wsi_bo_va,
+      .size = 16u * 1024u * 1024u,
+      .flags = AGX_BO_SHAREABLE,
+   };
+   struct hk_device_memory wsi_mem = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_DEVICE_MEMORY},
+         .size = wsi_bo.size,
+         .export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      },
+      .bo = &wsi_bo,
+   };
+   hk_device_memory_init_linear_alias(&wsi_mem);
+
+   /* (a) Linear WSI_IMAGE_CREATE_INFO_MESA swapchain image with STORAGE_BIT
+    *     (and a second variant with TRANSFER_SRC_BIT promoted to SAMPLED_BIT),
+    *     DRM_FORMAT_MOD_LINEAR, and DMA_BUF_BIT_EXT: neither create nor bind
+    *     to exportable WSI memory nor destroy may touch linear alias state. */
+   const VkImageUsageFlags wsi_usages[] = {
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+         VK_IMAGE_USAGE_STORAGE_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(wsi_usages); ++i) {
+      const struct wsi_image_create_info wsi_ci = {
+         .sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+      };
+      const VkImageDrmFormatModifierListCreateInfoEXT mod_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .pNext = &wsi_ci,
+         .drmFormatModifierCount = 1,
+         .pDrmFormatModifiers = &linear_mod,
+      };
+      const VkExternalMemoryImageCreateInfo ext_ci = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .pNext = &mod_ci,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      const VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &ext_ci,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .extent = {128, 128, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+         .usage = wsi_usages[i],
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage vk_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(vk_dev, &ci, NULL, &vk_img) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(vk_img);
+      assert(img->swapchain_memory);
+      assert(img->planes[0].layout.tiling == AIL_TILING_LINEAR);
+      assert(hk_image_is_wsi_private_swapchain(img, &ci));
+      assert(!img->is_linear_shader_image);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 0);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+
+      const VkBindImageMemoryInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+         .image = vk_img,
+         .memory = hk_device_memory_to_handle(&wsi_mem),
+         .memoryOffset = 0,
+      };
+      assert(hk_BindImageMemory2(vk_dev, 1, &bi) == VK_SUCCESS);
+      assert(p_atomic_read(&wsi_mem.bound_linear_shader_images) == 0);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 0);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+
+      hk_DestroyImage(vk_dev, vk_img, NULL);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 0);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+   }
+
+   /* (b) Linear VkImageSwapchainCreateInfoKHR with non-null swapchain:
+    *     end-to-end via hk_CreateImage -> wsi_common_create_swapchain_image
+    *     and direct predicate checks (including external_handle_types != 0
+    *     failing closed). */
+   {
+      struct wsi_image_create_info chain_wsi_ci = {
+         .sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+      };
+      VkImageDrmFormatModifierListCreateInfoEXT chain_mod_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .pNext = &chain_wsi_ci,
+         .drmFormatModifierCount = 1,
+         .pDrmFormatModifiers = &linear_mod,
+      };
+      VkExternalMemoryImageCreateInfo chain_ext_ci = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .pNext = &chain_mod_ci,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      struct wsi_swapchain mock_chain = {
+         .base = {.type = VK_OBJECT_TYPE_SWAPCHAIN_KHR},
+         .wsi = &pdev.wsi_device,
+         .device = vk_dev,
+         .alloc = *vk_default_allocator(),
+         .image_info = {
+            .usage2 = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+               .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_STORAGE_BIT,
+            },
+            .create = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+               .pNext = &chain_ext_ci,
+               .imageType = VK_IMAGE_TYPE_2D,
+               .format = VK_FORMAT_B8G8R8A8_UNORM,
+               .extent = {128, 128, 1},
+               .mipLevels = 1,
+               .arrayLayers = 1,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+               .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_STORAGE_BIT,
+               .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+               .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            },
+         },
+      };
+      const VkSwapchainKHR vk_chain = wsi_swapchain_to_handle(&mock_chain);
+      const VkImageSwapchainCreateInfoKHR swp_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR,
+         .swapchain = vk_chain,
+      };
+      const VkImageCreateInfo app_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &swp_ci,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .extent = {128, 128, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_STORAGE_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage vk_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(vk_dev, &app_ci, NULL, &vk_img) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(vk_img);
+      assert(img->swapchain_memory);
+      assert(img->planes[0].layout.tiling == AIL_TILING_LINEAR);
+      assert(!img->is_linear_shader_image);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 0);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+      hk_DestroyImage(vk_dev, vk_img, NULL);
+
+      /* Direct predicate check for IMAGE_SWAPCHAIN_CREATE_INFO_KHR with
+       * non-null swapchain: allowed iff external_handle_types == 0 and
+       * non-sparse. */
+      struct hk_image direct_img = {0};
+      assert(hk_image_is_wsi_private_swapchain(&direct_img, &app_ci));
+      direct_img.vk.external_handle_types =
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      assert(!hk_image_is_wsi_private_swapchain(&direct_img, &app_ci));
+      direct_img.vk.external_handle_types = 0;
+      direct_img.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+      assert(!hk_image_is_wsi_private_swapchain(&direct_img, &app_ci));
+   }
+
+   /* (c) Adversarial: VkImageSwapchainCreateInfoKHR with
+    *     swapchain == VK_NULL_HANDLE behaves as if omitted — NOT swapchain
+    *     memory, must be tracked as a linear shader image, and overlapping
+    *     buffer bind must flip live_linear_image_buffer_aliases to 1. */
+   {
+      struct agx_va plain_va = {.addr = UINT64_C(0x400000000)};
+      struct agx_bo plain_bo = {.va = &plain_va, .size = 16u * 1024u * 1024u};
+      struct hk_device_memory plain_mem = {
+         .vk = {
+            .base = {.type = VK_OBJECT_TYPE_DEVICE_MEMORY},
+            .size = plain_bo.size,
+         },
+         .bo = &plain_bo,
+      };
+      hk_device_memory_init_linear_alias(&plain_mem);
+
+      const VkImageSwapchainCreateInfoKHR null_swp_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR,
+         .swapchain = VK_NULL_HANDLE,
+      };
+      const VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &null_swp_ci,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_LINEAR,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage vk_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(vk_dev, &ci, NULL, &vk_img) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(vk_img);
+      assert(!img->swapchain_memory);
+      assert(!hk_image_is_wsi_private_swapchain(img, &ci));
+      assert(img->is_linear_shader_image);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 1);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+
+      const VkBindImageMemoryInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+         .image = vk_img,
+         .memory = hk_device_memory_to_handle(&plain_mem),
+         .memoryOffset = 0,
+      };
+      assert(hk_BindImageMemory2(vk_dev, 1, &bi) == VK_SUCCESS);
+      struct hk_buffer alias_buf = {0};
+      hk_device_memory_note_buffer_bind_range(&dev, &plain_mem, &alias_buf, 0,
+                                              4096);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 1);
+
+      hk_device_memory_note_buffer_destroy(&dev, &alias_buf);
+      hk_DestroyImage(vk_dev, vk_img, NULL);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+      p_atomic_set(&dev.had_linear_shader_image, 0);
+   }
+
+   /* (d) Adversarial: Normal app-created external linear STORAGE_BIT image
+    *     (DMA_BUF_BIT_EXT, no WSI) must remain conservatively tracked. */
+   {
+      const VkImageDrmFormatModifierListCreateInfoEXT mod_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .drmFormatModifierCount = 1,
+         .pDrmFormatModifiers = &linear_mod,
+      };
+      const VkExternalMemoryImageCreateInfo ext_ci = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .pNext = &mod_ci,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      const VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &ext_ci,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage vk_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(vk_dev, &ci, NULL, &vk_img) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(vk_img);
+      assert(!img->swapchain_memory);
+      assert(!hk_image_is_wsi_private_swapchain(img, &ci));
+      assert(img->is_linear_shader_image);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 1);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 1);
+
+      hk_DestroyImage(vk_dev, vk_img, NULL);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+      p_atomic_set(&dev.had_linear_shader_image, 0);
+   }
+
+   /* (e) Adversarial: Sparse linear STORAGE_BIT image (both without WSI and
+    *     even with WSI_IMAGE_CREATE_INFO_MESA attached) must fail closed and
+    *     increment live_linear_image_buffer_aliases. */
+   for (unsigned with_wsi = 0; with_wsi < 2; ++with_wsi) {
+      const struct wsi_image_create_info wsi_ci = {
+         .sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+      };
+      const VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = with_wsi ? &wsi_ci : NULL,
+         .flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_LINEAR,
+         .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage vk_img = VK_NULL_HANDLE;
+      assert(hk_CreateImage(vk_dev, &ci, NULL, &vk_img) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(vk_img);
+      assert(!hk_image_is_wsi_private_swapchain(img, &ci));
+      assert(img->is_linear_shader_image);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 1);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 1);
+
+      hk_DestroyImage(vk_dev, vk_img, NULL);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+      p_atomic_set(&dev.had_linear_shader_image, 0);
+   }
+
+   /* (f) Compute write to a linear WSI swapchain image while
+    *     had_linear_shader_image == 0 && live_linear_image_buffer_aliases == 0:
+    *     both FS2CS and direct compute STORAGE_IMAGE writes still flush
+    *     properly for subsequent fragment and compute readers. */
+   {
+      const struct wsi_image_create_info wsi_ci = {
+         .sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+      };
+      const VkImageDrmFormatModifierListCreateInfoEXT mod_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .pNext = &wsi_ci,
+         .drmFormatModifierCount = 1,
+         .pDrmFormatModifiers = &linear_mod,
+      };
+      const VkExternalMemoryImageCreateInfo ext_ci = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .pNext = &mod_ci,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      const VkImageCreateInfo swp_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &ext_ci,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .extent = {128, 128, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_STORAGE_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage vk_swp = VK_NULL_HANDLE;
+      assert(hk_CreateImage(vk_dev, &swp_ci, NULL, &vk_swp) == VK_SUCCESS);
+      const VkBindImageMemoryInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+         .image = vk_swp,
+         .memory = hk_device_memory_to_handle(&wsi_mem),
+         .memoryOffset = 0,
+      };
+      assert(hk_BindImageMemory2(vk_dev, 1, &bi) == VK_SUCCESS);
+      struct hk_image *swp_img = hk_image_from_handle(vk_swp);
+      assert(swp_img->swapchain_memory);
+      assert(swp_img->planes[0].layout.tiling == AIL_TILING_LINEAR);
+      assert(p_atomic_read(&dev.had_linear_shader_image) == 0);
+      assert(p_atomic_read(&dev.live_linear_image_buffer_aliases) == 0);
+
+      /* f1. FS2CS write to linear WSI swapchain color attachment clears
+       *     cdm_stream_optimal_images_only and flushes on COMPUTE -> FRAGMENT
+       *     VkImageMemoryBarrier2. */
+      const struct {
+         enum agx_chip chip;
+         uint32_t gen;
+         bool is_m5;
+      } fs2cs_chips[] = {
+         {AGX_CHIP_G16G, 16, false},
+         {AGX_CHIP_G17S, 17, true},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(fs2cs_chips); ++i) {
+         struct precomp_barrier_fixture pf;
+         precomp_barrier_fixture_init(&pf, fs2cs_chips[i].chip,
+                                      fs2cs_chips[i].gen, 0);
+         assert(p_atomic_read(&pf.base.dev.had_linear_shader_image) == 0);
+         assert(p_atomic_read(&pf.base.dev.live_linear_image_buffer_aliases) ==
+                0);
+
+         struct hk_shader shader = {
+            .info = {
+               .stage = MESA_SHADER_COMPUTE,
+               .writes_images = true,
+               .agx3_root_uniform = 0,
+            },
+            .b.info = {
+               .stage = MESA_SHADER_COMPUTE,
+               .agx3_staging_known = true,
+            },
+            .only_linked = &pf.linked,
+         };
+         struct agx_ptr root_alloc = hk_pool_alloc(
+            &pf.base.cmd, sizeof(struct hk_root_descriptor_table), 64);
+         assert(root_alloc.cpu && root_alloc.gpu);
+         struct hk_root_descriptor_table root_copy = {
+            .root_desc_addr = root_alloc.gpu,
+         };
+         memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+         struct hk_image_view att_iv = {
+            .vk = {.image = &swp_img->vk},
+         };
+         pf.base.cmd.state.gfx.render.color_att_count = 1;
+         pf.base.cmd.state.gfx.render.color_att[0].iview = &att_iv;
+         pf.base.cmd.state.cs.cdm_stream_has_images = false;
+         pf.base.cmd.state.cs.cdm_stream_optimal_images_only = false;
+
+         bool ok = fs2cs_chips[i].is_m5
+            ? hk_fs2cs_dispatch_m5(&pf.base.cmd, &pf.base.cs, &shader,
+                                   &root_copy, root_alloc.gpu, 2, 2, 8, NULL)
+            : hk_fs2cs_dispatch_g17p(&pf.base.cmd, &pf.base.cs, &shader,
+                                     &root_copy, root_alloc.gpu, 2, 2, 8, NULL);
+         assert(ok);
+         assert(pf.base.cmd.state.cs.cdm_stream_has_images);
+         assert(!pf.base.cmd.state.cs.cdm_stream_optimal_images_only);
+         pf.base.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;
+
+         const VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vk_swp,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib,
+         };
+         const unsigned flushes_before = pf.base.cs.stats.flushes;
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&pf.base.cmd), &dep);
+         assert(pf.base.cs.stats.flushes == flushes_before + 1);
+         assert(!pf.base.cs.pending_image_write_flush);
+
+         precomp_barrier_fixture_fini(&pf);
+      }
+
+      /* f2. Direct compute STORAGE_IMAGE write to linear WSI swapchain image
+       *     (marked cs_unsafe/cs_storage_unsafe in descriptor set) flushes
+       *     both on COMPUTE -> FRAGMENT and on COMPUTE -> COMPUTE reader. */
+      for (unsigned to_frag = 0; to_frag < 2; ++to_frag) {
+         struct fixture f;
+         alias_copy_fixture_init(&f, AGX_CHIP_G16G, 16, 2, 0);
+         assert(p_atomic_read(&f.dev.had_linear_shader_image) == 0);
+         assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+
+         struct hk_shader writer = {
+            .info = {.stage = MESA_SHADER_COMPUTE, .writes_images = true},
+         };
+         struct hk_shader reader = {
+            .info = {.stage = MESA_SHADER_COMPUTE, .reads_images = true},
+         };
+         struct hk_descriptor_set_layout layout = {0};
+         struct hk_descriptor_set set0 = {
+            .layout = &layout,
+            .cs_img_unsafe = true,
+            .cs_storage_img_unsafe = true,
+         };
+         f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+         f.cmd.state.cs.descriptors.sets[0] = &set0;
+
+         uint64_t ab = 0, wb = 0;
+         hk_cs_compute_image_blooms(&f.cmd, &writer, NULL, true, true, &ab,
+                                    &wb);
+         assert(wb == UINT64_MAX);
+         hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, true, false,
+                                          false, ab, wb);
+         emit_native_launch(&f);
+         assert(f.cmd.state.cs.cdm_dirty_img_bloom == UINT64_MAX);
+
+         const VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = to_frag ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                                    : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vk_swp,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib,
+         };
+         hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+
+         if (to_frag) {
+            assert(f.cs.pending_gfx_visibility_flush);
+            assert(!f.cs.pending_gfx_vis_images_only);
+            hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+            assert(f.cs.stats.flushes == 1);
+            assert(!f.cs.pending_gfx_visibility_flush);
+            assert(f.cs.strong_flush_end == f.cs.current);
+         } else {
+            assert(f.cs.pending_image_write_flush);
+            assert(f.cs.pending_img_flush_bloom == UINT64_MAX);
+            hk_cs_compute_image_blooms(&f.cmd, &reader, NULL, false, true, &ab,
+                                       &wb);
+            assert(ab == UINT64_MAX);
+            hk_agx3_prepare_cdm_launch_bloom(&f.cmd, &f.cs, false, false, false,
+                                             false, ab, wb);
+            emit_native_launch(&f);
+            assert(f.cs.stats.flushes == 1);
+            assert(!f.cs.pending_image_write_flush);
+         }
+
+         alias_copy_fixture_fini(&f);
+      }
+
+      hk_DestroyImage(vk_dev, vk_swp, NULL);
+   }
+
+   util_vma_heap_finish(&dev.dev.main_heap);
+   simple_mtx_destroy(&dev.dev.vma_lock);
+   simple_mtx_destroy(&dev.linear_alias_lock);
+   simple_mtx_destroy(&dev.image_va_binds_lock);
+   simple_mtx_destroy(&dev.sparse_alias.lock);
+   simple_mtx_destroy(&dev.host_alias.cmd_lock);
+   simple_mtx_destroy(&dev.g17p_storage_decomp.lock);
+   u_rwlock_destroy(&dev.host_alias.patch_lock);
+   u_rwlock_destroy(&dev.descriptor_buffers.lock);
+}
+
+/* G18G vkCmdPipelineBarrier2() host-availability flush handling (mesa#3860):
+ * - Open unsealed compute stream + COMPUTE -> HOST_READ upgrades the stream's
+ *   trailing strong flush in place to memory scope (0x6000157c) and closes the
+ *   stream without scheduling an extra standalone host-flush command.
+ * - Sealed compute stream (e.g. indirect dispatch or batch limit) is never
+ *   modified past its stream terminator; the flush is deferred to
+ *   cmd->sync.host_flush_kinds.
+ * - Transfer -> HOST_READ (single-die overlap split) and render -> HOST_READ
+ *   defer the flush to cmd->sync.host_flush_kinds.
+ * - GPU-only compute barriers stay open with the plain strong flush untouched
+ *   and zero host-flush overhead.
+ * - AGX2 chips that do not need a separate host flush leave host_flush_kinds 0.
+ */
+static void
+test_g18g_pipeline_barrier_host_flush(void)
+{
+   const VkMemoryBarrier2 cs_to_host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo cs_to_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_to_host_mb,
+   };
+   const VkMemoryBarrier2 xfer_to_host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo xfer_to_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_to_host_mb,
+   };
+   const VkMemoryBarrier2 render_to_host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo render_to_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &render_to_host_mb,
+   };
+   VkMemoryBarrier2 cs_to_cs_mb;
+   const VkDependencyInfo cs_to_cs_dep = make_ssbo_dep(&cs_to_cs_mb);
+
+   uint8_t strong_dev[AGX3_CDM_BARRIER_SIZE];
+   uint8_t strong_mem[AGX3_CDM_BARRIER_SIZE];
+   uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+
+   /* 1. Unsealed open G18G compute stream + COMPUTE -> HOST_READ: upgrades
+    *    trailing barrier in place to memory scope, no deferred command. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      assert(hk_cdm_pack_visibility_flush(&f.dev, false, strong_dev));
+      assert(hk_cdm_pack_visibility_flush(&f.dev, true, strong_mem));
+      assert(memcmp(strong_dev, strong_mem, sizeof(strong_dev)) != 0);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      f.cs.current = f.stream + 64 + sizeof(strong_dev);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_host_dep);
+
+      assert(memcmp(f.stream + 64, strong_mem, sizeof(strong_mem)) == 0);
+      assert((uint8_t *)f.cs.current == f.stream + 64 + sizeof(strong_mem));
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(f.cs.has_host_flush);
+      assert(f.cs.cdm_barrier_split);
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cmd.sync.host_flush_kinds == 0);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 2. Sealed G18G compute stream + COMPUTE -> HOST_READ: stream bytes and
+    *    terminator remain untouched; flush is deferred to host_flush_kinds. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      assert(agx3_cdm_stream_terminate_pack(AGX_CHIP_G18G, terminate));
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      memcpy(f.stream + 64 + sizeof(strong_dev), terminate, sizeof(terminate));
+      f.cs.strong_flush_end = f.stream + 64 + sizeof(strong_dev);
+      f.cs.current = f.stream + 64 + sizeof(strong_dev) + sizeof(terminate);
+      f.cs.memory_flush_end = NULL;
+      f.cs.g18_dispatch_sealed = true;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_host_dep);
+
+      assert(memcmp(f.stream + 64, strong_dev, sizeof(strong_dev)) == 0);
+      assert(memcmp(f.stream + 64 + sizeof(strong_dev), terminate,
+                    sizeof(terminate)) == 0);
+      assert((uint8_t *)f.cs.current ==
+             f.stream + 64 + sizeof(strong_dev) + sizeof(terminate));
+      assert(!f.cs.has_host_flush);
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cmd.sync.host_flush_kinds == HK_SYNC_COMPUTE);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 3. Transfer (e.g. vkCmdFillBuffer) + ALL_TRANSFER -> HOST_READ on G18G:
+    *    defers to host_flush_kinds (matching single-die G17P / M5). */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      f.cs.current = f.stream + 64 + sizeof(strong_dev);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &xfer_to_host_dep);
+
+      assert(memcmp(f.stream + 64, strong_dev, sizeof(strong_dev)) == 0);
+      assert(!f.cs.has_host_flush);
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cs.cdm_barrier_split);
+      assert(f.cmd.sync.host_flush_kinds == HK_SYNC_XFER);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 4. Render + COLOR_ATTACHMENT_OUTPUT -> HOST_READ on G18G: defers
+    *    HK_SYNC_GFX without creating a compute stream in-band. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+      f.cmd.current_cs.cs = NULL;
+
+      struct hk_cs vdm = {
+         .cmd = &f.cmd,
+         .type = HK_CS_VDM,
+      };
+      struct hk_cs *vdm_slot = &vdm;
+      list_addtail(&vdm.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &vdm, &vdm_slot, false);
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &render_to_host_dep);
+
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(list_length(&f.cmd.control_streams) == 1);
+      assert(f.cmd.sync.host_flush_kinds == HK_SYNC_GFX);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 5. GPU-only barrier on G18G: stays open with plain strong flush untouched
+    *    and zero host-flush state set. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      memcpy(f.stream + 64, strong_dev, sizeof(strong_dev));
+      f.cs.current = f.stream + 64 + sizeof(strong_dev);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_cs_dep);
+
+      assert(f.cmd.current_cs.cs == &f.cs);
+      assert(memcmp(f.stream + 64, strong_dev, sizeof(strong_dev)) == 0);
+      assert(f.cs.memory_flush_end == NULL);
+      assert(!f.cs.has_host_flush);
+      assert(!f.cmd.state.host_dep);
+      assert(f.cmd.sync.host_flush_kinds == 0);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+
+   /* 6. AGX2 control (G13G): COMPUTE -> HOST_READ does not request a separate
+    *    host flush. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G13G, 13, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      list_inithead(&f.dev.host_alias.cmd_buffers);
+
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      hk_sync_stream_created(&f.cmd, &f.cs, &f.cmd.current_cs.cs, true);
+      f.cs.stats.cmds = 1;
+      f.cs.current = f.stream + 64;
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      hk_CmdPipelineBarrier2(cb, &cs_to_host_dep);
+
+      assert(!hk_cdm_host_flush_needed(&f.dev));
+      assert(f.cmd.current_cs.cs == NULL);
+      assert(f.cmd.sync.host_flush_kinds == 0);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      util_dynarray_fini(&f.cmd.sync_pass_records);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -19287,6 +20152,7 @@ main(void)
    test_agx3_dgc_prep_deferred_flush();
    test_pre_gfx_overlap_classes();
    test_agx3_linear_image_buffer_alias_tracking();
+   test_wsi_linear_swapchain_alias_tracking();
    test_agx3_optimal_image_and_buffer_only_barriers();
    test_agx3_read_only_first_scope();
    test_agx3_preprocess_reads_are_indirect();
@@ -19324,6 +20190,7 @@ main(void)
    test_pre_gfx_weak_end_flush_and_agx2_dgc();
    test_agx3_pure_buffer_xfer_bindless_indirect_and_clean_barriers();
    test_uab_set_isolation_and_coherent_xfer_barriers();
+   test_g18g_pipeline_barrier_host_flush();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

@@ -423,6 +423,21 @@ struct hk_shader_info {
     * means unknown and is treated conservatively as HK_IMG_DIM_ALL. */
    uint8_t reads_img_dims;
    uint8_t writes_img_dims;
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) accessed by UBO/SSBO buffer
+    * ops, recorded before descriptor lowering (valid only when buf_sets_valid
+    * is true; zero when valid proves the shader accesses no descriptor-set
+    * buffers, whereas !buf_sets_valid is treated conservatively as
+    * BITFIELD_MASK(HK_MAX_SETS)). */
+   uint16_t buf_sets_mask;
+   uint16_t ubo_sets_mask;
+   uint16_t ssbo_read_sets_mask;
+   uint16_t ssbo_write_sets_mask;
+   /* Per-binding bitmasks (bindings 0..63) of SSBO reads/writes in descriptor
+    * set 0; UINT64_MAX when any set-0 SSBO access targets binding >= 64 or
+    * cannot be statically attributed to a binding. */
+   uint64_t ssbo_read_set0_bindings_mask;
+   uint64_t ssbo_write_set0_bindings_mask;
+   bool buf_sets_valid;
 
    /* Bitmasks of descriptor sets (bits 0..HK_MAX_SETS-1) accessed for non-buffer
     * VkImage reads/accesses (img_read_sets_mask) and writes/atomics
@@ -545,6 +560,13 @@ struct hk_local_read_shader_meta {
    uint8_t writes_img_dims;
    uint16_t img_read_sets_mask;
    uint16_t img_write_sets_mask;
+   uint16_t buf_sets_mask;
+   uint16_t ubo_sets_mask;
+   uint16_t ssbo_read_sets_mask;
+   uint16_t ssbo_write_sets_mask;
+   uint64_t ssbo_read_set0_bindings_mask;
+   uint64_t ssbo_write_set0_bindings_mask;
+   bool buf_sets_valid;
    bool reads_storage_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
@@ -2787,6 +2809,12 @@ uint8_t hk_shader_reads_img_dims(const nir_shader *nir);
 uint8_t hk_shader_writes_img_dims(const nir_shader *nir);
 uint16_t hk_shader_img_read_sets_mask(const nir_shader *nir);
 uint16_t hk_shader_img_write_sets_mask(const nir_shader *nir);
+uint16_t hk_shader_reads_buf_sets_mask(const nir_shader *nir);
+uint16_t hk_shader_reads_ubo_sets_mask(const nir_shader *nir);
+uint16_t hk_shader_reads_ssbo_sets_mask(const nir_shader *nir);
+uint16_t hk_shader_writes_ssbo_sets_mask(const nir_shader *nir);
+uint64_t hk_shader_reads_ssbo_set0_bindings_mask(const nir_shader *nir);
+uint64_t hk_shader_writes_ssbo_set0_bindings_mask(const nir_shader *nir);
 bool hk_shader_reads_buffer_memory(nir_shader *nir);
 bool hk_shader_writes_optimal_images_only(const nir_shader *nir);
 bool hk_shader_reads_texel_buffers(const nir_shader *nir);

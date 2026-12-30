@@ -302,6 +302,62 @@ hk_uab_bump_both_gens(struct hk_device *dev)
 }
 
 static inline void
+hk_uab_cs_img_write_begin(struct hk_descriptor_set *set)
+{
+   __atomic_fetch_add(&set->uab_cs_img_writers, 1, __ATOMIC_SEQ_CST);
+   __atomic_fetch_add(&set->uab_cs_img_gen, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void
+hk_uab_cs_img_write_end(struct hk_descriptor_set *set)
+{
+   __atomic_fetch_add(&set->uab_cs_img_gen, 1, __ATOMIC_SEQ_CST);
+   __atomic_fetch_sub(&set->uab_cs_img_writers, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void
+hk_uab_cs_img_mark_unsafe(struct hk_descriptor_set *set)
+{
+   hk_uab_cs_img_write_begin(set);
+   __atomic_store_n(&set->uab_cs_img_unsafe, true, __ATOMIC_SEQ_CST);
+   hk_uab_cs_img_write_end(set);
+}
+
+static inline void
+hk_uab_cs_img_note_image(const struct vk_image *vk_img, uint64_t *bloom_out,
+                         bool *unsafe_out)
+{
+   if (!vk_img)
+      return;
+   const struct hk_image *image = container_of(vk_img, struct hk_image, vk);
+   const VkImageCreateFlags unsafe_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
+   if ((vk_img->create_flags & unsafe_flags) || vk_img->external_handle_types ||
+       vk_img->tiling != VK_IMAGE_TILING_OPTIMAL || image->swapchain_memory ||
+       image->ax03 || image->alias_fd || image->plane_count == 0 ||
+       image->plane_count > ARRAY_SIZE(image->planes) ||
+       __atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
+      *unsafe_out = true;
+      return;
+   }
+   uint64_t bloom = 0;
+   for (uint8_t p = 0; p < image->plane_count; ++p) {
+      if (!image->planes[p].addr) {
+         *unsafe_out = true;
+         return;
+      }
+      bloom |= hk_sync_image_bloom(image->planes[p].addr);
+   }
+   if (!bloom) {
+      *unsafe_out = true;
+      return;
+   }
+   *bloom_out |= bloom;
+}
+
+static inline void
 hk_descriptor_set_note_alias_fd_buffer(struct hk_descriptor_set *set,
                                        const struct hk_buffer *buffer)
 {
@@ -1193,6 +1249,15 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
                         !layout->has_uab_cs_images;
    const bool track_img_blooms =
       data != NULL && has_view_type && (need_vs || need_gfx || need_cs);
+   const bool overflows_binding =
+      (uint64_t)first_elem + count > binding_layout->array_size;
+   const bool need_uab_cs =
+      data != NULL && has_view_type && layout->has_uab_cs_images &&
+      ((stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 || overflows_binding);
+   uint64_t uab_cs_bloom = 0;
+   bool uab_cs_unsafe = overflows_binding;
+   if (need_uab_cs)
+      hk_uab_cs_img_write_begin(set);
 
    struct hk_vs_img_accum accum;
    hk_vs_img_accum_init(&accum, set, track_img_blooms);
@@ -1260,6 +1325,9 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
          if (track_img_blooms)
             hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_cs,
                                        false, view->vk.image, view->vk.aspects);
+         if (need_uab_cs && !uab_cs_unsafe)
+            hk_uab_cs_img_note_image(view->vk.image, &uab_cs_bloom,
+                                     &uab_cs_unsafe);
          const struct hk_image *image =
             container_of(view->vk.image, struct hk_image, vk);
          if (unlikely(image->alias_fd))
@@ -1299,6 +1367,14 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
 
    if (track_img_blooms)
       hk_vs_img_accum_commit(set, &accum);
+   if (need_uab_cs) {
+      if (uab_cs_bloom)
+         __atomic_fetch_or(&set->uab_cs_img_bloom, uab_cs_bloom,
+                           __ATOMIC_SEQ_CST);
+      if (uab_cs_unsafe)
+         __atomic_store_n(&set->uab_cs_img_unsafe, true, __ATOMIC_SEQ_CST);
+      hk_uab_cs_img_write_end(set);
+   }
    if (unlikely(found_minmax))
       hk_descriptor_set_mark_minmax(set);
    if (unlikely(border_flags & ~existing_border))
@@ -1459,6 +1535,15 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
                         !layout->has_uab_cs_images;
    const bool track_img_blooms =
       data != NULL && (need_vs || need_gfx || need_cs);
+   const bool overflows_binding =
+      (uint64_t)first_elem + count > binding_layout->array_size;
+   const bool need_uab_cs =
+      data != NULL && layout->has_uab_cs_images &&
+      ((stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 || overflows_binding);
+   uint64_t uab_cs_bloom = 0;
+   bool uab_cs_unsafe = overflows_binding;
+   if (need_uab_cs)
+      hk_uab_cs_img_write_begin(set);
 
    struct hk_vs_img_accum accum;
    hk_vs_img_accum_init(&accum, set, track_img_blooms);
@@ -1505,6 +1590,9 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
             hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_cs,
                                        need_cs, view->vk.image,
                                        view->vk.aspects);
+         if (need_uab_cs && !uab_cs_unsafe)
+            hk_uab_cs_img_note_image(view->vk.image, &uab_cs_bloom,
+                                     &uab_cs_unsafe);
          struct hk_image *image =
             container_of(view->vk.image, struct hk_image, vk);
          if (unlikely(image->alias_fd))
@@ -1529,6 +1617,14 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
 
    if (track_img_blooms)
       hk_vs_img_accum_commit(set, &accum);
+   if (need_uab_cs) {
+      if (uab_cs_bloom)
+         __atomic_fetch_or(&set->uab_cs_img_bloom, uab_cs_bloom,
+                           __ATOMIC_SEQ_CST);
+      if (uab_cs_unsafe)
+         __atomic_store_n(&set->uab_cs_img_unsafe, true, __ATOMIC_SEQ_CST);
+      hk_uab_cs_img_write_end(set);
+   }
 }
 
 static struct hk_storage_buffer_address
@@ -1901,6 +1997,12 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
    const bool vs_binding = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0;
    const bool gfx_binding = (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0;
    const bool cs_binding = (stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+   const bool overflows_binding =
+      (uint64_t)first_elem + count > binding_layout->array_size;
+   const bool need_uab_cs =
+      set->layout->has_uab_cs_images && (cs_binding || overflows_binding);
+   if (need_uab_cs)
+      hk_uab_cs_img_write_begin(set);
    bool saw_non_null = false;
 
    const uint32_t stride = binding_layout->stride;
@@ -1965,6 +2067,11 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
             __atomic_store_n(&set->cs_storage_img_unsafe, true,
                              __ATOMIC_RELAXED);
       }
+   }
+   if (need_uab_cs) {
+      if (saw_non_null || overflows_binding)
+         __atomic_store_n(&set->uab_cs_img_unsafe, true, __ATOMIC_SEQ_CST);
+      hk_uab_cs_img_write_end(set);
    }
 }
 
@@ -2226,6 +2333,20 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
             *active_uab_res |= begin_res;
          }
       }
+
+      const bool dst_overflows =
+         (uint64_t)copy->dstArrayElement + copy->descriptorCount >
+         dst_binding_layout->array_size;
+      const bool src_overflows =
+         (uint64_t)copy->srcArrayElement + copy->descriptorCount >
+         src_binding_layout->array_size;
+      const bool dst_uab_cs_img =
+         dst->layout->has_uab_cs_images &&
+         (dst_overflows ||
+          ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_COMPUTE_BIT) &&
+           hk_descriptor_type_is_image(dst_binding_layout->type)));
+      if (dst_uab_cs_img)
+         hk_uab_cs_img_write_begin(dst);
 
       bool updated = false;
 
@@ -2504,8 +2625,59 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
             }
          }
 
+         if (dst_uab_cs_img) {
+            const bool copy_bad =
+               dst_overflows || src_overflows ||
+               !(src_binding_layout->stage_flags & VK_SHADER_STAGE_COMPUTE_BIT) ||
+               !hk_descriptor_type_is_image(src_binding_layout->type);
+            if (copy_bad) {
+               __atomic_store_n(&dst->uab_cs_img_unsafe, true,
+                                __ATOMIC_SEQ_CST);
+            } else if (src == dst) {
+               /* Self-copy within compute-image bindings of the same set adds
+                * no new images beyond its existing monotonic bloom. */
+            } else if (src->layout->has_uab_cs_images) {
+               const uint64_t g1 =
+                  __atomic_load_n(&src->uab_cs_img_gen, __ATOMIC_SEQ_CST);
+               const uint32_t w1 =
+                  __atomic_load_n(&src->uab_cs_img_writers, __ATOMIC_SEQ_CST);
+               const bool src_unsafe =
+                  __atomic_load_n(&src->uab_cs_img_unsafe, __ATOMIC_SEQ_CST) ||
+                  __atomic_load_n(&src->has_alias_fd, __ATOMIC_SEQ_CST);
+               const uint64_t sb =
+                  __atomic_load_n(&src->uab_cs_img_bloom, __ATOMIC_SEQ_CST);
+               const uint32_t w2 =
+                  __atomic_load_n(&src->uab_cs_img_writers, __ATOMIC_SEQ_CST);
+               const uint64_t g2 =
+                  __atomic_load_n(&src->uab_cs_img_gen, __ATOMIC_SEQ_CST);
+               if (w1 != 0 || w2 != 0 || g1 != g2 || src_unsafe) {
+                  __atomic_store_n(&dst->uab_cs_img_unsafe, true,
+                                   __ATOMIC_SEQ_CST);
+               } else if (sb) {
+                  __atomic_fetch_or(&dst->uab_cs_img_bloom, sb,
+                                    __ATOMIC_SEQ_CST);
+               }
+            } else {
+               if (__atomic_load_n(&src->cs_img_unsafe, __ATOMIC_SEQ_CST) ||
+                   __atomic_load_n(&src->cs_img_alias_state, __ATOMIC_SEQ_CST) !=
+                      HK_VS_IMG_ALIAS_NONE ||
+                   __atomic_load_n(&src->has_alias_fd, __ATOMIC_SEQ_CST)) {
+                  __atomic_store_n(&dst->uab_cs_img_unsafe, true,
+                                   __ATOMIC_SEQ_CST);
+               } else {
+                  const uint64_t sb =
+                     __atomic_load_n(&src->cs_img_bloom, __ATOMIC_SEQ_CST);
+                  if (sb)
+                     __atomic_fetch_or(&dst->uab_cs_img_bloom, sb,
+                                       __ATOMIC_SEQ_CST);
+               }
+            }
+         }
+
          hk_desc_update_seq_mark(last_set, dst);
       }
+      if (dst_uab_cs_img)
+         hk_uab_cs_img_write_end(dst);
    }
 }
 
@@ -2555,6 +2727,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
              b->array_size) {
             uab_samp = true;
             uab_res = true;
+            if (set->layout->has_uab_cs_images)
+               hk_uab_cs_img_mark_unsafe(set);
          }
          const bool begin_samp = uab_samp && !active_uab_samp;
          const bool begin_res = uab_res && !active_uab_res;
@@ -3415,6 +3589,8 @@ hk_descriptor_set_destroy(struct hk_device *dev,
                           struct hk_descriptor_set *set, bool recycle,
                           bool free_vma)
 {
+   __atomic_store_n(&set->alloc_id, 0, __ATOMIC_SEQ_CST);
+   __atomic_fetch_add(&set->uab_cs_img_gen, 1, __ATOMIC_SEQ_CST);
    if (set->update_after_bind ||
        (set->layout &&
         hk_descriptor_set_layout_allows_update_after_bind(set->layout)))
@@ -3845,6 +4021,12 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    set->layout = layout;
+   uint64_t alloc_id =
+      __atomic_add_fetch(&dev->next_desc_set_alloc_id, 1, __ATOMIC_SEQ_CST);
+   if (unlikely(alloc_id == 0))
+      alloc_id =
+         __atomic_add_fetch(&dev->next_desc_set_alloc_id, 1, __ATOMIC_SEQ_CST);
+   __atomic_store_n(&set->alloc_id, alloc_id, __ATOMIC_SEQ_CST);
    pool->has_dynamic_sets |= layout->vk.dynamic_descriptor_count > 0;
    set->update_after_bind =
       pool->update_after_bind ||
@@ -4091,6 +4273,12 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    bool bump_uab = pool->update_after_bind;
    if (pool->linear && pool->recycle_sets && !pool->has_dynamic_sets) {
       bump_uab |= pool->has_uab_sets;
+      if (bump_uab) {
+         list_for_each_entry(struct hk_descriptor_set, set, &pool->sets, link) {
+            __atomic_store_n(&set->alloc_id, 0, __ATOMIC_SEQ_CST);
+            __atomic_fetch_add(&set->uab_cs_img_gen, 1, __ATOMIC_SEQ_CST);
+         }
+      }
       /* Nothing of a set has to end now, so leave the objects alone. */
       list_splice(&pool->sets, &pool->free_sets);
       list_inithead(&pool->sets);
@@ -4207,6 +4395,8 @@ hk_descriptor_set_write_template(
              b->array_size) {
             uab_samp = true;
             uab_res = true;
+            if (set->layout->has_uab_cs_images)
+               hk_uab_cs_img_mark_unsafe(set);
          }
          const bool begin_samp = uab_samp && !active_uab_samp;
          const bool begin_res = uab_res && !active_uab_res;

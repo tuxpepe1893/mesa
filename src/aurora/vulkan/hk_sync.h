@@ -53,6 +53,7 @@
 
 struct hk_buffer;
 struct hk_cmd_buffer;
+struct hk_descriptor_set;
 struct vk_image;
 struct list_head;
 struct hk_cs;
@@ -610,6 +611,9 @@ struct hk_sync_pass_record {
  * point that submission signals. */
 struct hk_sync_recent {
    struct hk_sync_footprint fp;
+   /* Last packet touching this footprint. Stripping can only move the
+    * packet earlier. Zero means the producing ordinal was not available. */
+   uint64_t ordinal;
    uint64_t point;
    enum hk_sync_sq sq;
 };
@@ -830,7 +834,7 @@ struct hk_sync_vdm_att {
 struct hk_sync_cdm_rec {
    uint64_t ordinal;
    /* Highest VDM ordinal this CDM command depended on (for transitive
-    * VDM -> CDM -> VDM execution-chain checks in resolve_exact_cdm_ta()). */
+    * VDM -> CDM -> VDM execution-chain checks in ta_compute_images()). */
    uint64_t vdm_wait;
    /* Bloom of optimal storage images written when pure_opt_img is true
     * (UINT64_MAX if unknown/unsafe). */
@@ -976,6 +980,22 @@ struct hk_sync_stream {
     * effective bloom UINT64_MAX. */
    uint32_t cdm_img_access_cmds;
    uint64_t cdm_img_access_bloom;
+   /* Submit-time UAB compute image access tracking, kept separate from
+    * cdm_img_access_bloom/cdm_img_access_cmds so existing sync DAG ordering
+    * remains unchanged. When !cdm_access_uab_poisoned and
+    * cdm_img_access_cmds == cs->stats.cmds, cdm_access_uab_base_bloom holds
+    * the exact non-UAB bloom and cdm_access_uab_img_sets lists the eligible
+    * compute UAB sets whose monotonic blooms are resolved at submit time. */
+   uint64_t cdm_access_uab_base_bloom;
+   struct hk_sync_uab_set_list {
+      struct hk_sync_uab_set_entry {
+         const struct hk_descriptor_set *set;
+         uint64_t alloc_id;
+      } entries[8];
+      uint8_t count;
+      bool overflowed;
+   } cdm_access_uab_img_sets;
+   bool cdm_access_uab_poisoned;
    /* For a render: its vertex half takes every HK_SYNC_GFX_IMG wait, never
     * narrowed by excl_atts: set by hk_sync_vertex_images() and
     * hk_sync_vertex_exec() (memory writes, transform feedback, software
@@ -1166,6 +1186,20 @@ static inline bool
 hk_sync_stream_readonly_ta_ok(const struct hk_sync_stream *stream)
 {
    return hk_sync_stream_excl_ok(stream) || hk_sync_stream_dim_ok(stream);
+}
+
+/* For a 3D transfer render (HK_SYNC_XFER without HK_SYNC_GFX, e.g. meta
+ * blit/resolve/clear renders), the vertex/tiling half only projects the
+ * driver-uploaded blit quad while the transfer source read and destination
+ * write execute in the fragment/attachment half. When stage-prefix splitting
+ * is available (image_class), omit HK_SYNC_XFER from the vertex half so TA
+ * overlaps prior transfer producers while FRAG still waits on HK_SYNC_XFER. */
+static inline uint16_t
+hk_sync_render_ta_kind(uint16_t kind, bool image_class)
+{
+   if (image_class && (kind & HK_SYNC_XFER) && !(kind & HK_SYNC_GFX))
+      return kind & ~HK_SYNC_XFER;
+   return kind;
 }
 
 static inline uint16_t
@@ -1595,6 +1629,18 @@ struct hk_sync_retired {
    uint64_t ord[HK_SYNC_NUM_SQ];
 };
 
+/* A compute prefix through a packet completes at least 'covers' renders.
+ * These are final physical ordinals, never pre-pack indices or pointers.
+ * Losing an entry can only cost an optimization. */
+#define HK_SYNC_DAG_HISTORY 8
+struct hk_sync_dag_proof {
+   uint64_t through, covers;
+};
+struct hk_sync_dag_reduction {
+   struct hk_sync_dag_proof prefix[HK_SYNC_DAG_HISTORY];
+   unsigned newest;
+};
+
 struct hk_sync_queue_undo;
 
 /* Per-queue state: kinds of streams ever submitted on each subqueue. A
@@ -1694,6 +1740,9 @@ struct hk_sync_queue {
    uint64_t recent_cdm_evicted;
    uint64_t retired_ord[HK_SYNC_NUM_SQ];
    uint64_t retired_checked_completed;
+
+   /* Part of the scalar rollback snapshot, including failed kick retries. */
+   struct hk_sync_dag_reduction reduction;
 
    /* Active per-submit undo log while hk_sync_resolve_submit_ex() mutates
     * the tail rings below; NULL at all other times. */
@@ -2139,6 +2188,58 @@ void hk_sync_check_cs(struct hk_cmd_buffer *cmd);
 void hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
+#define HK_SYNC_MAX_UAB_SETS 8
+
+static inline bool
+hk_sync_uab_set_list_add(struct hk_sync_uab_set_list *list,
+                         const struct hk_descriptor_set *set,
+                         uint64_t alloc_id)
+{
+   if (!list || !set || !alloc_id || list->overflowed) {
+      if (list)
+         list->overflowed = true;
+      return false;
+   }
+   for (uint8_t i = 0; i < list->count; ++i) {
+      if (list->entries[i].set == set) {
+         if (list->entries[i].alloc_id == alloc_id)
+            return true;
+         list->overflowed = true;
+         return false;
+      }
+   }
+   if (list->count >= HK_SYNC_MAX_UAB_SETS) {
+      list->overflowed = true;
+      return false;
+   }
+   list->entries[list->count++] = (struct hk_sync_uab_set_entry){
+      .set = set,
+      .alloc_id = alloc_id,
+   };
+   return true;
+}
+
+static inline bool
+hk_sync_uab_set_list_merge(struct hk_sync_uab_set_list *dst,
+                           const struct hk_sync_uab_set_list *src)
+{
+   if (!dst || !src || dst->overflowed || src->overflowed) {
+      if (dst)
+         dst->overflowed = true;
+      return false;
+   }
+   for (uint8_t i = 0; i < src->count; ++i) {
+      if (!hk_sync_uab_set_list_add(dst, src->entries[i].set,
+                                    src->entries[i].alloc_id))
+         return false;
+   }
+   return true;
+}
+
+bool hk_sync_resolve_cs_access_img_bloom(
+   uint64_t base_bloom, const struct hk_sync_uab_set_list *uab_sets,
+   uint64_t *bloom_out);
+
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
 void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,

@@ -614,9 +614,9 @@ for shift in (1, 2):
              ('ult', ('ushr', folded_offset, shift), ('ushr', b, shift))))
 
 # D3D float-to-integer conversions saturate and map NaN to 0. DXVK spells them
-# out as a conversion plus clamping selects; the AGX3 hardware conversion
-# already does exactly this (verified for both signs of NaN, infinities and
-# every boundary). Fold the selects into NIR's saturating conversions
+# out as a conversion plus clamping selects. The hardware conversion already
+# does exactly this (verified on AGX2 G14G and AGX3 for both signs of NaN,
+# infinities and the boundaries). Fold into NIR's saturating conversions
 # (f2i32_sat/f2u32_sat) so subsequent constant folding preserves saturation and
 # NaN-to-zero semantics rather than treating out-of-range inputs as poison.
 fold_d3d_float_to_int = [

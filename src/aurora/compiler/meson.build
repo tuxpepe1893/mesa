@@ -1055,6 +1055,7 @@ if with_tests
          'test/test-licm-cutset.cpp',
          'test/test-vtx-loop-const-split.cpp',
          'test/test-ra-split-phi.cpp',
+         'test/test-ra-split-pack.cpp',
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
@@ -1848,6 +1849,21 @@ if with_tests
       link_with : [libasahi_compiler, libagx3_compose],
     ),
     suite : ['asahi'],
+  )
+
+  test(
+    'agx_late_extract_scalarize',
+    executable(
+      'agx_late_extract_scalarize_test',
+      files('test/test-late-extract-scalarize.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
   )
 
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU

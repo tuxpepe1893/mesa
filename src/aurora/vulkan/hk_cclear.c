@@ -483,26 +483,38 @@ hk_cclear_record_expose_range(struct hk_cclear_state *c, uint64_t lo,
 }
 
 /* Deduplicate only within [att_only_expose_watermark .. att_only_expose_count)
- * so monotonic VDM/dead-clear watermarks earlier in the CB stay exact. */
+ * so monotonic VDM/dead-clear watermarks earlier in the CB stay exact. A soft
+ * entry (cancels_uab_hidden == false) never shadows a later hard entry. */
 static void
-hk_cclear_record_att_only_expose_range(struct hk_cclear_state *c, uint64_t lo,
-                                       uint64_t hi)
+hk_cclear_record_att_only_expose_range_ex(struct hk_cclear_state *c,
+                                          uint64_t lo, uint64_t hi,
+                                          bool cancels_uab_hidden)
 {
    if (lo >= hi)
       return;
+   const uint8_t flag = cancels_uab_hidden ? HK_ATT_EXPOSE_UAB_HIDDEN : 0;
    const unsigned start = MIN2(c->att_only_expose_watermark,
                                c->att_only_expose_count);
    for (unsigned i = start; i < c->att_only_expose_count; ++i) {
       if (c->att_only_expose_ranges[i].lo <= lo &&
-          hi <= c->att_only_expose_ranges[i].hi)
+          hi <= c->att_only_expose_ranges[i].hi &&
+          (!flag || (c->att_only_expose_flags[i] & HK_ATT_EXPOSE_UAB_HIDDEN)))
          return;
    }
    if (c->att_only_expose_count == HK_CCLEAR_ATT_ONLY_EXPOSE_RANGES) {
       c->att_only_expose_all_gen++;
       return;
    }
-   c->att_only_expose_ranges[c->att_only_expose_count++] =
-      (struct hk_cclear_range){lo, hi};
+   const uint8_t idx = c->att_only_expose_count++;
+   c->att_only_expose_ranges[idx] = (struct hk_cclear_range){lo, hi};
+   c->att_only_expose_flags[idx] = flag;
+}
+
+static void
+hk_cclear_record_att_only_expose_range(struct hk_cclear_state *c, uint64_t lo,
+                                       uint64_t hi)
+{
+   hk_cclear_record_att_only_expose_range_ex(c, lo, hi, true);
 }
 
 static void
@@ -945,10 +957,19 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
                }
             }
             if (exposes_att_only) {
+               const bool cancels_uab_hidden =
+                  exposes_storage ||
+                  b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                  b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+                  !hk_clear_layout_att_or_shader_ro(b->newLayout, hit_aspects) ||
+                  (b->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0 ||
+                  (b->dstAccessMask & (VK_ACCESS_2_HOST_READ_BIT |
+                                       VK_ACCESS_2_HOST_WRITE_BIT)) != 0;
                for (unsigned s = 0; s < spans.count; ++s) {
                   const uint64_t slo = spans.list[s].pointer;
                   const uint64_t shi = slo + spans.list[s].size;
-                  hk_cclear_record_att_only_expose_range(c, slo, shi);
+                  hk_cclear_record_att_only_expose_range_ex(
+                     c, slo, shi, cancels_uab_hidden);
                }
             }
          }

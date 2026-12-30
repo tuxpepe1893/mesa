@@ -632,6 +632,12 @@ struct agx_fs_shader_key {
     * late Z/S or coverage epilog). The epilog omits waits on these classes.
     */
    uint8_t main_pixel_held;
+
+   /* The shader may read the depth or stencil attachment it writes. The new
+    * values can reach memory as soon as they are emitted, so the reads that
+    * come before the emit must stay there.
+    */
+   bool reads_own_zs;
 };
 
 struct agx_device_key {

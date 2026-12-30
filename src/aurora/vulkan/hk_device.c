@@ -1550,7 +1550,8 @@ hk_device_may_alias_memory(const struct hk_device *dev,
        f->sparseResidencyAliased || f->bufferDeviceAddressCaptureReplayEXT)
       return true;
 
-   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf)
+   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf ||
+       ext->ANDROID_native_buffer)
       return true;
 
    return ext->EXT_external_memory_host &&
@@ -1585,6 +1586,7 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
                    "bufferDeviceAddressCaptureReplayEXT");
    HK_ALIAS_REASON(ext->KHR_external_memory_fd, "KHR_external_memory_fd");
    HK_ALIAS_REASON(ext->EXT_external_memory_dma_buf, "EXT_external_memory_dma_buf");
+   HK_ALIAS_REASON(ext->ANDROID_native_buffer, "ANDROID_native_buffer");
    HK_ALIAS_REASON(ext->EXT_external_memory_host &&
                       !instance->drirc.misc.host_memory_import_read_only,
                    "EXT_external_memory_host(writable)");
@@ -1790,6 +1792,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
    dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
+   dev->host_qcopy_kernel_signals =
+      dev->host_qcopy_enabled &&
+      hk_gpu_waits_type_is_wrapped(&pdev->syncobj_sync_type);
+   dev->host_qcopy_flush_ready =
+      dev->host_qcopy_kernel_signals ? hk_device_flush_ready_host_qcopies
+                                     : NULL;
+   dev->host_qcopy_wait_clock =
+      dev->host_qcopy_kernel_signals ? hk_device_wait_host_qcopy_clock
+                                     : NULL;
    dev->host_qcopy_stats =
       dev->host_qcopy_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
    dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);
@@ -1990,6 +2001,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+   dev->heap_queue_serialized =
+      dev->heap_slot_reuse_enabled && hk_queue_serialized(dev);
    dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    dev->heap_slot_max_B = hk_geometry_heap_max_size_B(heap_capacity);
 

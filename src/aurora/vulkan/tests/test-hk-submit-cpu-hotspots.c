@@ -180,6 +180,61 @@ test_vdm_lookup_caches(void)
 }
 
 static void
+test_vdm_lookup_compact_first(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+
+   /* With no VDM slab allocations leased, direct-aperture addresses take the
+    * O(1) compact-first fast path without touching BO caches, while addresses
+    * above AGX_G17P_VDM_USER_LIMIT still resolve through BO aliases. */
+   CHECK(list_is_empty(&f.cmd.vdm_allocations));
+   struct hk_cmd_bo low_bo = {
+      .addr = AGX_G17P_VDM_USER_BASE + UINT64_C(0x20000000),
+      .size = 0x10000,
+      .stream_only = true,
+   };
+   struct hk_cmd_bo high_bo = {
+      .addr = AGX_G17P_VDM_USER_LIMIT + UINT64_C(0x400000),
+      .size = 0x20000,
+      .g17p_vdm_alias = AGX_G17P_VDM_ALIAS_BASE + UINT64_C(0x200000),
+   };
+   list_addtail(&low_bo.link, &f.cmd.uploader.streams.bos);
+   list_addtail(&high_bo.link, &f.cmd.uploader.main.bos);
+   f.cmd.uploader.streams.current_bo = &low_bo;
+   f.cmd.uploader.main.current_bo = &high_bo;
+
+   for (unsigned i = 0; i < 4; ++i) {
+      const uint64_t addr = low_bo.addr + i * 0x100;
+      CHECK(hk_g17p_vdm_compact(&f.cmd, addr) == addr - AGX_G17P_VDM_USER_BASE);
+      CHECK(hk_g17p_vdm_alias(&f.cmd, addr) == addr);
+   }
+   CHECK(f.cmd.g17p_vdm_recent_bos[0] == NULL);
+
+   /* High-VA BO outside direct aperture still translates via alias + caches BO. */
+   const uint64_t hi_addr = high_bo.addr + 0x180;
+   CHECK(hk_g17p_vdm_compact(&f.cmd, hi_addr) ==
+         (high_bo.g17p_vdm_alias + 0x180) - AGX_G17P_VDM_USER_BASE);
+   CHECK(f.cmd.g17p_vdm_recent_bos[0] == &high_bo);
+   CHECK(hk_g17p_vdm_alias(&f.cmd, hi_addr + 0x40) ==
+         high_bo.g17p_vdm_alias + 0x1c0);
+
+   /* Unaligned address inside direct aperture MUST fail the compact-inline
+    * 4-byte alignment check and return 0 (never falsely bypass alignment). */
+   const uint64_t unaligned = low_bo.addr + 0x101;
+   CHECK(hk_g17p_vdm_alias(&f.cmd, unaligned) == 0);
+
+   /* SIMULTANEOUS_USE keeps bind=false lookups strictly read-only on BO caches. */
+   memset(f.cmd.g17p_vdm_recent_bos, 0, sizeof(f.cmd.g17p_vdm_recent_bos));
+   f.cmd.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   CHECK(hk_g17p_vdm_alias(&f.cmd, hi_addr + 0x80) ==
+         high_bo.g17p_vdm_alias + 0x200);
+   CHECK(f.cmd.g17p_vdm_recent_bos[0] == NULL);
+
+   printf("PASS test_vdm_lookup_compact_first\n");
+}
+
+static void
 seed_fast_link_variant(struct hk_shader *shader,
                        struct hk_linked_shader *linked, const void *key,
                        size_t key_size)
@@ -858,6 +913,7 @@ int
 main(void)
 {
    test_vdm_lookup_caches();
+   test_vdm_lookup_compact_first();
    test_fast_link_mru();
    test_vs_link_key_build_equivalence();
    test_uvs_fs_masks();

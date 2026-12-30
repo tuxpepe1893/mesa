@@ -52,6 +52,7 @@
 #include "util/u_debug.h"
 #include "vulkan/vulkan_core.h"
 #include "vulkan/wsi/wsi_common.h"
+#include "vk_android.h"
 #include "vk_drm_syncobj.h"
 #include "vk_physical_device.h"
 #include "vk_shader_module.h"
@@ -307,6 +308,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
+#endif
       .EXT_4444_formats = true,
       .EXT_attachment_feedback_loop_layout = true,
       /* Requires EXT_attachment_feedback_loop_layout plus the depth/stencil

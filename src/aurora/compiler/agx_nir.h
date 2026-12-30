@@ -244,6 +244,8 @@ bool agx_nir_opt_sink_to_lca_split(struct nir_shader *shader,
                                    enum agx_isa_encoding encoding,
                                    bool sink_loads,
                                    bool split_loop_consts);
+bool agx_nir_opt_sink_fanout_across_ifs(struct nir_shader *shader,
+                                        enum agx_isa_encoding encoding);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
@@ -632,6 +634,7 @@ struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
 bool agx_nir_lower_cmat(struct nir_shader *s, bool native_f16_accum8,
                         bool widen_bf16_inputs, bool gemm16,
                         bool robust_ssbo);
+bool agx_nir_opt_cmat_f16_accum_chain(struct nir_shader *s);
 bool agx_nir_lower_cmat_sw(struct nir_shader *s, bool robust_ssbo);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s, bool use_tiled16);
 bool agx_nir_fold_cmat_length(struct nir_shader *s);

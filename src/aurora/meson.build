@@ -586,9 +586,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Array views of linear images can be stored to. (M5 and M6 can't yet.)
+  # Array views of linear images can be stored to across AGX2, Gen9 and Gen10.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
-                  't6041']
+                  'g17g-compile-only', 'g17s', 'g17d', 'g18g', 't6041']
     test(
       'hk-' + chip + '-linear-array-view',
       prog_python,

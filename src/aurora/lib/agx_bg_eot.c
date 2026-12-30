@@ -872,7 +872,8 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
    const bool native_eot = g17p || agx_chip_g17_m5(dev->chip);
    if (key->store_and_resolve) {
       /* This bounded path has two memory outputs from one physical tile. */
-      assert(g17p && key->multisample_store && key->tib.nr_samples > 1 &&
+      assert((g17p || agx_chip_is_agx2(dev->chip)) &&
+             key->multisample_store && key->tib.nr_samples > 1 &&
              !key->tib.layered && !key->tib.spilled[0] &&
              key->op[0] == AGX_EOT_STORE);
       for (unsigned rt = 1; rt < ARRAY_SIZE(key->op); ++rt)

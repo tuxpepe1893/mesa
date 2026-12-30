@@ -310,6 +310,11 @@ struct hk_device {
     * aliasing. */
    uint64_t image_va_alias_gen;
 
+   /* Monotonic non-zero allocation ID counter for hk_descriptor_set::alloc_id
+    * so submit-time UAB compute image resolution detects freed or reset/reused
+    * descriptor sets even when pool recycling reuses the struct address. */
+   uint64_t next_desc_set_alloc_id;
+
    /* Monotonic atomic counters and active-writer counts tracking updates,
     * copies, frees, and pool resets on UPDATE_AFTER_BIND descriptor sets.
     * Snapshotted when reading UAB descriptors at draw record time and
@@ -398,15 +403,28 @@ struct hk_device {
     * host_qcopy_enabled is computed once at device creation from
     * hk_queue_host_qcopy_supported(): every admitted chip has it on, and only
     * virtio devices and AURORA_MESA_DEBUG=sync go without the tracking.
-    * When host_qcopy_inflight == 0, submits and teardown
-    * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
-    * jobs that own deferred user output signals (excluding pure ts_alias jobs
-    * whose signals stayed on the kernel submit). */
+    * When host_qcopy_kernel_signals is true (syncobj_sync_type is wrapped so
+    * host wait/get_value flushes ready host_qcopy jobs), private non-shareable
+    * submit signals stay on the kernel submission instead of being deferred to
+    * the host worker. When host_qcopy_inflight == 0, submits and teardown
+    * skip all host-qcopy worker locks. host_qcopy_op_inflight counts only jobs
+    * with VkBuffer copy ops (op_count > 0), and host_qcopy_signal_inflight
+    * counts only jobs that own deferred user output signals. */
    bool host_qcopy_enabled;
+   bool host_qcopy_kernel_signals;
+   void (*host_qcopy_flush_ready)(struct hk_device *dev);
+   void (*host_qcopy_wait_clock)(struct hk_device *dev,
+                                 const struct hk_qcopy_clock *clock);
    bool host_qcopy_stats;
    bool ts_alias_pack_enabled;
    int32_t host_qcopy_inflight;
+   int32_t host_qcopy_op_inflight;
    int32_t host_qcopy_signal_inflight;
+   int32_t host_qcopy_private_signal_inflight;
+   /* Slots of struct hk_qcopy_clock handed out to queues, and per slot the
+    * last VkBuffer copy job of that queue that has finished. */
+   uint32_t qcopy_clock_queues;
+   uint64_t qcopy_done_seq[HK_QCOPY_CLOCK_QUEUES];
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
@@ -975,6 +993,9 @@ struct hk_device {
     * heap_slot_users orders their submissions that share a slot.
     */
    bool heap_slot_reuse_enabled;
+   /* The backing graphics queue runs one command after another
+    * (hk_sync_queue::serialize), so its command buffers share one slot. */
+   bool heap_queue_serialized;
    /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
    struct agx_bo *heap_slots[HK_HEAP_SLOTS];
    uint32_t heap_next_slot;
@@ -1173,9 +1194,6 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
  * command completion alone does not reliably write GPU caches back for the
  * host when render and compute share a queue (measured on an A18 Pro,
  * mesa#98).
- *
- * On G18G only events ask for the flush: hk_CmdPipelineBarrier2() returns
- * before it would. Whether G18G needs it has not been measured (mesa#3860).
  *
  * Off on G16G: G16G command completion already publishes writes to host
  * memory (only intra-stream VA-aliased accesses need 0x600215fe via
@@ -1452,6 +1470,16 @@ VkResult hk_device_ensure_geometry_heap(struct hk_device *dev);
 struct hk_cmd_buffer;
 /* Whether all application graphics queues share a single backing queue. */
 bool hk_device_has_single_heap_queue(struct hk_device *dev);
+/* The legacy drm/asahi queues of G13 and G14 order every command after all
+ * earlier ones (hk_sync_queue::serialize). */
+static inline bool
+hk_queue_serialized(const struct hk_device *dev)
+{
+   return !dev->dev.aurora_v2 &&
+          agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2;
+}
+
 bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 /* Return the geometry heap ring slots a command buffer leases. Called when it
  * is reset or freed, so no submission of it is pending. */

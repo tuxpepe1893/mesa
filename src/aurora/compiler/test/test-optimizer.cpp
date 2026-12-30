@@ -602,6 +602,26 @@ TEST_F(Optimizer, AGX3FoldsConstantNotAndImad)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+/* AGX3's bit reverse has no immediate form, so its constant stays put. */
+TEST_F(Optimizer, AGX3BitReverseKeepsAConstantInARegister)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      actual->shader->key = &key;
+      expected->shader->key = &key;
+
+      for (agx_builder *b : {actual, expected})
+         agx_unit_test(b, agx_bitrev(b, agx_mov_imm(b, 32, 5)));
+
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 /* The comparison width is unknown once both operands are immediates, so a
  * signed compare of a 16-bit immediate with its top bit set stays a select.
  */

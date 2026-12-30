@@ -205,6 +205,47 @@ test_native_popcount(void)
 }
 
 static void
+test_agx3b_bitrev(void)
+{
+   /* AGX3B's rev has the fields of its popcount above, so these are the word
+    * vectors of test_native_popcount with rev's opcode. An M3 Pro (G15S)
+    * reverses the bits with them. */
+   static const struct {
+      uint16_t dest, src;
+      enum agx3_alu_hint hint;
+      bool dest_cache;
+      uint16_t wait;
+      uint8_t bytes[8];
+   } vectors[] = {
+      {2, 2, AGX3_ALU_HINT_DISCARD, false, 1u << 0,
+       {0xa7, 0x14, 0x54, 0x02, 0x02, 0x04, 0x5c, 0x04}},
+      {4, 0, AGX3_ALU_HINT_CACHE, true, 0,
+       {0xa7, 0x04, 0x54, 0x04, 0x03, 0x00, 0x4e, 0x04}},
+      {128, 128, AGX3_ALU_HINT_DISCARD, true, 0,
+       {0xa7, 0x04, 0x54, 0x80, 0x03, 0x00, 0x5d, 0x04}},
+      {144, 0, AGX3_ALU_HINT_DISCARD, true, 0,
+       {0xa7, 0x04, 0x54, 0x90, 0x03, 0x00, 0x5c, 0x04}},
+   };
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+   for (unsigned i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
+      assert(agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3B, vectors[i].dest,
+                             vectors[i].src, false, vectors[i].hint,
+                             vectors[i].dest_cache, vectors[i].wait, bytes,
+                             &len));
+      assert(len == 8 && !memcmp(bytes, vectors[i].bytes, len));
+   }
+
+   /* No half source, six wait slots, and no AGX2 form. */
+   assert(!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3B, 0, 0, true,
+                           AGX3_ALU_HINT_DISCARD, false, 0, bytes, &len));
+   assert(!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3B, 0, 0, false,
+                           AGX3_ALU_HINT_DISCARD, false, 1u << 6, bytes,
+                           &len));
+   assert(!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX2, 0, 0, false,
+                           AGX3_ALU_HINT_DISCARD, false, 0, bytes, &len));
+}
+
+static void
 test_gpu1_popcount(void)
 {
    /* Apple applegpu_g17g, uint4/ushort4 popcount and popcount(v) + v. */
@@ -7650,6 +7691,7 @@ int main(void){
    test_gpu1_float_compare_select();
    test_native_immediate_shifts32();
    test_native_popcount();
+   test_agx3b_bitrev();
    test_native_minifloat_half_select();
    test_native_bit_not();
    test_native_bit_andc();

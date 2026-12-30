@@ -5398,13 +5398,6 @@ agx_screen_create_with_fd_status(int fd, struct renderonly *ro,
                dev->params.gpu_variant, dev->params.gpu_revision + 0xA0);
    }
 
-   /* G18G's packer has grounded half-precision forms for only part of what
-    * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs
-    * sources), and one refused instruction drops the whole shader. mediump
-    * is a precision floor: evaluate it at full precision on G18G. */
-   if (agx_chip_is_agx3d(agx_screen->dev.chip))
-      agx_screen->dev.debug |= AGX_DBG_NO16;
-
    int ret =
       drmSyncobjCreate(agx_device(screen)->fd, 0, &agx_screen->flush_syncobj);
    assert(!ret);

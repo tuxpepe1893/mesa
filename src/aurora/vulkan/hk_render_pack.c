@@ -2044,7 +2044,7 @@ render_pack_cdm_img_bloom(const struct hk_cmd_buffer *source,
 
 /* Adds what HK_SYNC_GFX_IMG asks of subqueue sq to the vertex half of a packet
  * whose vertex shaders read images. The resolver narrows dep_ta_img_prior to
- * the renders they can read from (resolve_exact_vdm_ta_bloom()): by the bloom
+ * the renders they can read from (ta_render_images()): by the bloom
  * of the images they read or, where those are not known, by the attachments
  * that every member excludes from descriptors. In the second case a requirement
  * that image barriers narrowed to the renders of their own images keeps that
@@ -2223,9 +2223,11 @@ render_pack_fold_bridge_clear_state(struct hk_cmd_buffer *packet,
          packet->cclear.att_only_expose_all_gen++;
          break;
       }
-      packet->cclear
-         .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+      const uint8_t dst_idx = packet->cclear.att_only_expose_count++;
+      packet->cclear.att_only_expose_ranges[dst_idx] =
          sc->att_only_expose_ranges[r];
+      packet->cclear.att_only_expose_flags[dst_idx] =
+         sc->att_only_expose_flags[r];
    }
    for (uint8_t r = 0; r < sc->sync_event_count; ++r) {
       if (packet->cclear.sync_event_count == HK_CCLEAR_SYNC_EVENTS) {
@@ -2739,7 +2741,7 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * dynamic-array growth) before mutating cs, packet->sync, or
     * *preceding_kinds so failure leaves the packet untouched. */
    struct hk_drm_attachment_set merged_attachments;
-   if (last) {
+   if (!first) {
       merged_attachments = cs->fragment_attachments;
       if (!attachment_set_merge(&merged_attachments,
                                 &item->fragment_attachments, true))
@@ -2889,9 +2891,11 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             packet->cclear.att_only_expose_all_gen++;
             break;
          }
-         packet->cclear
-            .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+         const uint8_t dst_idx = packet->cclear.att_only_expose_count++;
+         packet->cclear.att_only_expose_ranges[dst_idx] =
             sc->att_only_expose_ranges[r];
+         packet->cclear.att_only_expose_flags[dst_idx] =
+            sc->att_only_expose_flags[r];
       }
       for (uint8_t r = 0; r < pre_sync_end; ++r) {
          if (packet->cclear.sync_event_count == HK_CCLEAR_SYNC_EVENTS) {
@@ -2919,9 +2923,11 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                packet->cclear.att_only_expose_all_gen++;
                break;
             }
-            packet->cclear
-               .att_only_expose_ranges[packet->cclear.att_only_expose_count++] =
+            const uint8_t dst_idx = packet->cclear.att_only_expose_count++;
+            packet->cclear.att_only_expose_ranges[dst_idx] =
                sc->att_only_expose_ranges[r];
+            packet->cclear.att_only_expose_flags[dst_idx] =
+               sc->att_only_expose_flags[r];
          }
          for (uint8_t r = pre_sync_end; r < sc->sync_event_count; ++r) {
             if (packet->cclear.sync_event_count == HK_CCLEAR_SYNC_EVENTS) {
@@ -3010,8 +3016,9 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          }
       }
       cs->g17p_pass_ends = item->g17p_pass_ends;
-      cs->fragment_attachments = merged_attachments;
    }
+   if (!first)
+      cs->fragment_attachments = merged_attachments;
 
    const bool strip_lead_ts = drop_lead_ts && item->sync.lead_ts_defer;
 
@@ -3458,6 +3465,9 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
          memcpy(slice->cclear.att_only_expose_ranges,
                 source->cclear.att_only_expose_ranges,
                 n_exp * sizeof(slice->cclear.att_only_expose_ranges[0]));
+         memcpy(slice->cclear.att_only_expose_flags,
+                source->cclear.att_only_expose_flags,
+                n_exp * sizeof(slice->cclear.att_only_expose_flags[0]));
       }
       const uint8_t n_sync =
          MIN2(next_cs->sync_event_mark, source->cclear.sync_event_count);
@@ -3477,6 +3487,9 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
          memcpy(slice->cclear.att_only_expose_ranges,
                 source->cclear.att_only_expose_ranges,
                 n_exp * sizeof(slice->cclear.att_only_expose_ranges[0]));
+         memcpy(slice->cclear.att_only_expose_flags,
+                source->cclear.att_only_expose_flags,
+                n_exp * sizeof(slice->cclear.att_only_expose_flags[0]));
       }
       const uint8_t n_sync = source->cclear.sync_event_count;
       slice->cclear.sync_event_count = n_sync;
@@ -4525,6 +4538,7 @@ hk_render_pack_pre_cs_coalesce(
             merged.sync.reads_images |= s->sync.reads_images;
             merged.sync.writes_images |= s->sync.writes_images;
             merged.sync.xfer_img_bloom |= s->sync.xfer_img_bloom;
+            merged.sync.cdm_access_uab_poisoned = true;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                hk_sync_dep_merge_prior(&merged.sync.dep[sq],
                                        s->sync.dep[sq].prior,

@@ -498,7 +498,10 @@ hk_g17p_buffer_to_image_copy_supported(
    const bool one_dimensional =
       copy && copy->image_type == VK_IMAGE_TYPE_1D;
    const bool volume = copy && copy->image_type == VK_IMAGE_TYPE_3D;
-   if (!copy || !agx_chip_agx3_path(copy->chip) ||
+   const bool agx2_r11 = copy && agx_chip_is_agx2(copy->chip) &&
+                         copy->image_type == VK_IMAGE_TYPE_2D &&
+                         copy->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   if (!copy || (!agx_chip_agx3_path(copy->chip) && !agx2_r11) ||
        !hk_g17p_transfer_dst_layout_supported(copy->layout) ||
        (!one_dimensional && copy->image_type != VK_IMAGE_TYPE_2D && !volume) ||
        copy->samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -669,13 +672,12 @@ hk_g17p_image_copy_slice(enum agx_chip chip, VkImageType src_type,
                             (dst_1d_or_2d || dst_3d);
    const bool same_type = src_type == dst_type;
    const bool one_d_two_d =
-      ((src_type == VK_IMAGE_TYPE_1D && dst_type == VK_IMAGE_TYPE_2D) ||
-       (dst_type == VK_IMAGE_TYPE_1D && src_type == VK_IMAGE_TYPE_2D)) &&
-      src_layers == 1 && dst_layers == 1;
+      (src_type == VK_IMAGE_TYPE_1D && dst_type == VK_IMAGE_TYPE_2D) ||
+      (dst_type == VK_IMAGE_TYPE_1D && src_type == VK_IMAGE_TYPE_2D);
    const bool two_d_three_d = (src_1d_or_2d && dst_3d) ||
                               (dst_1d_or_2d && src_3d);
    const bool valid_pair = same_type || one_d_two_d || two_d_three_d;
-   if (!agx_chip_agx3_path(chip) ||
+   if ((!agx_chip_agx3_path(chip) && !agx_chip_is_agx2(chip)) ||
        !region || !out || !valid_types ||
        !valid_pair || src_layers == 0 ||
        src_layers != dst_layers || slice >= src_layers ||

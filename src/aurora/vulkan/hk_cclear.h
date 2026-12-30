@@ -300,6 +300,35 @@ hk_clear_layout_att_only(VkImageLayout layout, VkImageAspectFlags aspects)
    }
 }
 
+/* Layouts where an image may only be used as an attachment or storage-hiding
+ * read-only sampled/input image (never storage, transfer, present, or
+ * undefined). Used to distinguish soft read-only transitions that a
+ * uab_layout_hidden dead-clear plane can survive (with submit-time compute
+ * and graphics shader disjointness checks) from hard exposures. */
+static inline bool
+hk_clear_layout_att_or_shader_ro(VkImageLayout layout,
+                                 VkImageAspectFlags aspects)
+{
+   if (hk_clear_layout_att_only(layout, aspects))
+      return true;
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+      return true;
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+      return (aspects & VK_IMAGE_ASPECT_COLOR_BIT) == 0;
+   default:
+      return false;
+   }
+}
+
+/* Bitmask flags stored in hk_cclear_state::att_only_expose_flags[]. */
+#define HK_ATT_EXPOSE_UAB_HIDDEN (1u << 0)
+
 struct hk_cclear_range {
    uint64_t lo, hi;
 };
@@ -362,6 +391,12 @@ struct hk_dead_clear_plane {
    /* Cleared in VK_IMAGE_LAYOUT_GENERAL rather than an attachment-only layout.
     * Tracked across intervening barriers/streams via sync_events[]. */
    bool general_layout;
+   /* Retained across an intervening compute UPDATE_AFTER_BIND dispatch while
+    * in a storage-hiding read-only layout (e.g. SHADER_READ_ONLY_OPTIMAL).
+    * Submit-time selection cancels on any hard exposure (storage/transfer/
+    * present/UNDEFINED/QFOT/host) and requires every intervening CDM and VDM
+    * to be provably disjoint from att_bloom via resolved UAB blooms. */
+   bool uab_layout_hidden;
    /* True if the image may legally be bound to a storage image descriptor. */
    bool storage_capable;
    bool alias_gen_valid;
@@ -431,6 +466,7 @@ struct hk_cclear_state {
    uint8_t att_only_expose_count;
    uint8_t att_only_expose_watermark;
    struct hk_cclear_range att_only_expose_ranges[HK_CCLEAR_ATT_ONLY_EXPOSE_RANGES];
+   uint8_t att_only_expose_flags[HK_CCLEAR_ATT_ONLY_EXPOSE_RANGES];
 
    /* Per-CB 8-stage execution dependency map (exec_map[s] = stages reachable
     * from stage s via barriers in this CB), cached shader_reach_mask (stages

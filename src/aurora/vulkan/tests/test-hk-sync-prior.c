@@ -134,10 +134,8 @@ test_submit_stream_count(void)
      !hk_sync_submit_stream_count_fits(wrapped_64));
 }
 
-/* On an exact-prior queue, a tile hazard against a possibly still running
- * earlier submission names everything before the submission by its starting
- * ordinal, in both halves of a render, and no relative barrier: a relative
- * zero would name everything before a later ioctl of a split submission. */
+/* Both halves of the render must name this exact earlier ordinal. A
+ * relative zero would also include unrelated work in a split submission. */
 static bool
 waits_on_history(const struct hk_cs *cs, unsigned sq, uint64_t start)
 {
@@ -2727,6 +2725,7 @@ test_g17p_tiling_order(void)
    /* Staging for the tiling render prefix alone. */
    const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
    const uint64_t retired = DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   const uint64_t ordered_pr = DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    T("a narrower tiling render prefix is staged when ta does not wait prev",
      hk_drm_g17p_stage_render_prefix(v2, false, true, 41, 40));
    T("an unsplit or equal tiling render prefix is not staged",
@@ -2736,6 +2735,13 @@ test_g17p_tiling_order(void)
      !hk_drm_g17p_stage_render_prefix(0, false, true, 41, 40));
    T("no staged render where only fragment barriers let tiling overlap",
      !hk_drm_g17p_stage_render_prefix(v2 | retired, false, true, 41, 40));
+   T("Classic ordered partial renders stages partial VDM prefix despite retired stamps",
+     hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, true, 41, 40));
+   T("Classic ordered partial renders still respects ta_waits_previous",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, true, true, 41, 40));
+   T("Classic ordered partial renders does not stage unsplit or equal prefix",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, false, 41, 40) &&
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, true, 41, 41));
    T("no staged render when ta_waits_previous holds on HAL200",
      !hk_drm_g17p_stage_render_prefix(v2, true, true, 41, 40));
 
@@ -18411,9 +18417,8 @@ test_split_plane_tile_hazard(void)
       hk_sync_end_rendering(s3, false);
       q2->drm.timeline_value = 3;
       T("cross-submit depth load resolves", submit(q2, s3));
-      T("cross-submit depth load waits on prior depth write",
-        rs3->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
-        rs3->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+      T("cross-submit depth load waits on depth write, skips intervening stencil",
+        waits_on_history(rs3, HK_SYNC_VDM, 1));
    }
 }
 
@@ -21993,7 +21998,7 @@ test_agx2_aurora_v2_overlap(void)
         r1->sync.resolved.ta_split);
    }
 
-   /* Non-HAL300 staged tiling prefix helper allows AGX2 drm/aurora to emit
+   /* Non-HAL300 staged tiling prefix helper allows AGX2/AGX3 drm/aurora to emit
     * g17p_staged when vertex < whole and !ta_waits_prev. */
    struct hk_drm_tiling_prefix_state st = {0};
    uint64_t ta_cover = 0, ta_cover_at = 0, ta_waited = 0;
@@ -22008,6 +22013,89 @@ test_agx2_aurora_v2_overlap(void)
       &st, &ta_cover, &ta_cover_at, &ta_waited);
    T("non-HAL300 staged tiling prefix upgrades partial TA split to g17p_staged",
      st.g17p_staged && ta_cover == 1 && ta_cover_at == 3);
+
+   /* Classic 27.2 (G15/G16) sets RETIRED_RENDER_STAMPS alongside
+    * ORDERED_PARTIAL_RENDERS: partial VDM TA prefix (ta=v1, bar=v2, no CDM
+    * split) must upgrade to g17p_staged while preserving FRAGMENT_BARRIERS
+    * promotion for covered/zero vertex prefixes and keeping legacy retired
+    * kernels without ORDERED_PARTIAL_RENDERS unstaged. */
+   const uint64_t classic_feats = feats |
+                                  DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS |
+                                  DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+   {
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 0, c_cover_at = 0, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 partial VDM TA prefix upgrades to g17p_staged",
+        cst.g17p_staged &&
+        !(cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        cst.ta_vdm_barrier == 1 && cst.ta_vdm_prior == 0 &&
+        c_cover == 1 && c_cover_at == 3);
+   }
+   {
+      /* Already-covered vertex prefix still promotes to FRAGMENT_BARRIERS. */
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 1, c_cover_at = 2, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 covered partial VDM TA prefix still takes FRAGMENT_BARRIERS",
+        !cst.g17p_staged &&
+        (cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) != 0);
+   }
+   {
+      /* keep_ta_render_prefix (vertex TPS) stays unstaged and raises cover to whole. */
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 0, c_cover_at = 0, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/true, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 keep_ta_render_prefix stays unstaged",
+        !cst.g17p_staged &&
+        !(cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        c_cover == 2 && c_cover_at == 3);
+   }
+   {
+      /* Legacy Classic / Tier 3 (RETIRED_RENDER_STAMPS without
+       * ORDERED_PARTIAL_RENDERS) stays unstaged and raises cover to whole. */
+      const uint64_t legacy_retired =
+         feats | DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+      struct hk_drm_tiling_prefix_state lst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t l_cover = 0, l_cover_at = 0, l_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         legacy_retired, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/false,
+         /*load_hazard_frag=*/false, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &lst, &l_cover, &l_cover_at, &l_waited);
+      T("retired render stamps without ordered partial renders stays unstaged",
+        !lst.g17p_staged &&
+        !(lst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        l_cover == 2 && l_cover_at == 3);
+   }
 }
 
 static void
@@ -24617,12 +24705,13 @@ main(void)
       /* 11 live preserving footprints (<= 16 -> live_recent fast path). */
       tq->drm.timeline_value = 40;
       struct hk_cmd_buffer *live11 = new_cmd();
-      render_pass(live11, img_hit, 1, true);
+      const uint64_t live_base = tq->sync.submitted[HK_SYNC_VDM];
+      struct hk_cs *hit = render_pass(live11, img_hit, 1, true);
       for (unsigned i = 0; i < 10; ++i)
          render_pass(live11, (const void *)(uintptr_t)(0x50000 + i * 0x100), 1, true);
       T("recent-fast live11",
         hk_sync_resolve_submit(tq, &live11, 1, false, false, 39, NULL));
-      const uint64_t expected_ord = tq->sync.submitted[HK_SYNC_VDM];
+      const uint64_t expected_ord = live_base + hit->sync.resolved.index;
 
       /* Matching footprint at completed=39 hits live_recent fast path. */
       tq->drm.timeline_value = 41;
@@ -24630,8 +24719,10 @@ main(void)
       struct hk_cs *ph = render_pass(probe_hit, img_hit, 1, true);
       T("recent-fast probe hit",
         hk_sync_resolve_submit(tq, &probe_hit, 1, false, false, 39, NULL));
-      T("recent-fast detects live conflict",
-        ph->sync.resolved.prior[HK_SYNC_VDM] == expected_ord);
+      T("recent-fast waits on the matching producer, skips ten unrelated renders",
+        expected_ord == live_base + 1 &&
+        waits_on_history(ph, HK_SYNC_VDM, expected_ord));
+      const uint64_t probe_ord = tq->sync.submitted[HK_SYNC_VDM];
 
       /* Non-matching footprint at completed=39 sees no conflict. */
       tq->drm.timeline_value = 42;
@@ -24649,15 +24740,14 @@ main(void)
          render_pass(live20, (const void *)(uintptr_t)(0x60000 + i * 0x100), 1, true);
       T("recent-fast live20",
         hk_sync_resolve_submit(tq, &live20, 1, false, false, 39, NULL));
-      const uint64_t expected_ord2 = tq->sync.submitted[HK_SYNC_VDM];
 
       tq->drm.timeline_value = 44;
       struct hk_cmd_buffer *probe_spill = new_cmd();
       struct hk_cs *ps = render_pass(probe_spill, img_hit, 1, true);
       T("recent-fast spill probe",
         hk_sync_resolve_submit(tq, &probe_spill, 1, false, false, 39, NULL));
-      T("recent-fast spill detects conflict",
-        ps->sync.resolved.prior[HK_SYNC_VDM] == expected_ord2);
+      T("recent-fast spill selects the latest matching producer after hashing",
+        probe_ord > expected_ord && waits_on_history(ps, HK_SYNC_VDM, probe_ord));
 
       /* Non-monotonic timeline point falls back to full scan safely. */
       tq->drm.timeline_value = 41;

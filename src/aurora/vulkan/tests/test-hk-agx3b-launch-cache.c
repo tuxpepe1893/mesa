@@ -1121,6 +1121,87 @@ test_agx3_fs_speclm_and_att_desc_filter(void)
    assert(hk_m5_descriptor_set_may_read_atts(&set, atts_b, 1, shared_bit));
 }
 
+static void
+test_launch_cache_2way_collision_avoidance(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   f.cmd.used_gfx = true;
+   f.cmd.g17p_gfx_caches_used = true;
+
+   /* Find 3 distinct FS (linked, hw_vs) pairs hashing to the exact same slot0. */
+   const struct hk_linked_shader *shared_fs =
+      (const struct hk_linked_shader *)(uintptr_t)0x7f1234001000ULL;
+   const struct hk_shader *vs_a =
+      (const struct hk_shader *)(uintptr_t)0x7f5500000000ULL;
+   const unsigned slot0 = hk_ioto_launch_slot_index(shared_fs, vs_a);
+   const unsigned slot1 = slot0 ^ 1u;
+
+   const struct hk_shader *vs_b = NULL;
+   const struct hk_shader *vs_c = NULL;
+   for (uintptr_t i = 1; i < 8192 && !vs_c; ++i) {
+      const struct hk_shader *cand =
+         (const struct hk_shader *)(uintptr_t)(0x7f5500000000ULL + i * 64ULL);
+      if (hk_ioto_launch_slot_index(shared_fs, cand) == slot0) {
+         if (!vs_b)
+            vs_b = cand;
+         else
+            vs_c = cand;
+      }
+   }
+   assert(vs_b != NULL && vs_c != NULL);
+
+   /* 1st colliding pair picks slot0 (preserving single-shader slot0 compat). */
+   const unsigned rec_a =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_a);
+   assert(rec_a == slot0);
+   gfx->g17p_launch[1][rec_a].linked = shared_fs;
+   gfx->g17p_launch[1][rec_a].hw_vs = vs_a;
+   gfx->g17p_launch[1][rec_a].root_bypass_ok = true;
+   hk_ioto_launch_slot_set_valid(gfx, 1, rec_a, true);
+
+   /* 2nd colliding pair with identical slot0 picks buddy slot1 without evicting A. */
+   const unsigned rec_b =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_b);
+   assert(rec_b == slot1);
+   gfx->g17p_launch[1][rec_b].linked = shared_fs;
+   gfx->g17p_launch[1][rec_b].hw_vs = vs_b;
+   gfx->g17p_launch[1][rec_b].root_bypass_ok = true;
+   hk_ioto_launch_slot_set_valid(gfx, 1, rec_b, true);
+
+   /* Both A and B stay simultaneously valid and discoverable. */
+   assert(hk_ioto_launch_find_slot(gfx, 1, shared_fs, vs_a) == slot0);
+   assert(hk_ioto_launch_find_slot(gfx, 1, shared_fs, vs_b) == slot1);
+   assert(hk_agx3_fs_root_bypass_ok(gfx, shared_fs, vs_a));
+   assert(hk_agx3_fs_root_bypass_ok(gfx, shared_fs, vs_b));
+
+   /* Re-recording B updates slot1 in place without disturbing A. */
+   assert(hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_b) == slot1);
+   assert(hk_ioto_launch_find_slot(gfx, 1, shared_fs, vs_a) == slot0);
+
+   /* 3rd colliding pair alternates victim between slot0 and slot1 via victim mask. */
+   const unsigned rec_c1 =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_c);
+   const unsigned rec_c2 =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_c);
+   assert((rec_c1 == slot0 && rec_c2 == slot1) ||
+          (rec_c1 == slot1 && rec_c2 == slot0));
+   assert(gfx->g17p_launch_victim_mask[1] == 0);
+
+   /* Leave a victim bit set and verify CB reset clears both masks. */
+   (void)hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_c);
+   assert(gfx->g17p_launch_victim_mask[1] != 0);
+   hk_reset_cmd_buffer_quiesced(&f.cmd, 0, false);
+   assert(gfx->g17p_launch_valid_mask[0] == 0);
+   assert(gfx->g17p_launch_valid_mask[1] == 0);
+   assert(gfx->g17p_launch_victim_mask[0] == 0);
+   assert(gfx->g17p_launch_victim_mask[1] == 0);
+
+   fixture_fini(&f);
+   printf("PASS test_launch_cache_2way_collision_avoidance\n");
+}
+
 int
 main(void)
 {
@@ -1130,5 +1211,6 @@ main(void)
    test_xfer_draw_early_exit();
    test_g17p_fast_direct_dispatch();
    test_agx3_fs_speclm_and_att_desc_filter();
+   test_launch_cache_2way_collision_avoidance();
    return 0;
 }

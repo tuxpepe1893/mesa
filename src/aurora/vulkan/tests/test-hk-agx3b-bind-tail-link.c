@@ -182,6 +182,7 @@ fixture_init(struct bind_tail_fixture *f, size_t stream_size,
 static void
 fixture_fini(struct bind_tail_fixture *f)
 {
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cs.scissor);
    util_dynarray_fini(&f->cs.depth_bias);
    free(f->dummy_vs);
@@ -791,6 +792,312 @@ test_emit_native_bind_tail_dyn_gen_match(void)
    fixture_fini(&f);
 }
 
+static void
+test_g17p_bind_tail_cache_multi_pso_and_invalidation(void)
+{
+   struct bind_tail_fixture f;
+   fixture_init(&f, 4096, 0);
+   f.dev.dev.shader_base = UINT64_C(0x100000000);
+   f.dev.dev.params.num_clusters_total = 1;
+   f.cmd.uploader.vdm.map = f.main_mem;
+   f.cmd.uploader.vdm.base = UINT64_C(0x00800000);
+   f.cmd.uploader.vdm.vdm_alias = AGX_G17P_VDM_ALIAS_BASE + 0x1000;
+   f.cmd.uploader.vdm.capacity = 256 * 1024;
+   f.cmd.uploader.vdm.offset = 0;
+
+   uint8_t *ioto_mem = calloc(1, 64 * 1024);
+   CHECK(ioto_mem != NULL);
+   struct agx_va arena_va = {.addr = f.dev.dev.shader_base + 0x20000,
+                             .size_B = 64 * 1024};
+   struct agx_bo arena_bo = {
+      .dev = &f.dev.dev, .va = &arena_va, .size = 64 * 1024, .refcnt = 1};
+   struct agx_va shader_va = {.addr = f.dev.dev.shader_base + 0x40000,
+                              .size_B = 4096};
+   struct agx_bo shader_bo = {
+      .dev = &f.dev.dev, .va = &shader_va, .size = 4096, .refcnt = 1};
+   f.cmd.ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo,
+      .map = ioto_mem,
+      .base = arena_va.addr,
+      .capacity = 64 * 1024,
+   };
+
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f.cmd.vk.dynamic_graphics_state;
+   gfx->g17p_bind_tail.valid = false;
+   gfx->g17p_bind_tail_memo.valid = false;
+   f.cs.g17p_bind_tail.valid = false;
+
+   struct hk_api_shader *vs_a =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   struct hk_api_shader *fs_a =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   struct hk_api_shader *vs_b =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   struct hk_api_shader *fs_b =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   CHECK(vs_a && fs_a && vs_b && fs_b);
+
+   struct hk_linked_shader linked_fs_a = {0};
+   struct hk_linked_shader linked_fs_b = {0};
+   struct hk_api_shader *vss[2] = {vs_a, vs_b};
+   struct hk_api_shader *fss[2] = {fs_a, fs_b};
+   struct hk_linked_shader *lfs[2] = {&linked_fs_a, &linked_fs_b};
+   for (unsigned i = 0; i < 2; ++i) {
+      vss[i]->vk.stage = MESA_SHADER_VERTEX;
+      vss[i]->variants[HK_VS_VARIANT_HW].compiled = true;
+      vss[i]->variants[HK_VS_VARIANT_HW].info.stage = MESA_SHADER_VERTEX;
+      vss[i]->variants[HK_VS_VARIANT_HW].b.info.stage = MESA_SHADER_VERTEX;
+      vss[i]->variants[HK_VS_VARIANT_HW].info.uvs.size = 4 + i * 4;
+
+      fss[i]->vk.stage = MESA_SHADER_FRAGMENT;
+      fss[i]->variants[0].compiled = true;
+      fss[i]->variants[0].info.stage = MESA_SHADER_FRAGMENT;
+      fss[i]->variants[0].b.info.stage = MESA_SHADER_FRAGMENT;
+      fss[i]->variants[0].b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+      fss[i]->variants[0].b.info.agx3_uniform_halfs_valid = true;
+
+      lfs[i]->b.bo = &shader_bo;
+      lfs[i]->b.entry_offset = 0x80 + i * 0x100;
+      lfs[i]->b.size = 256;
+      lfs[i]->b.nr_gprs = 16;
+      lfs[i]->b.g17p_compiler_d_valid = true;
+      lfs[i]->b.g17p_compiler_d = 16;
+   }
+
+   gfx->render.cr.width = 128;
+   gfx->render.cr.height = 128;
+   gfx->render.area = (VkRect2D){.extent = {128, 128}};
+   gfx->render.layer_count = 1;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){
+      .x = 0.0f,
+      .y = 0.0f,
+      .width = 128.0f,
+      .height = 128.0f,
+      .minDepth = 0.0f,
+      .maxDepth = 1.0f,
+   };
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){.extent = {128, 128}};
+   dyn->rs.line.width = 1.0f;
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   dyn->rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   dyn->ms.rasterization_samples = 1;
+
+   uint8_t tail_a1[128], tail_a2[128], tail_b1[128], tail_b2[128], tail_b3[128];
+   uint8_t *out;
+   bool tail_emitted = false;
+
+   /* 1. PSO A build: allocates VDM state and populates g17p_bind_tail_cache. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_a;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_a;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_a;
+   out = tail_a1;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted && out - tail_a1 == AGX_VDM_HAL200_BIND_TAIL_LENGTH);
+   const uint32_t vdm_after_a1 = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_a1 > 0 && gfx->g17p_bind_tail_cache_gen != 0);
+
+   /* 2. Switch to PSO B: misses cache, builds and caches PSO B. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_b;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_b;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_b;
+   out = tail_b1;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted && out - tail_b1 == AGX_VDM_HAL200_BIND_TAIL_LENGTH);
+   const uint32_t vdm_after_b1 = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_b1 > vdm_after_a1);
+
+   /* 3. Switch back to PSO A: Case A EXACT HIT in g17p_bind_tail_cache ->
+    * ZERO VDM pool allocation and byte-for-byte identical tail bytes! */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_a;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_a;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_a;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted && out - tail_a2 == AGX_VDM_HAL200_BIND_TAIL_LENGTH);
+   CHECK(f.cmd.uploader.vdm.offset == vdm_after_b1);
+   CHECK(memcmp(tail_a1, tail_a2, AGX_VDM_HAL200_BIND_TAIL_LENGTH) == 0);
+
+   /* 4. Switch to PSO B with changed cull_mode: Case B STRUCTURAL HIT clones
+    * and patches only the cull record and re-inserts the new variant. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_b;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_b;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_b;
+   dyn->rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+   dyn->generation++;
+   out = tail_b2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted && out - tail_b2 == AGX_VDM_HAL200_BIND_TAIL_LENGTH);
+   const uint32_t vdm_after_b2 = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_b2 > vdm_after_b1);
+   CHECK(gfx->g17p_bind_tail_dyn.cull_mode == VK_CULL_MODE_FRONT_BIT);
+
+   /* Revisiting PSO A (back to BACK_BIT) and then PSO B (FRONT_BIT) both hit
+    * Case A exact with zero extra VDM pool growth! */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_a;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_a;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_a;
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   dyn->generation++;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(f.cmd.uploader.vdm.offset == vdm_after_b2);
+   CHECK(memcmp(tail_a1, tail_a2, AGX_VDM_HAL200_BIND_TAIL_LENGTH) == 0);
+
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_b;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_b;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_b;
+   dyn->rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+   dyn->generation++;
+   out = tail_b3;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(f.cmd.uploader.vdm.offset == vdm_after_b2);
+   CHECK(memcmp(tail_b2, tail_b3, AGX_VDM_HAL200_BIND_TAIL_LENGTH) == 0);
+
+   /* 5. Negative: viewport change MUST miss cache and rebuild fresh VDM state. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_a;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_a;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_a;
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   dyn->vp.viewports[0].width = 64.0f;
+   dyn->generation++;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   const uint32_t vdm_after_vp = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_vp > vdm_after_b2);
+
+   /* 6. Negative: conservative rasterization change MUST miss cache. */
+   dyn->vp.viewports[0].width = 128.0f;
+   dyn->rs.conservative_mode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+   dyn->generation++;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   const uint32_t vdm_after_cr = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_cr > vdm_after_vp);
+   dyn->rs.conservative_mode = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+   dyn->generation++;
+
+   /* 6b. Disabled stencil test with changed stencil reference: must NOT alias
+    * the old stencil_ref entry (which would break prepared->stencil_ref parity
+    * with hk_g17p_pack_stencil_ref(dyn) on a subsequent incremental draw).
+    * First draw with reference=0x42 takes Case B (clones & patches), follow-up
+    * allow_incremental=true draw with unchanged dyn->generation succeeds with
+    * zero spurious PRIMARY_FACE emit, and revisiting reference=0x42 hits Case A
+    * exact with zero VDM allocation. */
+   dyn->ds.stencil.test_enable = false;
+   dyn->ds.stencil.front.reference = 0x42;
+   dyn->generation++;
+   gfx->g17p_bind_tail.valid = false;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   const uint32_t vdm_after_sref = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_sref > vdm_after_cr);
+   CHECK(gfx->g17p_bind_tail.stencil_ref == hk_g17p_pack_stencil_ref(dyn));
+   CHECK(f.cs.g17p_bind_tail.stencil_ref == gfx->g17p_bind_tail.stencil_ref);
+
+   /* Follow-up incremental draw while reference == 0x42 and dyn->generation is
+    * unchanged (force prepared_matched == false via descriptor_generation):
+    * must hit the dyn_gen_match assert cleanly with 0 PPP bytes emitted. */
+   gfx->descriptors.generation++;
+   out = tail_a2;
+   tail_emitted = true;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, true,
+                                       &tail_emitted));
+   CHECK(!tail_emitted && out == tail_a2);
+   CHECK(f.cmd.uploader.vdm.offset == vdm_after_sref);
+
+   /* Revisit reference == 0x42 after forcing prepared miss: hits Case A exact
+    * with 0 VDM bytes allocated. */
+   gfx->g17p_bind_tail.valid = false;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(f.cmd.uploader.vdm.offset == vdm_after_sref);
+   dyn->ds.stencil.front.reference = 0;
+   dyn->generation++;
+
+   /* 6c. Negative (pass-merged unmasked depth_att.vk_format): with
+    * active_depth == false (depth_att.iview == NULL or inactive) and
+    * depth_bias enabled, changing raw render.depth_att.vk_format MUST miss
+    * g17p_bind_tail_cache and rebuild with updated depth_bias_raw. */
+   dyn->rs.depth_bias.enable = true;
+   dyn->rs.depth_bias.constant_factor = 2.0f;
+   dyn->rs.depth_bias.slope_factor = 1.0f;
+   dyn->generation++;
+   gfx->render.depth_att.iview = NULL;
+   gfx->render.depth_att.vk_format = VK_FORMAT_D16_UNORM;
+   gfx->g17p_bind_tail.valid = false;
+   gfx->g17p_bind_tail_memo.valid = false;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   const uint32_t vdm_after_db16 = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_db16 > vdm_after_sref);
+   uint8_t dbias_d16[AGX_DEPTH_BIAS_LENGTH];
+   memcpy(dbias_d16, gfx->g17p_bind_tail.depth_bias[0], sizeof(dbias_d16));
+
+   gfx->render.depth_att.vk_format = VK_FORMAT_D32_SFLOAT;
+   gfx->g17p_bind_tail.valid = false;
+   gfx->g17p_bind_tail_memo.valid = false;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   const uint32_t vdm_after_db32 = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_db32 > vdm_after_db16);
+   CHECK(memcmp(dbias_d16, gfx->g17p_bind_tail.depth_bias[0],
+                sizeof(dbias_d16)) != 0);
+   dyn->rs.depth_bias.enable = false;
+   gfx->render.depth_att.vk_format = VK_FORMAT_UNDEFINED;
+   dyn->generation++;
+
+   /* 7. Negative: O(1) hk_gfx_invalidate_bind_tail_cache() drops all cached
+    * entries so revisiting PSO A rebuilds cleanly. */
+   const uint32_t gen_before = gfx->g17p_bind_tail_cache_gen;
+   hk_gfx_invalidate_bind_tail_cache(gfx);
+   CHECK(gfx->g17p_bind_tail_cache_gen != gen_before);
+   gfx->g17p_bind_tail.valid = false;
+   gfx->g17p_bind_tail_memo.valid = false;
+   f.cs.g17p_bind_tail.valid = false;
+   out = tail_a2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(f.cmd.uploader.vdm.offset > vdm_after_db32);
+
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked_fs_a);
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked_fs_b);
+   free(vs_a);
+   free(fs_a);
+   free(vs_b);
+   free(fs_b);
+   free(ioto_mem);
+   fixture_fini(&f);
+   printf("PASS test_g17p_bind_tail_cache_multi_pso_and_invalidation\n");
+}
+
 int
 main(void)
 {
@@ -804,5 +1111,6 @@ main(void)
    test_fs_ppp_inline_patch_and_header_parity();
    test_ppp_record_cache_single_hash_slot();
    test_emit_native_bind_tail_dyn_gen_match();
+   test_g17p_bind_tail_cache_multi_pso_and_invalidation();
    return 0;
 }

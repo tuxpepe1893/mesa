@@ -47,14 +47,20 @@ agx3_alu_fminmax32_gpu1(uint16_t dest, uint16_t src0, uint16_t src2,
                        uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
 bool
-agx3_alu_bitrev_m5(uint16_t dest, uint16_t src, bool src_half,
-                   enum agx3_alu_hint hint, bool dest_cache, uint16_t wait_mask,
-                   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+agx3_alu_bitrev(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
+                bool src_half, enum agx3_alu_hint hint, bool dest_cache,
+                uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                uint8_t *len)
 {
-   if (!out || !len || dest >= 256 || src >= 256 || (dest & 1) ||
-       (!src_half && (src & 1)) || hint > AGX3_ALU_HINT_CACHE ||
-       wait_mask > 255)
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !out || !len || dest >= 256 ||
+       src >= 256 || (dest & 1) || (!src_half && (src & 1)) ||
+       (src_half && !m5) || hint > AGX3_ALU_HINT_CACHE ||
+       (wait_mask & ~(m5 ? 0xffu : 0x3fu)))
       return false;
+
+   /* AGX3B's eight-byte form has the operand, hint and wait fields of its
+    * popcount (cbs), and like it no form constants f29 and f30. */
    const struct agx3_field_kv base[] = {
       {9, 2}, {10, 2}, {23, 2}, {24, src_half ? 1 : 2}, {29, 3}, {30, 143},
    };
@@ -69,8 +75,8 @@ agx3_alu_bitrev_m5(uint16_t dest, uint16_t src, bool src_half,
    for (unsigned i = 0; i < 8; ++i)
       if (wait_mask & (1u << i))
          fields[n++] = (struct agx3_field_kv){31 + i, 1};
-   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_rev, 0, base, 6, fields,
-                            n, out, len);
+   return agx3_bind_compose(enc, AGX3_MN_rev, 0, base, m5 ? 6 : 4, fields, n,
+                            out, len);
 }
 
 bool

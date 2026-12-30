@@ -1448,6 +1448,11 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
          continue;
 
+      /* AGX3's bit reverse only reads a register. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_BITREV)
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd

@@ -111,6 +111,8 @@ __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
 static struct agx_bo *live_bos[MAX_BOS];
 static int backing_fd[MAX_BOS];
 static uint64_t pinned;
+static unsigned bo_mmap_calls;
+static unsigned bo_munmap_calls;
 static bool bo_mmap_fails;
 /* Oversize factor applied to the next bo_alloc, modelling a cached BO that
  * is larger than the VkDeviceMemory it backs. */
@@ -184,6 +186,7 @@ mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
       return;
    }
    bo->_map = p;
+   bo_mmap_calls++;
 }
 
 static void
@@ -194,6 +197,7 @@ mock_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
       munmap(bo->_map, bo->_map_size ?: bo->size);
       bo->_map = NULL;
       bo->_map_size = 0;
+      bo_munmap_calls++;
    }
 }
 
@@ -472,6 +476,119 @@ free_while_mapped(struct hk_device *dev)
    /* Reaching here unharmed is the test. */
 }
 
+/* 6. Private non-placed mappings up to 32 MiB stay cached on the BO across
+ *    vkUnmapMemory so repeated map/unmap cycles hit agx_bo_map()'s lockless
+ *    fast path without munmap/mmap churn, while larger allocations (> 32 MiB)
+ *    and reserve/placed unmaps still release VA space immediately. */
+static void
+private_unmap_caches_small_and_unmaps_large(struct hk_device *dev)
+{
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* Small private BO (1 MiB): 8 map/unmap cycles perform only 1 mmap and 0
+    * munmaps, reuse the exact same CPU VA, preserve data, and unmap cleanly on
+    * BO-cache eviction. */
+   VkDeviceMemory m_small = alloc_mem(dev, 1 * MIB);
+   const unsigned mmaps0 = bo_mmap_calls;
+   const unsigned munmaps0 = bo_munmap_calls;
+   void *first_ptr = NULL;
+   for (unsigned i = 0; i < 8; ++i) {
+      void *p = NULL;
+      map_mem(dev, m_small, 0, VK_WHOLE_SIZE, &p);
+      if (i == 0) {
+         first_ptr = p;
+         memset(p, 0x5c, 4096);
+      } else {
+         assert(p == first_ptr);
+         assert(((const uint8_t *)p)[0] == 0x5c);
+         assert(((const uint8_t *)p)[4095] == 0x5c);
+      }
+      unmap_mem(dev, m_small, 0);
+      assert(mem_obj(m_small)->map == NULL);
+      assert(mem_obj(m_small)->bo->_map == first_ptr);
+   }
+   assert(bo_mmap_calls == mmaps0 + 1);
+   assert(bo_munmap_calls == munmaps0);
+
+   /* A subsequent placed map on the same VkDeviceMemory releases any stale
+    * cached bo->_map before creating an owned placed mapping so no redundant
+    * VMA stays alive, and fallback !bo_mmap_independent still relocates cleanly. */
+   void *rsv = mmap(NULL, 1 * MIB, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1, 0);
+   assert(rsv != MAP_FAILED);
+   VkMemoryMapPlacedInfoEXT placed = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+      .pPlacedAddress = rsv,
+   };
+   VkMemoryMapInfoKHR placed_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+      .pNext = &placed,
+      .memory = m_small,
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+      .flags = VK_MEMORY_MAP_PLACED_BIT_EXT,
+   };
+   void *placed_p = NULL;
+   assert(hk_MapMemory2KHR(hk_device_to_handle(dev), &placed_info, &placed_p) ==
+          VK_SUCCESS);
+   assert(placed_p == rsv && mem_obj(m_small)->map_owned);
+   assert(mem_obj(m_small)->bo->_map == NULL);
+   assert(bo_munmap_calls == munmaps0 + 1);
+   assert(((const uint8_t *)placed_p)[0] == 0x5c);
+   unmap_mem(dev, m_small, VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
+
+   /* Re-establish cached bo->_map, then verify fallback !bo_mmap_independent
+    * placed map relocates the cached bo->_map and unmaps cleanly without
+    * leaking the placed VA. */
+   void *p_again = NULL;
+   map_mem(dev, m_small, 0, VK_WHOLE_SIZE, &p_again);
+   unmap_mem(dev, m_small, 0);
+   assert(mem_obj(m_small)->bo->_map == p_again);
+   dev->dev.ops.bo_mmap_independent = false;
+   placed_p = NULL;
+   assert(hk_MapMemory2KHR(hk_device_to_handle(dev), &placed_info, &placed_p) ==
+          VK_SUCCESS);
+   assert(placed_p == rsv && !mem_obj(m_small)->map_owned &&
+          mem_obj(m_small)->map_placed);
+   assert(((const uint8_t *)placed_p)[0] == 0x5c);
+   unmap_mem(dev, m_small, 0);
+   assert(mem_obj(m_small)->bo->_map == NULL);
+   dev->dev.ops.bo_mmap_independent = true;
+   munmap(rsv, 1 * MIB);
+
+   /* Reserve-unmap on a non-placed cached private mapping still clears bo->_map. */
+   void *p_res = NULL;
+   map_mem(dev, m_small, 0, VK_WHOLE_SIZE, &p_res);
+   unmap_mem(dev, m_small, VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
+   assert(mem_obj(m_small)->bo->_map == NULL);
+   munmap(p_res, 1 * MIB);
+
+   hk_FreeMemory(hk_device_to_handle(dev), m_small, NULL);
+
+   /* Large private BO (64 MiB > 32 MiB cap): unmaps immediately on
+    * vkUnmapMemory to avoid pinning large VA ranges. */
+   VkDeviceMemory m_large = alloc_mem(dev, 64 * MIB);
+   const unsigned large_munmaps0 = bo_munmap_calls;
+   void *p_large = NULL;
+   map_mem(dev, m_large, 0, VK_WHOLE_SIZE, &p_large);
+   assert(mem_obj(m_large)->bo->_map == p_large);
+   unmap_mem(dev, m_large, 0);
+   assert(mem_obj(m_large)->bo->_map == NULL);
+   assert(bo_munmap_calls == large_munmaps0 + 1);
+   hk_FreeMemory(hk_device_to_handle(dev), m_large, NULL);
+
+   /* Evicting a cached mapped small BO unmaps it cleanly in agx_bo_free(). */
+   VkDeviceMemory m_evict = alloc_mem(dev, 1 * MIB);
+   void *p_evict = NULL;
+   map_mem(dev, m_evict, 0, VK_WHOLE_SIZE, &p_evict);
+   unmap_mem(dev, m_evict, 0);
+   assert(mem_obj(m_evict)->bo->_map == p_evict);
+   const unsigned evict_munmaps0 = bo_munmap_calls;
+   hk_FreeMemory(hk_device_to_handle(dev), m_evict, NULL);
+   agx_bo_cache_evict_all(&dev->dev);
+   assert(bo_munmap_calls == evict_munmaps0 + 1);
+}
+
 int
 main(void)
 {
@@ -527,6 +644,7 @@ main(void)
    double_map_refused(dev);
    map_failure_returns_error(dev);
    free_while_mapped(dev);
+   private_unmap_caches_small_and_unmaps_large(dev);
    /* Unreferenced BOs may linger in the BO cache; evict before the leak
     * check. */
    agx_bo_cache_evict_all(&dev->dev);

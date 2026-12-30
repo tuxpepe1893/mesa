@@ -412,6 +412,29 @@ struct hk_fs2cs_pending {
    /* The subpass that ended, if it was one of a render pass object. */
    struct vk_render_pass *held_render_pass;
    uint32_t held_subpass_idx;
+   /* Inline barrier fast queue used while end_held is true before any general
+    * command or overflowing barrier forces vk.cmd_queue allocation/replay.
+    * Chronological order is always inline_barriers[0..inline_barrier_count-1]
+    * followed by vk.cmd_queue.cmds (when has_cmd_queue_cmds is true). */
+#define HK_FS2CS_INLINE_BARRIERS_MAX 4u
+#define HK_FS2CS_INLINE_MEM_MAX      4u
+#define HK_FS2CS_INLINE_BUF_MAX      2u
+#define HK_FS2CS_INLINE_IMG_MAX      4u
+   struct {
+      VkDependencyFlags dep_flags;
+      uint8_t mem_off, mem_cnt;
+      uint8_t buf_off, buf_cnt;
+      uint8_t img_off, img_cnt;
+   } inline_barriers[HK_FS2CS_INLINE_BARRIERS_MAX];
+   VkMemoryBarrier2 inline_mem[HK_FS2CS_INLINE_MEM_MAX];
+   VkBufferMemoryBarrier2 inline_buf[HK_FS2CS_INLINE_BUF_MAX];
+   VkImageMemoryBarrier2 inline_img[HK_FS2CS_INLINE_IMG_MAX];
+   uint8_t inline_barrier_count;
+   uint8_t inline_mem_count;
+   uint8_t inline_buf_count;
+   uint8_t inline_img_count;
+   uint8_t inline_rp_mask;
+   bool has_cmd_queue_cmds;
    /* The barriers in vk.cmd_queue, and which of them the runtime recorded for a
     * render pass object (vk_command_buffer::runtime_rp_barrier). */
    uint32_t held_barriers;
@@ -460,6 +483,30 @@ struct hk_fs2cs_pending {
    uint64_t dispatch_read_bloom;
    bool has_dispatch_read_bloom;
 };
+
+/* Reconstruct the idx-th inline held barrier into @dep. */
+static inline void
+hk_fs2cs_inline_barrier_dep(const struct hk_fs2cs_pending *p, unsigned idx,
+                            VkDependencyInfo *dep)
+{
+   assert(idx < p->inline_barrier_count);
+   const uint8_t mem_cnt = p->inline_barriers[idx].mem_cnt;
+   const uint8_t buf_cnt = p->inline_barriers[idx].buf_cnt;
+   const uint8_t img_cnt = p->inline_barriers[idx].img_cnt;
+   *dep = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = p->inline_barriers[idx].dep_flags,
+      .memoryBarrierCount = mem_cnt,
+      .pMemoryBarriers =
+         mem_cnt ? &p->inline_mem[p->inline_barriers[idx].mem_off] : NULL,
+      .bufferMemoryBarrierCount = buf_cnt,
+      .pBufferMemoryBarriers =
+         buf_cnt ? &p->inline_buf[p->inline_barriers[idx].buf_off] : NULL,
+      .imageMemoryBarrierCount = img_cnt,
+      .pImageMemoryBarriers =
+         img_cnt ? &p->inline_img[p->inline_barriers[idx].img_off] : NULL,
+   };
+}
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
 static inline bool

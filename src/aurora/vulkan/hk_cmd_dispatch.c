@@ -551,14 +551,21 @@ hk_g17p_loader_get_ex(struct hk_device *dev, void **head,
     * base per range if intra-group offsets ever fail to fit. */
    bool create_ind = force_independent;
    bool create_long_ldimm = false;
-   if (!create_ind) {
+   if (create_ind) {
+      /* First independent loader uses compact short_hi (< 2^39); widen to
+       * 8-byte long_ldimm only if a prior independent shape failed fits(). */
+      create_long_ldimm = shapes > 0;
+   } else {
       if (desc->base_groups) {
-         if (shapes > HK_G17P_LOADER_MAX_SHAPES)
+         if (shapes > HK_G17P_LOADER_MAX_SHAPES) {
             create_ind = true;
-         else if (shapes == HK_G17P_LOADER_MAX_SHAPES)
+            create_long_ldimm = shapes > HK_G17P_LOADER_MAX_SHAPES + 1;
+         } else if (shapes == HK_G17P_LOADER_MAX_SHAPES) {
             create_long_ldimm = true;
+         }
       } else if (shapes >= HK_G17P_LOADER_MAX_SHAPES) {
          create_ind = true;
+         create_long_ldimm = shapes > HK_G17P_LOADER_MAX_SHAPES;
       }
    }
    struct hk_g17p_loader *created =
@@ -1546,6 +1553,8 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * dispatch barrier elision, hk_tess_batch_stage()). */
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->rt_batch_end = NULL;
+         cs->rt_batch_count = 0;
          cs->alias_pin = cs->current;
          return;
       }
@@ -1556,6 +1565,8 @@ hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * if the trace is empty. Then the strong barrier before the link is the
     * last record. Patch it and the templates. */
    if (cs->current == cs->link_weak_end) {
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
       if (cs->current == cs->alias_pin) {
          if (flags & (HK_ALIAS_SITE_RO_SHADOW | HK_ALIAS_SITE_OPT_IMG)) {
             const uint32_t count = cs->link_template_count + 1;
@@ -8917,6 +8928,7 @@ hk_emit_fused_compute_dispatch_agx2(struct hk_device *dev, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
    cs->sync.cdm_write_img_bloom = UINT64_MAX;
+   cs->sync.cdm_access_uab_poisoned = true;
    if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
        s->b.info.uses_ray_traversal)
       cs->sync.reads_images = true;
@@ -9433,6 +9445,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->sync.cdm_pure_opt_img_poisoned = true;
    cs->sync.cdm_write_img_bloom = UINT64_MAX;
+   cs->sync.cdm_access_uab_poisoned = true;
    if (hk_agx2_shader_uses_images(s, linked) || s->info.writes_texel_buffers ||
        s->b.info.uses_ray_traversal)
       cs->sync.reads_images = true;
@@ -10751,14 +10764,21 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const bool saved_dc_bloom_valid =
       cmd->state.deferred_clear_compute_bloom_valid;
    const uint64_t saved_dc_bloom = cmd->state.deferred_clear_compute_bloom;
+   const bool saved_dc_uab_ok = cmd->state.deferred_clear_compute_bloom_uab_ok;
+   const uint64_t saved_dc_uab_base =
+      cmd->state.deferred_clear_compute_bloom_uab_base;
    if (app) {
       if (unlikely(cmd->state.deferred_clear_count) &&
           !cmd->state.deferred_clear_flushing && !cond_active) {
          cmd->state.deferred_clear_compute_bloom =
-            hk_deferred_clear_compute_dispatch_bloom(cmd, s);
+            hk_deferred_clear_compute_dispatch_bloom_deferred(
+               cmd, s, &cmd->state.deferred_clear_compute_bloom_uab_ok,
+               &cmd->state.deferred_clear_compute_bloom_uab_base);
          cmd->state.deferred_clear_compute_bloom_valid = true;
       } else {
          cmd->state.deferred_clear_compute_bloom_valid = false;
+         cmd->state.deferred_clear_compute_bloom_uab_ok = false;
+         cmd->state.deferred_clear_compute_bloom_uab_base = UINT64_MAX;
       }
    }
    if (!cmd->in_meta && hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled) {
@@ -10782,6 +10802,8 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    cmd->state.deferred_clear_compute_retain = saved_dc_retain;
    cmd->state.deferred_clear_compute_bloom_valid = saved_dc_bloom_valid;
    cmd->state.deferred_clear_compute_bloom = saved_dc_bloom;
+   cmd->state.deferred_clear_compute_bloom_uab_ok = saved_dc_uab_ok;
+   cmd->state.deferred_clear_compute_bloom_uab_base = saved_dc_uab_base;
    cmd->sync.indirect = indirect;
 }
 
@@ -11091,12 +11113,30 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          hk_agx3_shader_accesses_images_for_cdm(cmd, selected, NULL);
       if (accesses_imgs) {
          uint64_t ab = 0;
-         hk_cs_compute_image_blooms(cmd, selected, NULL,
-                                    selected->info.writes_images, true, &ab,
-                                    &wb);
+         bool uab_ok = false;
+         uint64_t uab_base = 0;
+         struct hk_sync_uab_set_list uab_sets = {0};
+         hk_cs_compute_image_blooms_uab(cmd, selected, NULL,
+                                        selected->info.writes_images, true, &ab,
+                                        &wb, &uab_ok, &uab_base, &uab_sets);
          cs->sync.cdm_img_access_bloom |= ab;
+         if (ab != UINT64_MAX) {
+            cs->sync.cdm_access_uab_base_bloom |= ab;
+            if (cs->sync.cdm_access_uab_base_bloom == UINT64_MAX)
+               cs->sync.cdm_access_uab_poisoned = true;
+         } else if (uab_ok && uab_sets.count > 0 && uab_base != UINT64_MAX) {
+            cs->sync.cdm_access_uab_base_bloom |= uab_base;
+            if (cs->sync.cdm_access_uab_base_bloom == UINT64_MAX ||
+                !hk_sync_uab_set_list_merge(&cs->sync.cdm_access_uab_img_sets,
+                                            &uab_sets))
+               cs->sync.cdm_access_uab_poisoned = true;
+         } else {
+            cs->sync.cdm_access_uab_poisoned = true;
+         }
       }
       cs->sync.cdm_img_access_cmds += cmds_added;
+   } else if (cmds_added > 0) {
+      cs->sync.cdm_access_uab_poisoned = true;
    }
    if (!cmd->in_meta && !cmd->m5_rt_capture && !invocation_stat &&
        !selected->b.info.uses_ray_traversal && !desc->root.cs.trace_rays_addr &&
@@ -12607,12 +12647,30 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          hk_agx3_shader_accesses_images_for_cdm(cmd, fast->s, NULL);
       if (accesses_imgs) {
          uint64_t ab = 0;
-         hk_cs_compute_image_blooms(cmd, fast->s, NULL,
-                                    fast->s->info.writes_images, true, &ab,
-                                    &wb);
+         bool uab_ok = false;
+         uint64_t uab_base = 0;
+         struct hk_sync_uab_set_list uab_sets = {0};
+         hk_cs_compute_image_blooms_uab(cmd, fast->s, NULL,
+                                        fast->s->info.writes_images, true, &ab,
+                                        &wb, &uab_ok, &uab_base, &uab_sets);
          cs->sync.cdm_img_access_bloom |= ab;
+         if (ab != UINT64_MAX) {
+            cs->sync.cdm_access_uab_base_bloom |= ab;
+            if (cs->sync.cdm_access_uab_base_bloom == UINT64_MAX)
+               cs->sync.cdm_access_uab_poisoned = true;
+         } else if (uab_ok && uab_sets.count > 0 && uab_base != UINT64_MAX) {
+            cs->sync.cdm_access_uab_base_bloom |= uab_base;
+            if (cs->sync.cdm_access_uab_base_bloom == UINT64_MAX ||
+                !hk_sync_uab_set_list_merge(&cs->sync.cdm_access_uab_img_sets,
+                                            &uab_sets))
+               cs->sync.cdm_access_uab_poisoned = true;
+         } else {
+            cs->sync.cdm_access_uab_poisoned = true;
+         }
       }
       cs->sync.cdm_img_access_cmds++;
+   } else {
+      cs->sync.cdm_access_uab_poisoned = true;
    }
    if (!cmd->m5_rt_capture && fast->writes_optimal_images_only &&
        fast->writes_img_dims != 0) {

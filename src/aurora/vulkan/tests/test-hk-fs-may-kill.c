@@ -7369,18 +7369,22 @@ check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
       unsigned samples;
       uint16_t mask;
       bool write_depth;
+      bool dynamic_mask;
    } cases[] = {
-      {1, 0, false},
-      {1, 0, true},
-      {2, 0, false},
-      {2, 0, true},
-      {2, 0x1, false},
-      {2, 0x1, true},
-      {4, 0, false},
-      {4, 0, true},
-      {4, 0xfff0, false}, /* Only bits outside the raster sample count. */
-      {4, 0x5, false},
-      {4, 0x5, true},
+      {1, 0, false, false},
+      {1, 0, true, false},
+      {2, 0, false, false},
+      {2, 0, true, false},
+      {2, 0x1, false, false},
+      {2, 0x1, true, false},
+      {2, 0x3, true, false},
+      {2, 0x1, true, true},
+      {4, 0, false, false},
+      {4, 0, true, false},
+      {4, 0xfff0, false, false}, /* Only bits outside the raster sample count. */
+      {4, 0x5, false, false},
+      {4, 0x5, true, false},
+      {4, 0xf, true, false},
    };
 
    for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
@@ -7450,6 +7454,8 @@ check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
          .sample_mask = cases[ci].mask,
       };
       struct vk_graphics_pipeline_state state = {.ms = &ms};
+      if (cases[ci].dynamic_mask)
+         BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK);
       struct vk_descriptor_set_layout *layouts[] = {&set->vk};
       struct vk_shader_compile_info info = {
          .stage = MESA_SHADER_FRAGMENT,
@@ -7465,6 +7471,25 @@ check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
 
       struct hk_shader *fs = hk_fs_variant(api, cases[ci].samples);
       CHECK(fs && fs->info.fs.writes_memory && !fs->b.info.early_fragment_tests);
+
+      /* Late-test multisampled memory writers without a static full mask must
+       * read draw.api_sample_mask into their helper-write guard; 1x and static
+       * full-mask shaders skip that root read. Check on write_depth cases
+       * where draw.no_epilog_discard is not read below draw.api_sample_mask. */
+      const unsigned all = BITFIELD_MASK(cases[ci].samples);
+      const unsigned mask = cases[ci].mask & all;
+      const bool empty = mask == 0;
+      const bool full = mask == all;
+      if (cases[ci].write_depth) {
+         const unsigned api_off =
+            hk_root_descriptor_offset(draw.api_sample_mask);
+         const bool reads_api_mask =
+            fs->info.agx3_root_spans.end_B[0] > api_off &&
+            fs->info.agx3_root_spans.start_B[0] <= api_off;
+         const bool expect_api_mask =
+            cases[ci].samples > 1 && (cases[ci].dynamic_mask || !full);
+         CHECK(reads_api_mask == expect_api_mask);
+      }
 
       const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
       const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
@@ -7490,9 +7515,7 @@ check_late_writes_memory_defers_api_sample_mask(enum agx_chip chip)
 
       struct hk_fast_link_key_fs key;
       CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
-      const unsigned mask = cases[ci].mask & BITFIELD_MASK(cases[ci].samples);
-      const bool empty = mask == 0;
-      CHECK(key.epilog.defer_api_sample_mask == !empty);
+      CHECK(key.epilog.defer_api_sample_mask == (!empty && !full));
       CHECK(key.epilog.api_sample_mask == mask);
       CHECK(key.prolog.api_sample_mask == (empty ? 0 : 0xff));
       CHECK(!key.prolog.run_zs_tests);

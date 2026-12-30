@@ -1231,6 +1231,23 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
       (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE));
    if (prefer_owned && mem->bo->dev->ops.bo_mmap_independent &&
        !(mem->bo->flags & AGX_BO_HOST_PTR)) {
+      /* Release any cached non-placed private mapping on bo->_map before
+       * creating an independent placed mapping so the BO does not hold a
+       * redundant VMA alive. */
+      if (fixed_addr != NULL &&
+          !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) &&
+          p_atomic_read(&mem->bo->_map) != NULL) {
+         simple_mtx_lock(&mem->bo->dev->bo_mmap_lock);
+         if (mem->bo->_map) {
+            if (mem->bo->dev->ops.bo_munmap)
+               mem->bo->dev->ops.bo_munmap(mem->bo->dev, mem->bo);
+            else
+               munmap(mem->bo->_map, agx_bo_map_size(mem->bo));
+            p_atomic_set(&mem->bo->_map, NULL);
+            mem->bo->_map_size = 0;
+         }
+         simple_mtx_unlock(&mem->bo->dev->bo_mmap_lock);
+      }
       mem->map = agx_bo_map_owned(mem->bo, fixed_addr, mem->vk.size,
                                   &mem->map_size);
       mem->map_owned = mem->map != NULL;
@@ -1254,6 +1271,14 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 
    return VK_SUCCESS;
 }
+
+/* Keep private, non-placed CPU mappings cached on the BO across
+ * vkUnmapMemory up to this size so repeated map/unmap cycles on staging and
+ * upload buffers hit agx_bo_map()'s lockless fast path without munmap/mmap
+ * syscalls, page-table teardowns, or refaults. Larger allocations still unmap
+ * immediately to release process VA space, and agx_bo_free() always unmaps
+ * cached BOs on destruction or BO-cache eviction. */
+#define HK_BO_KEEP_MAP_MAX_SIZE (32u * 1024u * 1024u)
 
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_UnmapMemory2KHR(VkDevice device,
@@ -1300,22 +1325,35 @@ hk_UnmapMemory2KHR(VkDevice device,
        * PROT_NONE'ing the difference lands on address space the application
        * reserved for itself -- the guard pages dEQP-VK.memory.map_placed.*
        * fills and reads back. */
+      simple_mtx_lock(&mem->bo->dev->bo_mmap_lock);
       if (mem->bo->_map) {
          void *err = mmap(mem->bo->_map, agx_bo_map_size(mem->bo), PROT_NONE,
                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
          if (err == MAP_FAILED) {
+            simple_mtx_unlock(&mem->bo->dev->bo_mmap_lock);
             return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
                              "Failed to map over original mapping");
          }
-         mem->bo->_map = NULL;
+         p_atomic_set(&mem->bo->_map, NULL);
          mem->bo->_map_size = 0;
       }
+      simple_mtx_unlock(&mem->bo->dev->bo_mmap_lock);
    } else {
-      if (mem->bo->_map) {
-         munmap(mem->bo->_map, agx_bo_map_size(mem->bo));
-         mem->bo->_map = NULL;
+      const bool may_keep_cached_map =
+         !mem->map_placed &&
+         !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) &&
+         mem->bo->size <= HK_BO_KEEP_MAP_MAX_SIZE;
+      simple_mtx_lock(&mem->bo->dev->bo_mmap_lock);
+      if (mem->bo->_map &&
+          !(may_keep_cached_map && agx_bo_map_size(mem->bo) == mem->bo->size)) {
+         if (mem->bo->dev->ops.bo_munmap)
+            mem->bo->dev->ops.bo_munmap(mem->bo->dev, mem->bo);
+         else
+            munmap(mem->bo->_map, agx_bo_map_size(mem->bo));
+         p_atomic_set(&mem->bo->_map, NULL);
          mem->bo->_map_size = 0;
       }
+      simple_mtx_unlock(&mem->bo->dev->bo_mmap_lock);
    }
 
    mem->map = NULL;

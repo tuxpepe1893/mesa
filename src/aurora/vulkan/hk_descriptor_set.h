@@ -207,6 +207,17 @@ struct hk_descriptor_set {
     * copy into this set, so command-buffer root retention detects in-place
     * descriptor updates. */
    uint32_t update_seq;
+   /* Unique non-zero allocation ID assigned on allocation/recycle and cleared
+    * to 0 on destroy or UAB pool reset so submit-time UAB bloom resolution
+    * rejects recycled or invalidated sets. */
+   uint64_t alloc_id;
+   /* Monotonic compute-visible image bloom and seqlock-style writer/generation
+    * counters for UPDATE_AFTER_BIND descriptor sets, read at submit time with
+    * SEQ_CST bracketing to prove disjointness from kept clear-only VDMs. */
+   uint64_t uab_cs_img_bloom;
+   uint64_t uab_cs_img_gen;
+   uint32_t uab_cs_img_writers;
+   bool uab_cs_img_unsafe;
 
    /* Exact-image bloom filters for vertex-visible and graphics-visible image
     * descriptors written into this set (monotonic OR of

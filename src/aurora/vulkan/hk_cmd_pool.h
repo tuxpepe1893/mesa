@@ -351,9 +351,14 @@ struct hk_cmd_pool {
    /** Spans likewise, split by size bucket for O(1) reuse without locking. */
    struct list_head free_spans[HK_CMD_BO_TYPE_COUNT][HK_CMD_SPAN_BUCKET_COUNT];
    uint32_t num_free_spans[HK_CMD_BO_TYPE_COUNT][HK_CMD_SPAN_BUCKET_COUNT];
-   /** Recyclable Ioto arena spans (HK_CMD_SLAB_IOTO, HK_CMD_SPAN_SIZE). */
+   /** Recyclable Ioto arena spans (HK_CMD_SLAB_IOTO), bucketed by size for
+    * O(1) reuse (16 KiB small, 64 KiB stream, 128 KiB chunk). */
    struct list_head free_ioto_spans;
    uint32_t num_free_ioto_spans;
+   struct list_head free_ioto_stream_spans;
+   uint32_t num_free_ioto_stream_spans;
+   struct list_head free_ioto_chunk_spans;
+   uint32_t num_free_ioto_chunk_spans;
    /** Recyclable VDM spans (HK_CMD_SLAB_VDM, HK_G17P_VDM_UPLOAD_CHUNK_SIZE). */
    struct list_head free_vdm_spans;
    uint32_t num_free_vdm_spans;
