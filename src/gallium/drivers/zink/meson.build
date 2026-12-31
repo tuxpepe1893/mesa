@@ -15,6 +15,7 @@ files_libzink = files(
   'zink_draw.cpp',
   'zink_fence.c',
   'zink_format.c',
+  'zink_instance_cache.c',
   'zink_pipeline.c',
   'zink_program.c',
   'zink_query.c',
@@ -140,7 +141,7 @@ if with_tests
       'zink_instance_test',
       executable(
         'zink_instance_test',
-        ['zink_instance_test.c', zink_device_info, zink_instance, vk_dispatch_table, spirv_info_h],
+        ['zink_instance_test.c', 'zink_instance_cache.c', zink_device_info, zink_instance, vk_dispatch_table, spirv_info_h],
         dependencies : [idep_nir_headers, idep_mesautil, idep_vulkan_util_headers,
                         idep_vulkan_util, idep_vulkan_wsi_defines, dep_libdrm, vulkan_wsi_deps],
         include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_vulkan_util],

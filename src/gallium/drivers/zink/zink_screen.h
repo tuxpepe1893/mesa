@@ -33,6 +33,12 @@ extern "C" {
 
 struct util_dl_library;
 
+bool
+zink_screen_acquire_instance(struct zink_screen *screen, bool no_device_select);
+
+void
+zink_screen_release_instance(struct zink_screen *screen);
+
 void
 zink_init_screen_pipeline_libs(struct zink_screen *screen);
 

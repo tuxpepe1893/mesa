@@ -8,7 +8,9 @@
 uint32_t zink_debug;
 
 static bool list_layer, layer_disabled;
-static unsigned creates;
+static unsigned creates, destroys;
+static VkResult failure;
+static unsigned failures_left;
 static bool got_setting;
 static uint32_t setting_value;
 
@@ -39,6 +41,11 @@ create_instance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *a
                 VkInstance *instance)
 {
    creates++;
+   if (failures_left) {
+      failures_left--;
+      list_layer = false;
+      return failure;
+   }
    if (info->enabledLayerCount)
       return VK_ERROR_LAYER_NOT_PRESENT;
 
@@ -58,6 +65,13 @@ create_instance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *a
    }
    *instance = (VkInstance)(uintptr_t)1;
    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+destroy_instance(VkInstance instance, const VkAllocationCallbacks *allocator)
+{
+   assert(instance == (VkInstance)(uintptr_t)1);
+   destroys++;
 }
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -88,12 +102,74 @@ check(bool layer, bool disabled, bool no_device_select)
    creates = 0;
    got_setting = false;
 
-   assert(zink_create_instance(screen, &info));
+   VkInstance instance;
+   assert(zink_create_instance(screen, &info, &instance) == VK_SUCCESS);
+   assert(instance != VK_NULL_HANDLE);
    assert(creates == 1);
    assert(got_setting == (layer && !disabled));
    if (got_setting)
       assert(setting_value == no_device_select);
    free(screen);
+}
+
+static void
+check_screen_retry(void)
+{
+   struct zink_screen *a = calloc(1, sizeof(*a));
+   struct zink_screen *b = calloc(1, sizeof(*b));
+   assert(a && b);
+   a->driver_name_is_inferred = b->driver_name_is_inferred = true;
+   a->vk_GetInstanceProcAddr = b->vk_GetInstanceProcAddr = get_proc_addr;
+   a->vk.DestroyInstance = b->vk.DestroyInstance = destroy_instance;
+   creates = destroys = 0;
+   list_layer = true;
+   layer_disabled = false;
+   /* Rusticl discovers screens only once. A single transient failure must
+    * recover within that acquisition, with fresh extension state.
+    */
+   failure = VK_ERROR_OUT_OF_HOST_MEMORY;
+   failures_left = 1;
+   assert(zink_screen_acquire_instance(a, true));
+   assert(creates == 2 && !failures_left && a->instance);
+   assert(a->instance_info && a->instance_info->no_device_select);
+   assert(!a->instance_info->have_EXT_layer_settings);
+   zink_screen_release_instance(a);
+   assert(destroys == 1);
+
+   /* Sustained memory pressure must still terminate the attempt and allow
+    * a later screen to retry.
+    */
+   creates = destroys = 0;
+   list_layer = true;
+   failures_left = 2;
+   assert(!zink_screen_acquire_instance(a, true));
+   assert(!a->instance && !a->instance_info && creates == 2 && !failures_left);
+   zink_screen_release_instance(a);
+   assert(!destroys);
+
+   /* Retry with a different extension list. The failed attempt must leave
+    * neither an instance reference nor stale extension flags.
+    */
+   list_layer = false;
+   assert(zink_screen_acquire_instance(b, false));
+   assert(creates == 3 && b->instance && b->instance_info);
+   assert(!b->instance_info->have_EXT_layer_settings);
+   assert(!b->instance_info->no_device_select);
+   assert(zink_screen_acquire_instance(a, false));
+   assert(creates == 3 && a->instance == b->instance);
+   zink_screen_release_instance(b);
+   assert(!destroys);
+   zink_screen_release_instance(a);
+   assert(destroys == 1);
+
+   /* The loader's permanent failure still suppresses future attempts. */
+   failure = VK_ERROR_INCOMPATIBLE_DRIVER;
+   failures_left = 1;
+   assert(!zink_screen_acquire_instance(a, false));
+   assert(!zink_screen_acquire_instance(b, false));
+   assert(creates == 4 && destroys == 1);
+   free(a);
+   free(b);
 }
 
 int
@@ -103,5 +179,6 @@ main(void)
    check(true, false, false);
    check(true, false, true);
    check(true, true, true);
+   check_screen_retry();
    return 0;
 }

@@ -101,8 +101,9 @@ struct zink_instance_info {
 %endfor
 };
 
-VkInstance
-zink_create_instance(struct zink_screen *screen, struct zink_instance_info *instance_info);
+VkResult
+zink_create_instance(struct zink_screen *screen, struct zink_instance_info *instance_info,
+                     VkInstance *instance);
 
 void
 zink_verify_instance_extensions(struct zink_screen *screen);
@@ -132,8 +133,9 @@ impl_code = """
 #include "zink_instance.h"
 #include "zink_screen.h"
 
-VkInstance
-zink_create_instance(struct zink_screen *screen, struct zink_instance_info *instance_info)
+VkResult
+zink_create_instance(struct zink_screen *screen, struct zink_instance_info *instance_info,
+                     VkInstance *instance)
 {
    /* reserve one slot for MoltenVK */
    const char *layers[${len(layers) + 1}] = {0};
@@ -154,7 +156,7 @@ zink_create_instance(struct zink_screen *screen, struct zink_instance_info *inst
    GET_PROC_ADDR_INSTANCE_LOCAL(screen, NULL, EnumerateInstanceLayerProperties);
    if (!vk_EnumerateInstanceExtensionProperties ||
        !vk_EnumerateInstanceLayerProperties)
-      return NULL;
+      return VK_ERROR_INITIALIZATION_FAILED;
 
    // Build up the extensions from the reported ones but only for the unnamed layer
    uint32_t extension_count = 0;
@@ -281,16 +283,10 @@ zink_create_instance(struct zink_screen *screen, struct zink_instance_info *inst
    GET_PROC_ADDR_INSTANCE_LOCAL(screen, NULL, CreateInstance);
    assert(vk_CreateInstance);
 
-   VkInstance instance;
-   VkResult err = vk_CreateInstance(&ici, NULL, &instance);
-   if (err != VK_SUCCESS) {
-      if (!screen->driver_name_is_inferred)
-          mesa_loge("ZINK: vkCreateInstance failed (%s)", vk_Result_to_str(err));
-
-      return NULL;
-   } else {
-      return instance;
-   }
+   VkResult err = vk_CreateInstance(&ici, NULL, instance);
+   if (err != VK_SUCCESS && !screen->driver_name_is_inferred)
+      mesa_loge("ZINK: vkCreateInstance failed (%s)", vk_Result_to_str(err));
+   return err;
 }
 
 void

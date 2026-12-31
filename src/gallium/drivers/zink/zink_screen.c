@@ -160,11 +160,6 @@ struct zink_device {
 static simple_mtx_t device_lock = SIMPLE_MTX_INITIALIZER;
 static struct set device_table;
 
-static simple_mtx_t instance_lock = SIMPLE_MTX_INITIALIZER;
-static struct zink_instance_info instance_info;
-static unsigned instance_refcount;
-static VkInstance instance;
-
 static const char *
 zink_get_vendor(struct pipe_screen *pscreen)
 {
@@ -1865,10 +1860,7 @@ zink_destroy_screen(struct pipe_screen *pscreen)
       simple_mtx_unlock(&device_lock);
    }
 
-   simple_mtx_lock(&instance_lock);
-   if (screen->instance && --instance_refcount == 0)
-      VKSCR(DestroyInstance)(instance, NULL);
-   simple_mtx_unlock(&instance_lock);
+   zink_screen_release_instance(screen);
 
    util_idalloc_mt_fini(&screen->buffer_ids);
 
@@ -2908,27 +2900,6 @@ zink_screen_timeline_wait(struct zink_screen *screen, uint64_t batch_id, uint64_
       zink_screen_update_last_finished(screen, batch_id);
 
    return success;
-}
-
-static uint32_t
-zink_get_loader_version(struct zink_screen *screen)
-{
-
-   uint32_t loader_version = VK_API_VERSION_1_0;
-
-   // Get the Loader version
-   GET_PROC_ADDR_INSTANCE_LOCAL(screen, NULL, EnumerateInstanceVersion);
-   if (vk_EnumerateInstanceVersion) {
-      uint32_t loader_version_temp = VK_API_VERSION_1_0;
-      VkResult result = (*vk_EnumerateInstanceVersion)(&loader_version_temp);
-      if (VK_SUCCESS == result) {
-         loader_version = loader_version_temp;
-      } else {
-         mesa_loge("ZINK: vkEnumerateInstanceVersion failed (%s)", vk_Result_to_str(result));
-      }
-   }
-
-   return loader_version;
 }
 
 static void
@@ -4140,13 +4111,16 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
          mesa_loge("ZINK: failed to allocate screen");
       return NULL;
    }
+   if (!glsl_type_singleton_init_or_ref_checked()) {
+      ralloc_free(screen);
+      return NULL;
+   }
    zink_resource_struct_pools_init(screen);
 
    screen->driver_name_is_inferred = config && config->driver_name_is_inferred;
    screen->drm_fd = -1;
    simple_mtx_init(&screen->ralloc_lock, mtx_plain);
 
-   glsl_type_singleton_init_or_ref();
    zink_debug = debug_get_option_zink_debug();
    if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_AUTO)
       zink_descriptor_mode = debug_get_option_zink_descriptor_mode();
@@ -4191,22 +4165,12 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
          screen->driconf.zink_shader_object_enable = driQueryOptionb(config->options, "zink_shader_object_enable");
    }
 
-   simple_mtx_lock(&instance_lock);
-   if (++instance_refcount == 1) {
-      instance_info.loader_version = zink_get_loader_version(screen);
-      instance_info.no_device_select = zink_picks_device(dev_major, adapter_luid);
-      instance = zink_create_instance(screen, &instance_info);
-   }
-   if (!instance) {
-      /* We don't decrement instance_refcount here. This prevents us from trying
-       * to create another instance on subsequent calls.
-       */
-      simple_mtx_unlock(&instance_lock);
+   if (!zink_screen_acquire_instance(screen, zink_picks_device(dev_major, adapter_luid)))
       goto fail;
-   }
-   screen->instance = instance;
-   screen->instance_info = &instance_info;
-   simple_mtx_unlock(&instance_lock);
+
+   vk_instance_uncompacted_dispatch_table_load(&screen->vk.instance,
+                                                screen->vk_GetInstanceProcAddr,
+                                                screen->instance);
 
    if (zink_debug & ZINK_DEBUG_VALIDATION) {
       if (!screen->instance_info->have_layer_KHRONOS_validation &&
@@ -4217,9 +4181,6 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       }
    }
 
-   vk_instance_uncompacted_dispatch_table_load(&screen->vk.instance,
-                                                screen->vk_GetInstanceProcAddr,
-                                                screen->instance);
    vk_physical_device_uncompacted_dispatch_table_load(&screen->vk.physical_device,
                                                       screen->vk_GetInstanceProcAddr,
                                                       screen->instance);
@@ -4637,10 +4598,9 @@ struct pipe_screen *
 zink_create_screen(struct sw_winsys *winsys, const struct pipe_screen_config *config)
 {
    struct zink_screen *ret = zink_internal_create_screen(config, -1, -1, 0);
-   if (ret) {
-      ret->drm_fd = -1;
-   }
-
+   if (!ret)
+      return NULL;
+   ret->drm_fd = -1;
    return &ret->base;
 }
 
