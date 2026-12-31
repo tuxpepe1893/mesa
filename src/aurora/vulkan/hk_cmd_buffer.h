@@ -5444,6 +5444,7 @@ struct hk_host_qcopy_op {
     * and sticky demotion). NULL / 0 / false for pure synthetic unit tests. */
    struct hk_device_memory *dst_mem;
    uint64_t dst_bind_gen;
+   uint32_t dst_mem_alias_gen;
    bool dst_multi_usage;
 };
 

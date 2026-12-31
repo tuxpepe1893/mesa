@@ -25,7 +25,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    pub fn new(devs: &'static [Device]) -> Self {
+    pub fn new(devs: &'static [Device]) -> CLResult<Self> {
         let ctx = Context::new(devs.iter().collect(), Properties::default(), None);
         let mut kernels64 = HashMap::new();
         let mut kernels32 = HashMap::new();
@@ -52,7 +52,7 @@ impl Meta {
 
                 let prog = Program::from_spirv_with_devs(devs.clone(), Arc::clone(&ctx), spirv);
                 let options = CompileOptions::new(c"", -1).unwrap();
-                prog.build(devs, options, None).unwrap();
+                prog.build(devs, options, None)?;
                 let build = prog.build_info();
 
                 for kernel in build.kernels() {
@@ -64,10 +64,10 @@ impl Meta {
             }
         }
 
-        Meta {
-            kernels32: kernels32,
-            kernels64: kernels64,
-        }
+        Ok(Meta {
+            kernels32,
+            kernels64,
+        })
     }
 
     fn run_clear_buffer(

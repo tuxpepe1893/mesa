@@ -52,24 +52,39 @@ struct live_defs_state {
 /* Initialize the liveness data to zero and add the given block to the
  * worklist.
  */
-static void
+static bool
 init_liveness_block(nir_block *block,
                     struct live_defs_state *state)
 {
-   u_sparse_bitset_init(&block->live_in, state->num_bits, state->mem_ctx);
-   u_sparse_bitset_init(&block->live_out, state->num_bits, state->mem_ctx);
+   if (!u_sparse_bitset_init_checked(&block->live_in, state->num_bits,
+                                     state->mem_ctx))
+      return false;
+   if (!u_sparse_bitset_init_checked(&block->live_out, state->num_bits,
+                                     state->mem_ctx)) {
+      u_sparse_bitset_free(&block->live_in);
+      return false;
+   }
    nir_block_worklist_push_head(&state->worklist, block);
+   return true;
 }
 
+struct live_src_ctx {
+   struct u_sparse_bitset *live;
+   bool oom;
+};
+
 static bool
-set_src_live(nir_src *src, void *void_live)
+set_src_live_checked(nir_src *src, void *void_ctx)
 {
-   struct u_sparse_bitset *live = void_live;
+   struct live_src_ctx *ctx = void_ctx;
 
    if (nir_src_is_undef(*src))
       return true; /* undefined variables are never live */
 
-   u_sparse_bitset_set(live, src->ssa->index);
+   if (!u_sparse_bitset_set_checked(ctx->live, src->ssa->index)) {
+      ctx->oom = true;
+      return false;
+   }
 
    return true;
 }
@@ -95,29 +110,49 @@ set_ssa_def_dead(nir_def *def, void *void_live)
  */
 static bool
 propagate_across_edge(nir_block *pred, nir_block *succ,
-                      struct live_defs_state *state)
+                      struct live_defs_state *state, bool *oom)
 {
+   bool progress = false;
+
    /* Only phi sources and destinations need an edge-specific copy. */
-   if (!nir_first_phi_in_block(succ))
-      return u_sparse_bitset_merge(&pred->live_out, &succ->live_in);
+   if (!nir_first_phi_in_block(succ)) {
+      if (!u_sparse_bitset_merge_checked(&pred->live_out, &succ->live_in,
+                                         &progress)) {
+         *oom = true;
+         return false;
+      }
+      return progress;
+   }
 
    struct u_sparse_bitset *live = &state->tmp_live;
-   u_sparse_bitset_dup(live, &succ->live_in);
+   if (!u_sparse_bitset_dup_checked(live, &succ->live_in)) {
+      *oom = true;
+      return false;
+   }
 
    nir_foreach_phi(phi, succ) {
       set_ssa_def_dead(&phi->def, live);
    }
 
+   struct live_src_ctx sctx = { .live = live, .oom = false };
    nir_foreach_phi(phi, succ) {
       nir_foreach_phi_src(src, phi) {
          if (src->pred == pred) {
-            set_src_live(&src->src, live);
+            if (!set_src_live_checked(&src->src, &sctx)) {
+               u_sparse_bitset_free(live);
+               *oom = true;
+               return false;
+            }
             break;
          }
       }
    }
 
-   bool progress = u_sparse_bitset_merge(&pred->live_out, live);
+   if (!u_sparse_bitset_merge_checked(&pred->live_out, live, &progress)) {
+      u_sparse_bitset_free(live);
+      *oom = true;
+      return false;
+   }
    u_sparse_bitset_free(live);
    return progress;
 }
@@ -126,6 +161,8 @@ propagate_across_edge(nir_block *pred, nir_block *succ,
 void
 nir_free_live_defs_impl(nir_function_impl *impl)
 {
+   impl->valid_metadata &= ~nir_metadata_live_defs;
+
    if (!impl->live_defs_allocated)
       return;
 
@@ -137,23 +174,44 @@ nir_free_live_defs_impl(nir_function_impl *impl)
    impl->live_defs_allocated = false;
 }
 
-void
-nir_live_defs_impl(nir_function_impl *impl)
+bool
+nir_live_defs_impl_checked(nir_function_impl *impl)
 {
    nir_free_live_defs_impl(impl);
+
+   /* Block indices and impl->num_blocks must be valid before initializing the
+    * block worklist. nir_metadata_block_index is infallible.
+    */
+   nir_metadata_require(impl, nir_metadata_block_index);
+   assert(impl->num_blocks > 0);
 
    struct live_defs_state state = {
       .num_bits = impl->ssa_alloc,
       .mem_ctx = impl,
    };
 
-   nir_block_worklist_init(&state.worklist, impl->num_blocks, NULL);
+   if (!nir_block_worklist_init_checked(&state.worklist, impl->num_blocks, NULL))
+      return false;
 
    /* Allocate live_in and live_out sets and add all of the blocks to the
     * worklist.
     */
+   nir_block *failed_block = NULL;
    nir_foreach_block(block, impl) {
-      init_liveness_block(block, &state);
+      if (!init_liveness_block(block, &state)) {
+         failed_block = block;
+         break;
+      }
+   }
+   if (failed_block) {
+      nir_foreach_block(block, impl) {
+         if (block == failed_block)
+            break;
+         u_sparse_bitset_free(&block->live_in);
+         u_sparse_bitset_free(&block->live_out);
+      }
+      nir_block_worklist_fini(&state.worklist);
+      return false;
    }
    impl->live_defs_allocated = true;
 
@@ -163,6 +221,7 @@ nir_live_defs_impl(nir_function_impl *impl)
     * worklist in reverse order.  As long as we keep the worklist
     * up-to-date as we go, everything will get covered.
     */
+   bool oom = false;
    while (!nir_block_worklist_is_empty(&state.worklist)) {
       /* We pop them off in the reverse order we pushed them on.  This way
        * the first walk of the instructions is backwards so we only walk
@@ -174,12 +233,19 @@ nir_live_defs_impl(nir_function_impl *impl)
        * while its previous live_in still owns nodes under the impl.
        */
       u_sparse_bitset_free(&block->live_in);
-      u_sparse_bitset_dup_with_ctx(&block->live_in, &block->live_out,
-                                  state.mem_ctx);
+      if (!u_sparse_bitset_dup_with_ctx_checked(&block->live_in,
+                                                &block->live_out,
+                                                state.mem_ctx)) {
+         oom = true;
+         break;
+      }
 
+      struct live_src_ctx sctx = { .live = &block->live_in, .oom = false };
       nir_if *following_if = nir_block_get_following_if(block);
-      if (following_if)
-         set_src_live(&following_if->condition, &block->live_in);
+      if (following_if && !set_src_live_checked(&following_if->condition, &sctx)) {
+         oom = true;
+         break;
+      }
 
       nir_foreach_instr_reverse(instr, block) {
          /* Phi nodes are handled seperately so we want to skip them.  Since
@@ -190,8 +256,14 @@ nir_live_defs_impl(nir_function_impl *impl)
             break;
 
          nir_foreach_def(instr, set_ssa_def_dead, &block->live_in);
-         nir_foreach_src(instr, set_src_live, &block->live_in);
+         nir_foreach_src(instr, set_src_live_checked, &sctx);
+         if (sctx.oom) {
+            oom = true;
+            break;
+         }
       }
+      if (oom)
+         break;
 
       /* Walk over all of the predecessors of the current block updating
        * their live in with the live out of this one.  If anything has
@@ -199,12 +271,31 @@ nir_live_defs_impl(nir_function_impl *impl)
        * that the new information is used.
        */
       nir_foreach_pred(pred, block) {
-         if (propagate_across_edge(pred, block, &state))
+         bool changed = propagate_across_edge(pred, block, &state, &oom);
+         if (oom)
+            break;
+         if (changed)
             nir_block_worklist_push_tail(&state.worklist, pred);
       }
+      if (oom)
+         break;
    }
 
    nir_block_worklist_fini(&state.worklist);
+   if (oom) {
+      nir_free_live_defs_impl(impl);
+      return false;
+   }
+
+   impl->valid_metadata |= nir_metadata_live_defs;
+   return true;
+}
+
+void
+nir_live_defs_impl(nir_function_impl *impl)
+{
+   if (unlikely(!nir_live_defs_impl_checked(impl)))
+      abort();
 }
 
 /** Return the live set at a cursor
@@ -240,8 +331,14 @@ nir_get_live_defs(nir_cursor cursor, void *mem_ctx)
 
    /* If we got here, we're an instruction cursor mid-block */
    struct u_sparse_bitset *live = rzalloc_size(mem_ctx, sizeof(struct u_sparse_bitset));
-   u_sparse_bitset_dup_with_ctx(live, &block->live_out, mem_ctx);
+   if (!live)
+      return NULL;
+   if (!u_sparse_bitset_dup_with_ctx_checked(live, &block->live_out, mem_ctx)) {
+      ralloc_free(live);
+      return NULL;
+   }
 
+   struct live_src_ctx sctx = { .live = live, .oom = false };
    nir_foreach_instr_reverse(instr, block) {
       if (cursor.option == nir_cursor_after_instr && instr == cursor.instr)
          break;
@@ -255,7 +352,12 @@ nir_get_live_defs(nir_cursor cursor, void *mem_ctx)
          break;
 
       nir_foreach_def(instr, set_ssa_def_dead, live);
-      nir_foreach_src(instr, set_src_live, live);
+      nir_foreach_src(instr, set_src_live_checked, &sctx);
+      if (sctx.oom) {
+         u_sparse_bitset_free(live);
+         ralloc_free(live);
+         return NULL;
+      }
 
       if (cursor.option == nir_cursor_before_instr && instr == cursor.instr)
          break;

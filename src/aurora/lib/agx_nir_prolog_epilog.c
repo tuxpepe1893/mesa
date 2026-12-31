@@ -3131,10 +3131,11 @@ agx_nir_lower_g17p_sample_shading(nir_shader *nir,
 #define AGX_EXPORT_HALFS 256
 
 bool
-agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
+agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog, bool *oom)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
    assert(epilog->info.stage == MESA_SHADER_FRAGMENT);
+   *oom = false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_block *last = nir_impl_last_block(impl);
@@ -3180,13 +3181,19 @@ agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
 
    /* The epilog runs where the main ends. */
    struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
-   if (!remap)
+   if (!remap) {
+      *oom = true;
       return false;
+   }
 
    nir_builder b = nir_builder_at(nir_after_impl(impl));
-   nir_inline_function_impl(&b, nir_shader_get_entrypoint(epilog), NULL,
-                            remap);
+   bool inlined = nir_inline_function_impl_checked(
+      &b, nir_shader_get_entrypoint(epilog), NULL, remap, NULL);
    _mesa_hash_table_destroy(remap, NULL);
+   if (!inlined) {
+      *oom = true;
+      return false;
+   }
 
    /* The main's exports are gone, so every load left is the epilog's. */
    nir_foreach_block(block, impl) {

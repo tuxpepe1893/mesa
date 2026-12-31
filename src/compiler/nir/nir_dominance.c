@@ -40,6 +40,11 @@ init_block(nir_block *block, nir_function_impl *impl)
       block->imm_dom = block;
    else
       block->imm_dom = NULL;
+   if (block->dom_children &&
+       block->dom_children != block->_dom_children_storage) {
+      ralloc_free(block->dom_children);
+   }
+   block->dom_children = NULL;
    block->num_dom_children = 0;
 
    /* See nir_block_dominates */
@@ -100,7 +105,8 @@ calc_dom_frontier(nir_block *block)
             continue;
 
          while (runner != block->imm_dom) {
-            _mesa_set_add(&runner->dom_frontier, block);
+            if (!_mesa_set_add(&runner->dom_frontier, block))
+               return false;
             runner = runner->imm_dom;
          }
       }
@@ -120,16 +126,15 @@ calc_dom_frontier(nir_block *block)
  *    for each node will be the same as it was at the end of step #1.
  */
 
-static void
+static bool
 calc_dom_children(nir_function_impl *impl)
 {
-   void *mem_ctx = ralloc_parent(impl);
-
    nir_foreach_block_unstructured(block, impl) {
       if (block->imm_dom)
          block->imm_dom->num_dom_children++;
    }
 
+   nir_block *failed_block = NULL;
    nir_foreach_block_unstructured(block, impl) {
       if (!block->num_dom_children) {
          block->dom_children = NULL;
@@ -139,10 +144,29 @@ calc_dom_children(nir_function_impl *impl)
       if (block->num_dom_children <= 3) {
          block->dom_children = block->_dom_children_storage;
       } else {
-         block->dom_children = ralloc_array(mem_ctx, nir_block *,
+         block->dom_children = ralloc_array(block, nir_block *,
                                             block->num_dom_children);
+         if (!block->dom_children) {
+            failed_block = block;
+            break;
+         }
       }
       block->num_dom_children = 0;
+   }
+
+   if (failed_block) {
+      bool past_failed = false;
+      nir_foreach_block_unstructured(block, impl) {
+         if (block == failed_block)
+            past_failed = true;
+         if (!past_failed && block->dom_children &&
+             block->dom_children != block->_dom_children_storage) {
+            ralloc_free(block->dom_children);
+         }
+         block->dom_children = NULL;
+         block->num_dom_children = 0;
+      }
+      return false;
    }
 
    nir_foreach_block_unstructured(block, impl) {
@@ -150,6 +174,8 @@ calc_dom_children(nir_function_impl *impl)
          block->imm_dom->dom_children[block->imm_dom->num_dom_children++] = block;
       }
    }
+
+   return true;
 }
 
 static void
@@ -166,11 +192,11 @@ calc_dfs_indices(nir_block *block, uint32_t *index)
    block->dom_post_index = (*index)++;
 }
 
-void
-nir_calc_dominance_impl(nir_function_impl *impl)
+bool
+nir_calc_dominance_impl_checked(nir_function_impl *impl)
 {
    if (impl->valid_metadata & nir_metadata_dominance)
-      return;
+      return true;
 
    nir_metadata_require(impl, nir_metadata_block_index);
 
@@ -188,16 +214,29 @@ nir_calc_dominance_impl(nir_function_impl *impl)
    }
 
    nir_foreach_block_unstructured(block, impl) {
-      calc_dom_frontier(block);
+      if (!calc_dom_frontier(block)) {
+         nir_foreach_block_unstructured(b, impl)
+            _mesa_set_clear(&b->dom_frontier, NULL);
+         return false;
+      }
    }
 
    nir_block *start_block = nir_start_block(impl);
    start_block->imm_dom = NULL;
 
-   calc_dom_children(impl);
+   if (!calc_dom_children(impl))
+      return false;
 
    uint32_t dfs_index = 1;
    calc_dfs_indices(start_block, &dfs_index);
+   return true;
+}
+
+void
+nir_calc_dominance_impl(nir_function_impl *impl)
+{
+   if (unlikely(!nir_calc_dominance_impl_checked(impl)))
+      abort();
 }
 
 void

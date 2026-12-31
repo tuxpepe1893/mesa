@@ -2133,6 +2133,7 @@ validate_dominance(nir_function_impl *impl, validate_state *state)
 }
 
 typedef struct {
+   uint32_t index;
    struct u_sparse_bitset live_in;
    struct u_sparse_bitset live_out;
 } block_liveness_metadata;
@@ -2141,6 +2142,7 @@ static void
 validate_live_defs(nir_function_impl *impl, validate_state *state)
 {
    nir_metadata valid_metadata = impl->valid_metadata;
+   unsigned num_blocks = impl->num_blocks;
 
    /* Preserve live defs */
    block_liveness_metadata *blocks = ralloc_array(state->mem_ctx, block_liveness_metadata,
@@ -2148,6 +2150,7 @@ validate_live_defs(nir_function_impl *impl, validate_state *state)
    set_foreach(state->blocks, entry) {
       nir_block *block = (nir_block *)entry->key;
       block_liveness_metadata *md = &blocks[entry - state->blocks->table];
+      md->index = block->index;
       md->live_in = block->live_in;
       md->live_out = block->live_out;
 
@@ -2158,7 +2161,7 @@ validate_live_defs(nir_function_impl *impl, validate_state *state)
    /* Call metadata passes and compare it against the preserved metadata */
    impl->valid_metadata &= ~nir_metadata_live_defs;
    nir_metadata_require(impl, nir_metadata_live_defs);
-   assert(impl->valid_metadata == valid_metadata);
+   assert(impl->valid_metadata == (valid_metadata | nir_metadata_block_index));
 
    set_foreach(state->blocks, entry) {
       nir_block *block = (nir_block *)entry->key;
@@ -2184,10 +2187,13 @@ validate_live_defs(nir_function_impl *impl, validate_state *state)
       u_sparse_bitset_free(&block->live_in);
       u_sparse_bitset_free(&block->live_out);
 
+      block->index = md->index;
       block->live_in = md->live_in;
       block->live_out = md->live_out;
    }
 
+   impl->num_blocks = num_blocks;
+   impl->valid_metadata = valid_metadata;
    ralloc_free(blocks);
 }
 

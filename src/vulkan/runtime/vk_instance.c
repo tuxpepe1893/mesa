@@ -50,6 +50,9 @@ static const struct debug_control trace_options[] = {
    {NULL, 0},
 };
 
+static void
+vk_instance_finish_common(struct vk_instance *instance);
+
 VkResult
 vk_instance_init(struct vk_instance *instance,
                  const struct vk_instance_extension_table *supported_extensions,
@@ -214,7 +217,11 @@ vk_instance_init(struct vk_instance *instance,
 #endif
 
 #if !VK_LITE_RUNTIME_INSTANCE
-   glsl_type_singleton_init_or_ref();
+   if (!glsl_type_singleton_init_or_ref_checked()) {
+      VkResult result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+      vk_instance_finish_common(instance);
+      return result;
+   }
 #endif
 
    return VK_SUCCESS;
@@ -239,6 +246,12 @@ vk_instance_finish(struct vk_instance *instance)
    glsl_type_singleton_decref();
 #endif
 
+   vk_instance_finish_common(instance);
+}
+
+static void
+vk_instance_finish_common(struct vk_instance *instance)
+{
 #if HAVE_RENDERDOC_INTEGRATION
    simple_mtx_destroy(&instance->renderdoc_mtx);
 #endif

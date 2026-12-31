@@ -138,7 +138,7 @@ replace_tex_src(nir_tex_src *dst, nir_tex_src_type src_type, nir_def *src_def,
    list_addtail(&dst->src.use_link, &dst->src.ssa->uses);
 }
 
-static void
+static bool
 gl_nir_inline_functions(const struct pipe_caps *caps, nir_shader *shader)
 {
    /* We have to lower away local constant initializers right before we
@@ -147,7 +147,10 @@ gl_nir_inline_functions(const struct pipe_caps *caps, nir_shader *shader)
     */
    NIR_PASS(_, shader, nir_lower_variable_initializers, nir_var_all);
    NIR_PASS(_, shader, nir_lower_returns);
-   NIR_PASS(_, shader, nir_inline_functions);
+   bool oom = false;
+   NIR_PASS(_, shader, nir_inline_functions_checked, &oom);
+   if (oom)
+      return false;
    NIR_PASS(_, shader, nir_opt_deref);
 
    /* We set func->is_entrypoint after nir_function_create if the function
@@ -203,6 +206,7 @@ gl_nir_inline_functions(const struct pipe_caps *caps, nir_shader *shader)
    }
 
    nir_validate_shader(shader, "after function inlining and return lowering");
+   return true;
 }
 
 static void
@@ -4170,8 +4174,11 @@ gl_nir_link_glsl(struct gl_context *ctx, struct gl_shader_program *prog)
       if (!prog->data->LinkStatus)
          goto done;
 
-      gl_nir_inline_functions(&ctx->screen->caps,
-                              prog->_LinkedShaders[i]->Program->nir);
+      if (!gl_nir_inline_functions(&ctx->screen->caps,
+                                   prog->_LinkedShaders[i]->Program->nir)) {
+         linker_error(prog, "out of memory inlining shader functions\n");
+         goto done;
+      }
    }
 
    resize_tes_inputs(consts, prog);

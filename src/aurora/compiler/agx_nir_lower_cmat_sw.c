@@ -36,8 +36,11 @@ src_desc(struct hash_table *orig, nir_src s)
 }
 
 static const struct glsl_type *
-remap_type(struct hash_table *tm, const struct glsl_type *orig)
+remap_type(struct hash_table *tm, const struct glsl_type *orig, bool *failed)
 {
+   if (*failed)
+      return orig;
+
    struct hash_entry *e = _mesa_hash_table_search(tm, orig);
    if (e)
       return e->data;
@@ -46,38 +49,78 @@ remap_type(struct hash_table *tm, const struct glsl_type *orig)
    if (glsl_type_is_cmat(orig)) {
       struct glsl_cmat_description d = *glsl_get_cmat_description(orig);
       nt = glsl_array_type(glsl_scalar_type(d.element_type), d.rows * d.cols, 0);
+      if (!nt) {
+         *failed = true;
+         return orig;
+      }
    } else if (glsl_type_is_array(orig)) {
       const struct glsl_type *el = glsl_get_array_element(orig);
-      const struct glsl_type *ne = remap_type(tm, el);
+      const struct glsl_type *ne = remap_type(tm, el, failed);
+      if (*failed)
+         return orig;
       if (ne != el) {
          nt = glsl_array_type(ne, glsl_get_length(orig),
                               glsl_get_explicit_stride(orig));
+         if (!nt) {
+            *failed = true;
+            return orig;
+         }
       }
    } else if (glsl_type_is_struct(orig)) {
       unsigned i;
       for (i = 0; i < orig->length; i++) {
          const struct glsl_type *ft = glsl_get_struct_field(orig, i);
-         if (remap_type(tm, ft) != ft)
+         const struct glsl_type *nft = remap_type(tm, ft, failed);
+         if (*failed)
+            return orig;
+         if (nft != ft)
             break;
       }
 
       if (i < orig->length) {
          struct glsl_struct_field *fields =
             malloc(sizeof(struct glsl_struct_field) * orig->length);
+         if (!fields) {
+            *failed = true;
+            return orig;
+         }
          memcpy(fields, orig->fields.structure,
                 sizeof(struct glsl_struct_field) * i);
          for (; i < orig->length; i++) {
             fields[i] = *glsl_get_struct_field_data(orig, i);
-            fields[i].type = remap_type(tm, fields[i].type);
+            fields[i].type = remap_type(tm, fields[i].type, failed);
+            if (*failed) {
+               free(fields);
+               return orig;
+            }
          }
          nt = glsl_struct_type(fields, orig->length, glsl_get_type_name(orig),
                                glsl_struct_type_is_packed(orig));
          free(fields);
+         if (!nt) {
+            *failed = true;
+            return orig;
+         }
       }
    }
 
-   _mesa_hash_table_insert(tm, orig, (void *)nt);
+   if (!_mesa_hash_table_insert(tm, orig, (void *)nt)) {
+      *failed = true;
+      return orig;
+   }
    return nt;
+}
+
+static const struct glsl_type *
+lookup_remapped_type(struct hash_table *tm, const struct glsl_type *orig,
+                     bool *failed)
+{
+   struct hash_entry *e = _mesa_hash_table_search(tm, orig);
+   if (!e) {
+      *failed = true;
+      return orig;
+   }
+   return e->data;
 }
 
 static nir_deref_instr *
@@ -285,7 +328,7 @@ lower_load(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
 
 static bool
 lower_store(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
-            bool robust_ssbo)
+            bool robust_ssbo, nir_cf_if_pool *if_pool)
 {
    struct glsl_cmat_description desc = src_desc(orig, intr->src[1]);
    enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
@@ -306,8 +349,8 @@ lower_store(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
    nir_def *a = active_count(b);
    for (unsigned t = 0; t < desc.rows * desc.cols; t++) {
       nir_def *e = nir_iadd(b, lane, nir_imul_imm(b, a, t));
-      nir_if *nif =
-         nir_push_if(b, nir_ult(b, e, nir_imm_int(b, desc.rows * desc.cols)));
+      nir_if *nif = nir_push_if_from_pool(
+         b, nir_ult(b, e, nir_imm_int(b, desc.rows * desc.cols)), if_pool);
       nir_def *r = nir_udiv_imm(b, e, desc.cols);
       nir_def *c = nir_umod_imm(b, e, desc.cols);
       nir_deref_instr *at = mem_deref(b, ptr, stride,
@@ -733,8 +776,10 @@ lower_convert(nir_builder *b, struct hash_table *orig,
 }
 
 bool
-agx_nir_lower_cmat_sw(nir_shader *shader, bool robust_ssbo)
+agx_nir_lower_cmat_sw_checked(nir_shader *shader, bool robust_ssbo, bool *oom)
 {
+   if (oom)
+      *oom = false;
    if (shader->info.stage != MESA_SHADER_COMPUTE ||
        !shader->info.cs.has_cooperative_matrix)
       return false;
@@ -742,31 +787,167 @@ agx_nir_lower_cmat_sw(nir_shader *shader, bool robust_ssbo)
    bool progress = false;
    struct hash_table *tm = _mesa_pointer_hash_table_create(NULL);
    struct hash_table *orig = _mesa_pointer_hash_table_create(NULL);
+   bool failed = (!tm || !orig);
 
-   nir_foreach_function_impl(impl, shader) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_deref)
-               continue;
-            nir_deref_instr *deref = nir_instr_as_deref(instr);
-            if (glsl_type_is_cmat(deref->type))
-               _mesa_hash_table_insert(orig, deref, (void *)deref->type);
-         }
+   if (!failed) {
+      nir_foreach_variable_with_modes(var, shader, nir_var_shader_temp) {
+         remap_type(tm, var->type, &failed);
+         if (failed)
+            break;
       }
    }
 
-   nir_foreach_variable_with_modes(var, shader, nir_var_shader_temp)
-      var->type = remap_type(tm, var->type);
+   if (!failed) {
+      nir_foreach_function_impl(impl, shader) {
+         nir_foreach_function_temp_variable(var, impl) {
+            remap_type(tm, var->type, &failed);
+            if (failed)
+               break;
+         }
+         if (failed)
+            break;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_deref)
+                  continue;
+               nir_deref_instr *deref = nir_instr_as_deref(instr);
+               remap_type(tm, deref->type, &failed);
+               if (failed)
+                  break;
+               if (glsl_type_is_cmat(deref->type) &&
+                   !_mesa_hash_table_insert(orig, deref, (void *)deref->type)) {
+                  failed = true;
+                  break;
+               }
+            }
+            if (failed)
+               break;
+         }
+         if (failed)
+            break;
+      }
+   }
 
+   unsigned num_impls = 0;
+   nir_foreach_function_impl(impl, shader)
+      num_impls++;
+
+   nir_cf_if_pool *if_pools = NULL;
+   uint64_t total_est_instrs = 0;
+   if (!failed && num_impls > 0) {
+      if_pools = rzalloc_array(NULL, nir_cf_if_pool, num_impls);
+      if (!if_pools)
+         failed = true;
+   }
+
+   if (!failed) {
+      unsigned impl_idx = 0;
+      nir_foreach_function_impl(impl, shader) {
+         uint64_t num_ifs = 0;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               switch (intr->intrinsic) {
+               case nir_intrinsic_cmat_store: {
+                  struct glsl_cmat_description d = src_desc(orig, intr->src[1]);
+                  uint64_t elems = (uint64_t)d.rows * d.cols;
+                  if (num_ifs > UINT32_MAX - elems) {
+                     failed = true;
+                     break;
+                  }
+                  num_ifs += elems;
+                  total_est_instrs += elems * 24 + 16;
+                  break;
+               }
+               case nir_intrinsic_cmat_load: {
+                  struct glsl_cmat_description d = src_desc(orig, intr->src[0]);
+                  total_est_instrs += (uint64_t)d.rows * d.cols * 24 + 16;
+                  break;
+               }
+               case nir_intrinsic_cmat_muladd: {
+                  struct glsl_cmat_description da = src_desc(orig, intr->src[1]);
+                  struct glsl_cmat_description db = src_desc(orig, intr->src[2]);
+                  uint64_t m = da.rows, k = da.cols, n = db.cols;
+                  total_est_instrs += m * n * (k * 24 + 12) +
+                                      (m * k + k * n) * 20 + 32;
+                  break;
+               }
+               case nir_intrinsic_cmat_construct:
+               case nir_intrinsic_cmat_copy:
+               case nir_intrinsic_cmat_bitcast:
+               case nir_intrinsic_cmat_binary_op:
+               case nir_intrinsic_cmat_scalar_op:
+               case nir_intrinsic_cmat_unary_op:
+               case nir_intrinsic_cmat_convert:
+               case nir_intrinsic_cmat_transpose: {
+                  struct glsl_cmat_description d = src_desc(orig, intr->src[0]);
+                  total_est_instrs += (uint64_t)d.rows * d.cols * 20 + 16;
+                  break;
+               }
+               case nir_intrinsic_cmat_length:
+               case nir_intrinsic_cmat_extract:
+               case nir_intrinsic_cmat_insert:
+                  total_est_instrs += 16;
+                  break;
+               default:
+                  break;
+               }
+               if (failed || total_est_instrs > UINT32_MAX) {
+                  failed = true;
+                  break;
+               }
+            }
+            if (failed)
+               break;
+         }
+         if (!failed && num_ifs > 0 &&
+             !nir_cf_if_pool_init(&if_pools[impl_idx], impl, (unsigned)num_ifs,
+                                  nir_impl_max_block_preds(impl))) {
+            failed = true;
+         }
+         if (failed)
+            break;
+         impl_idx++;
+      }
+   }
+
+   if (!failed && total_est_instrs > 0 &&
+       !nir_shader_reserve_gc_instrs(shader, (unsigned)total_est_instrs)) {
+      failed = true;
+   }
+
+   if (failed) {
+      if (if_pools) {
+         for (unsigned i = 0; i < num_impls; i++)
+            nir_cf_if_pool_fini(&if_pools[i]);
+         ralloc_free(if_pools);
+      }
+      if (tm)
+         _mesa_hash_table_destroy(tm, NULL);
+      if (orig)
+         _mesa_hash_table_destroy(orig, NULL);
+      nir_foreach_function_impl(impl, shader)
+         nir_no_progress(impl);
+      if (oom)
+         *oom = true;
+      return false;
+   }
+
+   nir_foreach_variable_with_modes(var, shader, nir_var_shader_temp)
+      var->type = lookup_remapped_type(tm, var->type, &failed);
+
+   unsigned impl_idx = 0;
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_function_temp_variable(var, impl)
-         var->type = remap_type(tm, var->type);
+         var->type = lookup_remapped_type(tm, var->type, &failed);
 
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_deref) {
                nir_deref_instr *deref = nir_instr_as_deref(instr);
-               deref->type = remap_type(tm, deref->type);
+               deref->type = lookup_remapped_type(tm, deref->type, &failed);
             }
          }
       }
@@ -791,7 +972,8 @@ agx_nir_lower_cmat_sw(nir_shader *shader, bool robust_ssbo)
                progress |= lower_load(b, orig, intr, robust_ssbo);
                break;
             case nir_intrinsic_cmat_store:
-               progress |= lower_store(b, orig, intr, robust_ssbo);
+               progress |=
+                  lower_store(b, orig, intr, robust_ssbo, &if_pools[impl_idx]);
                break;
             case nir_intrinsic_cmat_muladd:
                progress |= lower_muladd(b, orig, intr);
@@ -825,9 +1007,26 @@ agx_nir_lower_cmat_sw(nir_shader *shader, bool robust_ssbo)
          }
       }
       nir_progress(progress, impl, nir_metadata_none);
+      impl_idx++;
    }
-
+   if (if_pools) {
+      for (unsigned i = 0; i < num_impls; i++)
+         nir_cf_if_pool_fini(&if_pools[i]);
+      ralloc_free(if_pools);
+   }
    _mesa_hash_table_destroy(tm, NULL);
    _mesa_hash_table_destroy(orig, NULL);
+   if (failed && oom)
+      *oom = true;
+   return progress;
+}
+
+bool
+agx_nir_lower_cmat_sw(nir_shader *shader, bool robust_ssbo)
+{
+   bool oom = false;
+   bool progress = agx_nir_lower_cmat_sw_checked(shader, robust_ssbo, &oom);
+   if (unlikely(oom))
+      abort();
    return progress;
 }

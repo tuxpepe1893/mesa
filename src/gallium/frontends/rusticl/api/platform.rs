@@ -88,7 +88,7 @@ fn get_platform_ids(
     }
 
     // run initialization code once
-    Platform::init_once();
+    Platform::init_once()?;
 
     // platforms returns a list of OpenCL platforms available for access through the Khronos ICD Loader.
     // The cl_platform_id values returned in platforms are ICD compatible and can be used to identify a
@@ -133,7 +133,7 @@ fn icd_set_platform_dispatch_data(
 fn test_get_platform_info() {
     let mut s: usize = 0;
     // Being a lil sneaky sneak, shhhh
-    Platform::init_once();
+    Platform::init_once().unwrap();
     let p = Platform::get().as_ptr();
     let mut r =
         unsafe { clGetPlatformInfo(p, CL_PLATFORM_EXTENSIONS, 0, std::ptr::null_mut(), &mut s) };

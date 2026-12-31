@@ -352,6 +352,21 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'agx_licm_cmat_oom',
+    executable(
+      'agx_licm_cmat_oom_test',
+      files('test/test-licm-cmat-oom.c', '../lib/agx_chip.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil, idep_agx_opcodes_h],
+      link_with : [libasahi_compiler],
+      link_args : ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc',
+                   '-Wl,--wrap=realloc', '-Wl,--wrap=gc_zalloc_size'],
+    ),
+    suite : ['asahi'],
+  )
   # The generated tables hold exactly the rows of the tables their
   # descriptions were made from.
   foreach t : ['agx3b', 'agx3c', 'agx3d']

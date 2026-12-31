@@ -25,6 +25,7 @@ use std::ptr::addr_of_mut;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::Once;
+use std::sync::OnceLock;
 
 /// Maximum size a pixel can be across all supported image formats.
 pub const MAX_PIXEL_SIZE_BYTES: u64 = 4 * 4;
@@ -52,7 +53,7 @@ pub struct Platform {
     // lifetime has to match the one of devs
     pub vm: Option<PlatformVM<'static>>,
     pub worker_queue: LazyLock<util::queue::Queue>,
-    pub meta: LazyLock<Meta>,
+    meta: OnceLock<Meta>,
     // Has to be last, given we give Devices a static lifetime guarantee.
     pub devs: Vec<Device>,
 }
@@ -152,6 +153,33 @@ fn load_env() {
     }
 }
 
+// Serialize cold builds, publishing only complete kernels. A failed build
+// leaves the next clGetPlatformIDs call free to retry.
+fn cached_meta<T>(slot: &OnceLock<T>, build: impl FnOnce() -> CLResult<T>) -> CLResult<&T> {
+    if let Some(meta) = slot.get() {
+        return Ok(meta);
+    }
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _guard = BUILD.lock().unwrap();
+    if let Some(meta) = slot.get() {
+        return Ok(meta);
+    }
+    let meta = build().map_err(|_| CL_OUT_OF_HOST_MEMORY)?;
+    Ok(slot.get_or_init(|| meta))
+}
+
+#[test]
+fn meta_build_retries_after_failure() {
+    let slot = OnceLock::new();
+    assert_eq!(
+        cached_meta(&slot, || Err(CL_BUILD_PROGRAM_FAILURE)),
+        Err(CL_OUT_OF_HOST_MEMORY)
+    );
+    assert!(slot.get().is_none());
+    assert_eq!(cached_meta(&slot, || Ok(42)), Ok(&42));
+    assert_eq!(cached_meta(&slot, || unreachable!()), Ok(&42));
+}
+
 impl Platform {
     const fn new() -> Self {
         Platform {
@@ -166,7 +194,7 @@ impl Platform {
                 let max_job_count = worker_count * 8;
                 util::queue::Queue::new(c"clctxworker", max_job_count, worker_count)
             }),
-            meta: LazyLock::new(|| Meta::new(&Platform::get().devs)),
+            meta: OnceLock::new(),
         }
     }
 
@@ -295,14 +323,26 @@ impl Platform {
         }
     }
 
-    pub fn init_once() {
+    pub fn init_once() -> CLResult<()> {
         PLATFORM_ENV_ONCE.call_once(load_env);
+        // Keep the singleton live until init takes the platform reference.
+        // On failure leave PLATFORM_ONCE available for another attempt.
+        if !unsafe { glsl_type_singleton_init_or_ref_checked() } {
+            return Err(CL_OUT_OF_HOST_MEMORY);
+        }
         // SAFETY: no concurrent static mut access due to std::Once
         #[allow(static_mut_refs)]
         PLATFORM_ONCE.call_once(|| unsafe { PLATFORM.init() });
 
+        unsafe { glsl_type_singleton_decref() };
+
         // Also force initialize Meta so we know it's ready.
-        LazyLock::force(&Self::get().meta);
+        Self::get().meta()?;
+        Ok(())
+    }
+
+    pub fn meta(&'static self) -> CLResult<&'static Meta> {
+        cached_meta(&self.meta, || Meta::new(&self.devs))
     }
 
     pub fn all_devs_have_semaphores(&self) -> bool {

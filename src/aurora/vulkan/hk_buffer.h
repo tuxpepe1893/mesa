@@ -204,9 +204,18 @@ hk_buffer_note_qcopy_gpu_bound(struct hk_device *dev,
                                const struct hk_buffer *buf)
 {
    if (unlikely(buf && buf->qcopy_dst_mem &&
-                !p_atomic_read_relaxed(
-                   &buf->qcopy_dst_mem->qcopy_gpu_conflict_demoted)))
-      hk_device_memory_note_qcopy_gpu_bound(dev, buf->qcopy_dst_mem);
+                (!p_atomic_read_relaxed(
+                    &buf->qcopy_dst_mem->qcopy_gpu_conflict_demoted) ||
+                 (p_atomic_read(&buf->qcopy_dst_mem->has_qcopy_dst_binding) &&
+                  unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))))) {
+      const uint64_t range_va =
+         buf->va ? 0
+                 : hk_device_memory_addr(buf->qcopy_dst_mem) +
+                      buf->storage_backing_offset;
+      const uint64_t range_size = buf->va ? 0 : buf->vk.size;
+      hk_device_memory_note_qcopy_gpu_bound_range(
+         dev, buf->qcopy_dst_mem, range_va, range_size);
+   }
 }
 
 static inline bool

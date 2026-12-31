@@ -2974,26 +2974,31 @@ glsl_float64_funcs_to_nir(struct gl_context *ctx,
    sh->Source = float64_source;
    sh->CompileStatus = COMPILE_FAILURE;
    _mesa_glsl_compile_shader(ctx, sh, NULL, false, false, true);
-   nir_shader *nir = nir_shader_clone(NULL, sh->nir);
 
-   if (!sh->CompileStatus) {
-      if (sh->InfoLog) {
-         _mesa_problem(ctx,
-                       "fp64 software impl compile failed:\n%s\nsource:\n%s\n",
-                       sh->InfoLog, float64_source);
-      }
-      return NULL;
+   if (!sh->CompileStatus && sh->InfoLog) {
+      _mesa_problem(ctx,
+                    "fp64 software impl compile failed:\n%s\nsource:\n%s\n",
+                    sh->InfoLog, float64_source);
    }
+   nir_shader *nir = sh->CompileStatus && sh->nir ?
+      nir_shader_clone(NULL, sh->nir) : NULL;
 
    /* _mesa_delete_shader will try to free sh->Source but it's static const */
    sh->Source = NULL;
    _mesa_delete_shader(ctx, sh);
+   if (!nir)
+      return NULL;
 
    nir_validate_shader(nir, "float64_funcs_to_nir");
 
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
-   NIR_PASS(_, nir, nir_inline_functions);
+   bool oom = false;
+   NIR_PASS(_, nir, nir_inline_functions_checked, &oom);
+   if (oom) {
+      ralloc_free(nir);
+      return NULL;
+   }
    NIR_PASS(_, nir, nir_opt_deref);
 
    /* Do some optimizations to clean up the shader now.  By optimizing the

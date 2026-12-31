@@ -67,7 +67,7 @@ struct _glapi_table;
 /** \name Context-related functions */
 /*@{*/
 
-extern void
+extern bool
 _mesa_initialize(const char *extensions_override);
 
 extern GLboolean

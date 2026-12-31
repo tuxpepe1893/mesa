@@ -205,11 +205,14 @@ struct hk_queue {
 
       /* Highest timeline point already submitted to the kernel on this queue
        * (published under dev->pack_atomics_lock after DRM_IOCTL_ASAHI_SUBMIT),
-       * plus the latest submitted point carrying packed global atomics and
-       * whether the latest submitted point carried an external/unproven wait. */
+       * plus the latest submitted point carrying packed global atomics and the
+       * highest submitted timeline point carrying an external/unproven wait
+       * (explicit, inherited empty/sparse, or event wait; checked against
+       * observed queue completion rather than overwritten by later internal
+       * submits). */
       uint64_t submitted_timeline_value;
       uint64_t packed_atomic_point;
-      bool has_pending_ext_wait;
+      uint64_t submitted_ext_wait_point;
 
       /* The highest timeline value a host wait or syncobj query has seen
        * signalled, updated monotonically via hk_queue_note_signalled(). Every
@@ -440,6 +443,22 @@ struct hk_queue {
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
    uint64_t waits_internal_mask;
+
+   /* Transient per-submit deferred host timestamp resets (valid only during
+    * queue_submit() when a pure-reset prefix precedes an unordered-start-ts
+    * segment) and split-segment host-reset gate. */
+   const struct hk_ts_query_reset *deferred_host_qresets;
+   unsigned deferred_host_qreset_count;
+   unsigned deferred_host_qreset_cbs;
+   uint64_t deferred_host_qreset_queries;
+   bool disallow_host_qreset;
+
+   /* Transient per-submit query-stamp transaction active during
+    * queue_submit_recordings_inner() so timestamp and GPU-access notes are
+    * staged locally during payload building and published/rolled back
+    * atomically across async-fence OOM, packed-atomic retry, and untouched
+    * kernel ioctl refusals. */
+   struct hk_query_stamps_txn *stamp_txn;
 
    /* Scratch for queue_submit: the resolved sync fields of each stream
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
@@ -931,6 +950,17 @@ void hk_device_wait_host_qcopy_clock(struct hk_device *dev,
                                      const struct hk_qcopy_clock *clock);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
+void hk_device_wait_host_qcopy_dst_range(struct hk_device *dev,
+                                         const struct agx_bo *bo,
+                                         uint64_t range_va,
+                                         uint64_t range_size);
+bool hk_device_has_pending_host_ts_alias_for_slot(struct hk_device *dev,
+                                                  uint32_t pool_handle,
+                                                  uint64_t start_B,
+                                                  uint64_t end_B);
+void hk_queue_capture_submit_query_writes(
+   const struct vk_queue_submit *submit,
+   struct vk_queue_query_writes *out);
 bool hk_device_host_qcopy_overlaps_resets(
    struct hk_device *dev, const struct hk_ts_query_reset *resets,
    unsigned reset_count);

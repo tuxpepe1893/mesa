@@ -279,17 +279,49 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
 }
 
 static void
-print_signature(FILE *fp, nir_function *f)
+print_signature(FILE *fp, nir_function *f, bool checked)
 {
    bool returns = f->pass_flags;
-   fprintf(fp, "%s\n", returns ? "nir_def *" : "void");
-   fprintf(fp, "%s(nir_builder *b", f->name);
+   fprintf(fp, "%s\n", checked ? "bool" : returns ? "nir_def *" : "void");
+   fprintf(fp, "%s%s(nir_builder *b", f->name, checked ? "_checked" : "");
 
    for (unsigned i = 0; i < f->num_params; ++i) {
       fprintf(fp, ", nir_def *%s", f->params[i].name);
    }
 
+   if (checked && returns)
+      fprintf(fp, ", nir_def **nir_bindgen_result");
+
    fprintf(fp, ")");
+}
+
+static void
+print_binding(FILE *fp_c, FILE *fp_h, nir_function *f, unsigned index,
+              bool checked)
+{
+   /* The generated source does not know the header location. */
+   print_signature(fp_h, f, checked);
+   fprintf(fp_h, ";\n\n");
+   print_signature(fp_c, f, checked);
+   fprintf(fp_c, ";\n\n");
+   print_signature(fp_c, f, checked);
+   fprintf(fp_c, "\n{\n");
+
+   if (f->num_params > 0) {
+      fprintf(fp_c, "   nir_def *args[%u] = { ", f->num_params);
+      for (unsigned a = 0; a < f->num_params; ++a)
+         fprintf(fp_c, "%s%s", a ? ", " : "", f->params[a].name);
+      fprintf(fp_c, " };\n");
+   }
+
+   fprintf(fp_c, "   %snir_call_serialized%s(b, impl_%u_nir, "
+                 "sizeof(impl_%u_nir), %s",
+           (checked || f->pass_flags) ? "return " : "",
+           checked ? "_checked" : "", index, index,
+           f->num_params ? "args" : "NULL");
+   if (checked)
+      fprintf(fp_c, ", %s", f->pass_flags ? "nir_bindgen_result" : "NULL");
+   fprintf(fp_c, ");\n}\n\n");
 }
 
 int
@@ -366,6 +398,8 @@ main(int argc, char **argv)
 
       fprintf(fp, "#include \"compiler/nir/nir.h\"\n");
       fprintf(fp, "#include \"compiler/nir/nir_builder.h\"\n\n");
+      if (fp == fp_c)
+         fprintf(fp, "#include \"compiler/nir/nir_serialize.h\"\n\n");
       fprintf(fp, "#include \"util/u_printf.h\"\n\n");
 
       fprintf(fp, "#ifdef __cplusplus\n");
@@ -375,50 +409,24 @@ main(int argc, char **argv)
 
    nir_shader *nir = compile(mem_ctx, map, len);
 
+   unsigned index = 0;
    nir_foreach_function(libfunc, nir) {
-      bool returns = libfunc->pass_flags;
-
-      /* Declare the function in the generated header */
-      print_signature(fp_h, libfunc);
-      fprintf(fp_h, ";\n\n");
-
-      /* We don't know where the header will end up on the file system, so we
-       * manually declare the signatures.
-       */
-      print_signature(fp_c, libfunc);
-      fprintf(fp_c, ";\n\n");
-
-      print_signature(fp_c, libfunc);
-      fprintf(fp_c, "\n{\n");
-
       struct blob blob;
       blob_init(&blob);
       nir_serialize_function(&blob, libfunc);
-      fprintf(fp_c, "   /*\n");
+      fprintf(fp_c, "/*\n");
       nir_print_function_body(libfunc->impl, fp_c);
-      fprintf(fp_c, "   */\n");
-      fprintf(fp_c, "   ");
-      nir_precomp_print_blob(fp_c, "impl", "nir", 0,
+      fprintf(fp_c, "*/\n");
+      nir_precomp_print_blob(fp_c, "impl", "nir", index,
                              (const uint32_t *)blob.data, blob.size, true);
       blob_finish(&blob);
 
-      if (libfunc->num_params > 0) {
-         fprintf(fp_c, "   nir_def *args[%u] = { ", libfunc->num_params);
-         for (unsigned a = 0; a < libfunc->num_params; ++a) {
-            fprintf(fp_c, "%s%s", a ? ", " : "", libfunc->params[a].name);
-         }
-         fprintf(fp_c, " };\n");
-      }
-
-      fprintf(fp_c, "   ");
-      if (returns)
-         fprintf(fp_c, "return ");
-
-      fprintf(fp_c,
-              "nir_call_serialized(b, impl_0_nir, sizeof(impl_0_nir), %s);",
-              libfunc->num_params > 0 ? "args" : "NULL");
-
-      fprintf(fp_c, "\n}\n\n");
+      /* Share the payload between the original API and a checked binding.
+       * The latter reports success independently of any return definition.
+       */
+      print_binding(fp_c, fp_h, libfunc, index, false);
+      print_binding(fp_c, fp_h, libfunc, index, true);
+      index++;
    }
 
    for (unsigned i = 0; i < 2; ++i) {

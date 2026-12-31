@@ -1029,10 +1029,12 @@ static bool hk_host_qcopy_worker_ensure(struct hk_device *dev,
 static struct hk_host_qcopy_job *hk_host_qcopy_job_alloc_empty(
    struct hk_device *dev, uint32_t signal_count,
    const struct vk_sync_signal *signals);
+static void hk_host_qcopy_job_destroy_unref(struct hk_device *dev,
+                                            struct hk_host_qcopy_job *job);
 static void hk_host_qcopy_enqueue_unarmed(struct hk_device *dev,
                                           struct hk_queue *queue,
                                           struct hk_host_qcopy_job *job);
-static void hk_host_qcopy_reset_binary_signals(
+static bool hk_host_qcopy_reset_binary_signals(
    struct hk_device *dev, const struct hk_host_qcopy_job *job);
 static void hk_host_qcopy_arm(struct hk_device *dev, struct hk_queue *queue,
                               struct hk_host_qcopy_job *job,
@@ -1051,18 +1053,105 @@ hk_sync_is_shareable(const struct vk_sync *sync)
 }
 
 static inline bool
-hk_host_qcopy_must_defer_signals(const struct hk_device *dev,
-                                 const struct vk_queue_submit *submit)
+hk_submit_has_shareable_signal(const struct vk_queue_submit *submit)
 {
-   if (!submit->signal_count)
-      return false;
-   if (!dev->host_qcopy_kernel_signals)
-      return true;
    for (uint32_t i = 0; i < submit->signal_count; ++i) {
       if (hk_sync_is_shareable(submit->signals[i].sync))
          return true;
    }
    return false;
+}
+
+static inline bool
+hk_host_qcopy_signal_is_deferred(const struct hk_device *dev,
+                                 const struct vk_sync *sync)
+{
+   return !dev->host_qcopy_kernel_signals || hk_sync_is_shareable(sync);
+}
+
+static inline void
+hk_host_qcopy_count_signals(const struct hk_device *dev,
+                            const struct vk_queue_submit *submit,
+                            uint32_t *deferred_count_out,
+                            uint32_t *kernel_count_out)
+{
+   uint32_t deferred = 0;
+   uint32_t kernel = 0;
+   for (uint32_t i = 0; i < submit->signal_count; ++i) {
+      if (hk_host_qcopy_signal_is_deferred(dev, submit->signals[i].sync))
+         deferred++;
+      else
+         kernel++;
+   }
+   if (deferred_count_out)
+      *deferred_count_out = deferred;
+   if (kernel_count_out)
+      *kernel_count_out = kernel;
+}
+
+static inline void
+hk_host_qcopy_mark_submit_deferred_signals(const struct hk_device *dev,
+                                           struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->signal_count; ++i) {
+      if (hk_host_qcopy_signal_is_deferred(dev, submit->signals[i].sync))
+         submit->signals[i].host_deferred = true;
+   }
+}
+
+/* Partition submit->signals into kernel-owned and host-deferred arrays when a
+ * submission contains both (only possible when dev->host_qcopy_kernel_signals
+ * is true and a submission mixes private and shareable outputs). */
+static bool
+hk_host_qcopy_partition_signals(const struct hk_device *dev,
+                                const struct vk_queue_submit *submit,
+                                struct vk_sync_signal *stack_buf,
+                                uint32_t stack_cap,
+                                struct vk_sync_signal **heap_out,
+                                struct vk_sync_signal **kernel_out,
+                                uint32_t *kernel_count_out,
+                                struct vk_sync_signal **deferred_out,
+                                uint32_t *deferred_count_out)
+{
+   *heap_out = NULL;
+   uint32_t deferred_count = 0;
+   uint32_t kernel_count = 0;
+   hk_host_qcopy_count_signals(dev, submit, &deferred_count, &kernel_count);
+   *kernel_count_out = kernel_count;
+   *deferred_count_out = deferred_count;
+
+   if (deferred_count == 0) {
+      *kernel_out = submit->signals;
+      *deferred_out = NULL;
+      return true;
+   }
+   if (kernel_count == 0) {
+      *kernel_out = NULL;
+      *deferred_out = submit->signals;
+      return true;
+   }
+
+   struct vk_sync_signal *buf = stack_buf;
+   if (unlikely(submit->signal_count > stack_cap)) {
+      buf = malloc((size_t)submit->signal_count * sizeof(*buf));
+      if (!buf)
+         return false;
+      *heap_out = buf;
+   }
+
+   struct vk_sync_signal *kdst = buf;
+   struct vk_sync_signal *ddst = buf + kernel_count;
+   uint32_t ki = 0, di = 0;
+   for (uint32_t i = 0; i < submit->signal_count; ++i) {
+      if (hk_host_qcopy_signal_is_deferred(dev, submit->signals[i].sync))
+         ddst[di++] = submit->signals[i];
+      else
+         kdst[ki++] = submit->signals[i];
+   }
+   assert(ki == kernel_count && di == deferred_count);
+   *kernel_out = kdst;
+   *deferred_out = ddst;
+   return true;
 }
 
 /* Take over the host query copies that this submission's waits depend on
@@ -1079,44 +1168,144 @@ hk_queue_note_qcopy_waits(struct hk_device *dev, struct hk_queue *queue,
       queue->host_qcopy.has_causal = true;
 }
 
+static inline bool
+hk_queue_qcopy_clock_needs_stamp(const struct hk_device *dev,
+                                 const struct hk_queue *queue,
+                                 bool adding_own_op)
+{
+   if (!dev->host_qcopy_kernel_signals)
+      return false;
+   if (!adding_own_op &&
+       likely(p_atomic_read(&dev->host_qcopy_op_inflight) == 0))
+      return false;
+   const struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   if (adding_own_op || w->has_causal)
+      return true;
+   return w->lock_init &&
+          w->op_seq > p_atomic_read_u64(&dev->qcopy_done_seq[w->clock_slot]);
+}
+
+static inline bool
+hk_queue_reserve_qcopy_signals(struct hk_device *dev,
+                               const struct hk_queue *queue,
+                               uint32_t kernel_signal_count,
+                               bool adding_own_op, uint32_t *reserved_inout)
+{
+   if (!kernel_signal_count ||
+       !hk_queue_qcopy_clock_needs_stamp(dev, queue, adding_own_op))
+      return true;
+   if (*reserved_inout >= kernel_signal_count)
+      return true;
+   const uint32_t extra = kernel_signal_count - *reserved_inout;
+   if (!hk_gpu_waits_reserve_qcopies(dev, extra))
+      return false;
+   *reserved_inout += extra;
+   return true;
+}
+
 /* Host-deferred signals publish only after all causal copies on this and other
  * queues complete: drop stale binary entries and advance higher timeline floors
- * without taking gw->lock when no payloads are tracked. */
+ * without taking gw->lock when no payloads are tracked. Never allocates. */
 static inline void
-hk_queue_note_qcopy_deferred_signals(struct hk_device *dev,
-                                     const struct vk_queue_submit *submit)
+hk_queue_note_qcopy_deferred_signals_arr(struct hk_device *dev,
+                                         uint32_t signal_count,
+                                         const struct vk_sync_signal *signals)
 {
-   if (dev->host_qcopy_kernel_signals && submit->signal_count > 0 &&
-       unlikely(p_atomic_read(&dev->gpu_waits.qcopy.active) > 0))
-      hk_gpu_waits_stamp_qcopies(dev, submit->signal_count, submit->signals,
-                                 NULL);
+   if (dev->host_qcopy_kernel_signals && signal_count > 0)
+      hk_gpu_waits_stamp_qcopies_reserved(dev, signal_count, signals, NULL, 0);
 }
 
 /* Record on the kernel-signalled outputs of this submission every copy that
  * happens-before them: this queue's own, including this submission's (already
- * enqueued), and those it depends on through earlier waits. */
+ * enqueued), and those it depends on through earlier waits. Consumes
+ * *reserved_inout slots previously obtained from hk_queue_reserve_qcopy_signals(). */
 static inline void
-hk_queue_note_qcopy_signals(struct hk_device *dev, struct hk_queue *queue,
-                            const struct vk_queue_submit *submit)
+hk_queue_note_qcopy_signals_reserved(struct hk_device *dev,
+                                     struct hk_queue *queue,
+                                     uint32_t signal_count,
+                                     const struct vk_sync_signal *signals,
+                                     uint32_t *reserved_inout)
 {
-   if (!dev->host_qcopy_kernel_signals || !submit->signal_count ||
-       likely(p_atomic_read(&dev->host_qcopy_op_inflight) == 0))
+   const uint32_t reserved = reserved_inout ? *reserved_inout : 0;
+   if (reserved_inout)
+      *reserved_inout = 0;
+
+   if (!dev->host_qcopy_kernel_signals || !signal_count) {
+      if (reserved)
+         hk_gpu_waits_unreserve_qcopies(dev, reserved);
       return;
+   }
+
+   if (likely(p_atomic_read(&dev->host_qcopy_op_inflight) == 0)) {
+      if (reserved)
+         hk_gpu_waits_unreserve_qcopies(dev, reserved);
+      hk_gpu_waits_stamp_qcopies_reserved(dev, signal_count, signals, NULL, 0);
+      return;
+   }
 
    const struct hk_host_qcopy_worker *w = &queue->host_qcopy;
    const bool own_live =
       w->lock_init &&
       w->op_seq > p_atomic_read_u64(&dev->qcopy_done_seq[w->clock_slot]);
    if (!own_live && !w->has_causal) {
-      hk_queue_note_qcopy_deferred_signals(dev, submit);
+      if (reserved)
+         hk_gpu_waits_unreserve_qcopies(dev, reserved);
+      hk_queue_note_qcopy_deferred_signals_arr(dev, signal_count, signals);
       return;
    }
 
    struct hk_qcopy_clock clock = w->causal;
    if (w->lock_init)
       clock.seq[w->clock_slot] = MAX2(clock.seq[w->clock_slot], w->op_seq);
-   hk_gpu_waits_stamp_qcopies(dev, submit->signal_count, submit->signals,
-                              &clock);
+   hk_gpu_waits_stamp_qcopies_reserved(dev, signal_count, signals, &clock,
+                                       reserved);
+}
+
+/* Transactional variant for GPU submissions whose ioctl may return an
+ * untouched refusal: publishes provisional causal-clock entries before the
+ * ioctl WITHOUT raising existing timeline `after` floors or dropping older
+ * binary entries until hk_gpu_waits_qcopy_txn_commit(). */
+static inline void
+hk_queue_note_qcopy_signals_txn_begin(struct hk_device *dev,
+                                      struct hk_queue *queue,
+                                      struct hk_qcopy_txn *txn,
+                                      uint32_t *reserved_inout)
+{
+   const uint32_t reserved = reserved_inout ? *reserved_inout : 0;
+   if (reserved_inout)
+      *reserved_inout = 0;
+
+   if (!dev->host_qcopy_kernel_signals || !txn->sig_count) {
+      if (reserved)
+         hk_gpu_waits_unreserve_qcopies(dev, reserved);
+      return;
+   }
+
+   if (likely(p_atomic_read(&dev->host_qcopy_op_inflight) == 0)) {
+      if (reserved)
+         hk_gpu_waits_unreserve_qcopies(dev, reserved);
+      if (txn->has_timeline ||
+          unlikely(p_atomic_read(&dev->gpu_waits.qcopy.active) > 0 ||
+                   p_atomic_read(&dev->gpu_waits.qcopy.active_txn_count) > 0))
+         hk_gpu_waits_qcopy_txn_begin_reserved(dev, txn, NULL, 0);
+      return;
+   }
+
+   const struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   const bool own_live =
+      w->lock_init &&
+      w->op_seq > p_atomic_read_u64(&dev->qcopy_done_seq[w->clock_slot]);
+   if (!own_live && !w->has_causal) {
+      if (reserved)
+         hk_gpu_waits_unreserve_qcopies(dev, reserved);
+      hk_gpu_waits_qcopy_txn_begin_reserved(dev, txn, NULL, 0);
+      return;
+   }
+
+   struct hk_qcopy_clock clock = w->causal;
+   if (w->lock_init)
+      clock.seq[w->clock_slot] = MAX2(clock.seq[w->clock_slot], w->op_seq);
+   hk_gpu_waits_qcopy_txn_begin_reserved(dev, txn, &clock, reserved);
 }
 
 /* Whether copy job op_seq (0: no VkBuffer copies) of queue q happens-before
@@ -1132,6 +1321,141 @@ hk_queue_waited_on_qcopy(const struct hk_queue *self_queue,
 static void hk_device_wait_other_queues_host_qcopy_ops(
    struct hk_device *dev, struct hk_queue *self_queue);
 
+struct hk_empty_submit_prep {
+   struct vk_sync_signal sig_part_stack[16];
+   struct vk_sync_signal *sig_part_heap;
+   struct vk_sync_signal *kernel_signals;
+   struct vk_sync_signal *deferred_signals;
+   uint32_t kernel_signal_count;
+   uint32_t deferred_signal_count;
+   struct hk_host_qcopy_job *host_job;
+   uint32_t local_qcopy_reserved;
+   uint32_t *qcopy_reserved;
+   struct hk_qcopy_clock saved_causal;
+   bool saved_has_causal;
+   bool causal_saved;
+   bool has_shareable_signal;
+};
+
+static void
+hk_queue_empty_submit_cleanup(struct hk_device *dev, struct hk_queue *queue,
+                              struct hk_empty_submit_prep *prep)
+{
+   if (prep->host_job) {
+      hk_host_qcopy_job_destroy_unref(dev, prep->host_job);
+      prep->host_job = NULL;
+   }
+   if (prep->local_qcopy_reserved) {
+      hk_gpu_waits_unreserve_qcopies(dev, prep->local_qcopy_reserved);
+      prep->local_qcopy_reserved = 0;
+   }
+   if (prep->causal_saved && queue) {
+      queue->host_qcopy.causal = prep->saved_causal;
+      queue->host_qcopy.has_causal = prep->saved_has_causal;
+      prep->causal_saved = false;
+   }
+   free(prep->sig_part_heap);
+   prep->sig_part_heap = NULL;
+}
+
+/* Prepare all fallible allocations, causal-clock reservations, deferred worker
+ * jobs, pending-input waits, and sparse-wait syncobj creation for an empty
+ * submission BEFORE any irreversible host-reset or sync-ordinal mutations so
+ * host OOM stays clean and retryable. */
+static VkResult
+hk_queue_empty_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
+                              struct vk_queue_submit *submit,
+                              struct hk_host_qcopy_job *publish_job,
+                              uint32_t *pre_reserved_qcopy_clock,
+                              struct hk_empty_submit_prep *prep)
+{
+   memset(prep, 0, sizeof(*prep));
+   prep->kernel_signals = submit->signals;
+   prep->kernel_signal_count = submit->signal_count;
+   prep->qcopy_reserved = pre_reserved_qcopy_clock ? pre_reserved_qcopy_clock
+                                                   : &prep->local_qcopy_reserved;
+
+   if (unlikely(vk_device_is_lost_no_report(&dev->vk)))
+      return VK_ERROR_DEVICE_LOST;
+
+   if (dev->host_qcopy_enabled && submit->wait_count > 0) {
+      /* Never block on pending input semaphores while holding an unarmed
+       * publish_job on w->jobs (doing so can ABBA-deadlock against a producer
+       * waiting for unarmed jobs in hk_host_qcopy_wait_conflicts_ex()).
+       * Callers passing publish_job wait before enqueueing it unarmed. */
+      if (!publish_job &&
+          unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
+         VkResult wait_res = hk_host_qcopy_wait_pending_inputs(dev, submit);
+         if (wait_res != VK_SUCCESS)
+            return wait_res;
+      }
+      prep->saved_causal = queue->host_qcopy.causal;
+      prep->saved_has_causal = queue->host_qcopy.has_causal;
+      prep->causal_saved = true;
+      hk_queue_note_qcopy_waits(dev, queue, submit);
+   }
+
+   prep->has_shareable_signal = dev->host_qcopy_kernel_signals &&
+                                submit->signal_count > 0 &&
+                                hk_submit_has_shareable_signal(submit);
+
+   const bool check_host_defer =
+      dev->host_qcopy_enabled && submit->signal_count > 0 && !publish_job &&
+      unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) > 0);
+   if (check_host_defer) {
+      if (!hk_host_qcopy_partition_signals(
+             dev, submit, prep->sig_part_stack, ARRAY_SIZE(prep->sig_part_stack),
+             &prep->sig_part_heap, &prep->kernel_signals,
+             &prep->kernel_signal_count, &prep->deferred_signals,
+             &prep->deferred_signal_count)) {
+         hk_queue_empty_submit_cleanup(dev, queue, prep);
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   const bool need_host_job =
+      check_host_defer && prep->deferred_signal_count > 0;
+
+   /* Reserve causal-clock capacity for kernel-signalled outputs BEFORE
+    * allocating host_job or mutating any queue/query state so OOM returns
+    * cleanly without side effects or device-wide dependencies. */
+   if (dev->host_qcopy_enabled && prep->kernel_signal_count > 0 &&
+       !hk_queue_reserve_qcopy_signals(dev, queue, prep->kernel_signal_count,
+                                       false, prep->qcopy_reserved)) {
+      hk_queue_empty_submit_cleanup(dev, queue, prep);
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   if (need_host_job) {
+      if (!hk_host_qcopy_worker_ensure(dev, queue)) {
+         hk_queue_empty_submit_cleanup(dev, queue, prep);
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      prep->host_job = hk_host_qcopy_job_alloc_empty(
+         dev, prep->deferred_signal_count, prep->deferred_signals);
+      if (!prep->host_job) {
+         hk_queue_empty_submit_cleanup(dev, queue, prep);
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   const bool has_bind = vk_queue_submit_has_bind(submit);
+   const bool is_sparse = submit->is_bind_sparse || has_bind;
+   if (is_sparse && !has_bind && submit->wait_count > 0 &&
+       !queue->drm.sparse_wait_syncobj) {
+      uint32_t handle = 0;
+      if (drmSyncobjCreate(dev->dev.fd, 0, &handle)) {
+         hk_queue_empty_submit_cleanup(dev, queue, prep);
+         return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+      }
+      __atomic_store_n(&queue->drm.sparse_wait_syncobj, handle,
+                       __ATOMIC_RELEASE);
+   }
+
+   return VK_SUCCESS;
+}
+
 /*
  * We need to specially handle submits with no control streams. The kernel
  * can't accept empty submits, but we can end up here in Vulkan for
@@ -1139,54 +1463,39 @@ static void hk_device_wait_other_queues_host_qcopy_ops(
  * we simply tie the fences together.
  */
 static VkResult
-queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
-                      struct vk_queue_submit *submit,
-                      struct hk_host_qcopy_job *publish_job)
+queue_submit_empty_prepared(struct hk_device *dev, struct hk_queue *queue,
+                            struct vk_queue_submit *submit,
+                            struct hk_host_qcopy_job *publish_job,
+                            struct hk_empty_submit_prep *prep)
 {
    int fd = dev->dev.fd;
+   struct vk_sync_signal *kernel_signals = prep->kernel_signals;
+   struct vk_sync_signal *deferred_signals = prep->deferred_signals;
+   const uint32_t kernel_signal_count = prep->kernel_signal_count;
+   const uint32_t deferred_signal_count = prep->deferred_signal_count;
+   uint32_t *qcopy_reserved = prep->qcopy_reserved;
 
-   if (dev->host_qcopy_enabled && submit->wait_count > 0) {
-      if (unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
-         VkResult wait_res = hk_host_qcopy_wait_pending_inputs(dev, submit);
-         if (wait_res != VK_SUCCESS)
-            return wait_res;
-      }
-      hk_queue_note_qcopy_waits(dev, queue, submit);
-   }
+   /* Commit causal clocks captured during preparation (never rolled back once
+    * queue_submit_empty_prepared() begins executing). */
+   prep->causal_saved = false;
 
    /* If this submit exports a shareable signal after waiting on a semaphore
     * (either here or in an earlier submit on this queue), drain any other
-    * queue's causal host_qcopy ops before publishing the external fence. */
-   if (dev->host_qcopy_kernel_signals && submit->signal_count > 0 &&
-       unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0) &&
-       hk_host_qcopy_must_defer_signals(dev, submit)) {
+    * queue's causal host_qcopy ops BEFORE enqueueing host_job unarmed or
+    * publishing the external fence. */
+   if (prep->has_shareable_signal &&
+       unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0)) {
       hk_device_wait_other_queues_host_qcopy_ops(dev, queue);
    }
 
-   /* If an earlier submission on this queue has an in-flight host-CPU async
-    * query copy (writing a VkBuffer or owning deferred user signals), prepare
-    * a 0-op FIFO barrier job and duplicate all output syncobjs before mutating
-    * empty_wait_syncobj so allocation or duplication failure never drops a
-    * dependency or publishes signals early. Pure ts_alias jobs do not own
-    * signals or touch VkBuffers and do not require signal deferral. */
-   struct hk_host_qcopy_job *host_job = NULL;
-   if (dev->host_qcopy_enabled &&
-       hk_host_qcopy_must_defer_signals(dev, submit) &&
-       unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) > 0)) {
-      if (!hk_host_qcopy_worker_ensure(dev, queue))
-         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
-      host_job = hk_host_qcopy_job_alloc_empty(dev, submit->signal_count,
-                                               submit->signals);
-      if (!host_job)
-         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   struct hk_host_qcopy_job *host_job = prep->host_job;
+   if (host_job) {
+      prep->host_job = NULL;
       hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
-      hk_queue_note_qcopy_deferred_signals(dev, submit);
-   } else {
-      hk_queue_note_qcopy_signals(dev, queue, submit);
    }
 
    bool pure_gpu_internal =
-      submit->signal_count > 0 &&
+      kernel_signal_count > 0 &&
       !hk_queue_has_pending_external_wait_for_pure_gpu(dev, queue);
 
    const bool has_bind = vk_queue_submit_has_bind(submit);
@@ -1215,21 +1524,10 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
          const struct vk_drm_syncobj *syncobj =
             vk_sync_as_drm_syncobj(wait->sync);
 
-         if (!queue->drm.sparse_wait_syncobj) {
-            uint32_t handle = 0;
-            if (drmSyncobjCreate(fd, 0, &handle)) {
-               if (host_job)
-                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
-               return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                                "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
-            }
-            __atomic_store_n(&queue->drm.sparse_wait_syncobj, handle,
-                             __ATOMIC_RELEASE);
-         }
-
          if (queue->drm.sparse_wait_value == UINT64_MAX) {
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_device_set_lost(&dev->vk,
                                       "Borealis sparse-wait timeline overflow");
          }
@@ -1241,6 +1539,7 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
          if (ret) {
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_errorf(dev, VK_ERROR_UNKNOWN,
                              "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
          }
@@ -1267,6 +1566,7 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
          if (queue->drm.empty_wait_value == UINT64_MAX) {
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_device_set_lost(&dev->vk,
                                       "Borealis empty-wait timeline overflow");
          }
@@ -1278,6 +1578,7 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
          if (ret) {
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_errorf(dev, VK_ERROR_UNKNOWN,
                              "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
          }
@@ -1296,11 +1597,25 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
    if (submit->wait_count > 0 && dev->host_qcopy_enabled)
       queue->host_qcopy.foreign_wait_unflushed = true;
 
-   if (host_job) {
+   /* Stamp causal clocks right before publishing signals (never fails since
+    * capacity was reserved above). */
+   if (host_job)
+      hk_queue_note_qcopy_deferred_signals_arr(dev, deferred_signal_count,
+                                               deferred_signals);
+   if (kernel_signal_count > 0) {
+      hk_queue_note_qcopy_signals_reserved(dev, queue, kernel_signal_count,
+                                           kernel_signals, qcopy_reserved);
+   } else if (prep->local_qcopy_reserved) {
+      hk_gpu_waits_unreserve_qcopies(dev, prep->local_qcopy_reserved);
+      prep->local_qcopy_reserved = 0;
+   }
+
+   if (host_job && kernel_signal_count == 0) {
       if (queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point &&
           hk_queue_sparse_wait_pending(dev, queue)) {
          if (queue->drm.timeline_value == UINT64_MAX) {
             hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_device_set_lost(&dev->vk,
                                       "Borealis queue timeline overflow");
          }
@@ -1310,6 +1625,7 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
                                       queue->drm.sparse_wait_point, 0);
          if (ret) {
             hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_errorf(dev, VK_ERROR_UNKNOWN,
                              "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
          }
@@ -1317,189 +1633,294 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
          queue->drm.sparse_wait_folded_point = queue->drm.sparse_wait_point;
          p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
       }
-      hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
-      const uint64_t tok =
-         hk_gpu_waits_begin_submit(dev, submit->signal_count, submit->signals);
-      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
+      hk_gpu_waits_taint_signals(dev, deferred_signal_count, deferred_signals);
+      const uint64_t tok = hk_gpu_waits_begin_submit(dev, deferred_signal_count,
+                                                     deferred_signals);
+      hk_queue_prepare_host_seq(dev, deferred_signal_count, deferred_signals,
                                 NULL, 0);
-      hk_host_qcopy_reset_binary_signals(dev, host_job);
+      if (!hk_host_qcopy_reset_binary_signals(dev, host_job)) {
+         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+         hk_gpu_waits_end_submit(dev, queue, tok, deferred_signal_count,
+                                 deferred_signals, VK_ERROR_DEVICE_LOST, 0, 0);
+         hk_queue_empty_submit_cleanup(dev, queue, prep);
+         return VK_ERROR_DEVICE_LOST;
+      }
+      hk_host_qcopy_mark_submit_deferred_signals(dev, submit);
       hk_host_qcopy_arm(dev, queue, host_job, queue->drm.timeline_value,
                         queue->drm.empty_wait_point);
-      hk_gpu_waits_end_submit(dev, queue, tok, submit->signal_count,
-                              submit->signals, VK_SUCCESS, 0, 0);
+      hk_gpu_waits_end_submit(dev, queue, tok, deferred_signal_count,
+                              deferred_signals, VK_SUCCESS, 0, 0);
+      hk_queue_empty_submit_cleanup(dev, queue, prep);
       return VK_SUCCESS;
    }
 
+   struct vk_queue_submit kernel_submit = *submit;
+   kernel_submit.signals = kernel_signals;
+   kernel_submit.signal_count = kernel_signal_count;
+
+   VkResult res = VK_SUCCESS;
    if (is_sparse) {
-      if (submit->signal_count == 0)
-         return VK_SUCCESS;
-
-      bool sparse_timeline_pending = false;
-      if (queue->drm.last_sstt_flush_point || queue->drm.sparse_signal_point) {
-         uint64_t done = p_atomic_read(&queue->drm.signalled_value);
-         const uint64_t needed = MAX2(queue->drm.last_sstt_flush_point,
-                                      queue->drm.sparse_signal_point);
-         if (done < needed)
-            hk_queue_query_syncobj_done(dev, queue, &done);
-         if (queue->drm.last_sstt_flush_point &&
-             done >= queue->drm.last_sstt_flush_point) {
-            queue->drm.last_sstt_flush_point = 0;
-            queue->drm.last_sstt_flush_cdm_ord = 0;
+      if (kernel_signal_count > 0) {
+         bool sparse_timeline_pending = false;
+         if (queue->drm.last_sstt_flush_point || queue->drm.sparse_signal_point) {
+            uint64_t done = p_atomic_read(&queue->drm.signalled_value);
+            const uint64_t needed = MAX2(queue->drm.last_sstt_flush_point,
+                                         queue->drm.sparse_signal_point);
+            if (done < needed)
+               hk_queue_query_syncobj_done(dev, queue, &done);
+            if (queue->drm.last_sstt_flush_point &&
+                done >= queue->drm.last_sstt_flush_point) {
+               queue->drm.last_sstt_flush_point = 0;
+               queue->drm.last_sstt_flush_cdm_ord = 0;
+            }
+            if (queue->drm.sparse_signal_point &&
+                done >= queue->drm.sparse_signal_point)
+               queue->drm.sparse_signal_point = 0;
+            sparse_timeline_pending =
+               queue->drm.last_sstt_flush_point != 0 ||
+               queue->drm.sparse_signal_point != 0;
          }
-         if (queue->drm.sparse_signal_point &&
-             done >= queue->drm.sparse_signal_point)
-            queue->drm.sparse_signal_point = 0;
-         sparse_timeline_pending =
-            queue->drm.last_sstt_flush_point != 0 ||
-            queue->drm.sparse_signal_point != 0;
+
+         const bool sparse_wait_pending =
+            hk_queue_sparse_wait_pending(dev, queue);
+         if (!pure_gpu_internal)
+            hk_gpu_waits_taint_signals(dev, kernel_signal_count,
+                                       kernel_signals);
+
+         const unsigned sparse_ordered =
+            pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0;
+         hk_queue_prepare_host_seq(dev, kernel_signal_count, kernel_signals,
+                                   NULL, 0);
+
+         if (!sparse_timeline_pending) {
+            if (publish_job)
+               hk_host_qcopy_mark_published(publish_job);
+            res = hk_queue_finish_submit_signals(
+               dev, queue, &kernel_submit, 0, VK_SUCCESS, sparse_ordered, 0,
+               sparse_wait_pending ? queue_signal_sparse_wait
+                                   : queue_signal_immediate);
+         } else {
+            /* An earlier sparse SSTT flush or timeline-ordered sparse signal is
+             * still in flight on queue->drm.syncobj. Fold any pending sparse
+             * waits onto queue->drm.syncobj and record sparse_signal_point so
+             * later sparse signals and non-cumulative flush_sstt waits stay
+             * ordered after it. */
+            if (sparse_wait_pending &&
+                queue->drm.sparse_wait_point >
+                   queue->drm.sparse_wait_folded_point) {
+               if (queue->drm.timeline_value == UINT64_MAX) {
+                  if (host_job)
+                     hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+                  hk_queue_empty_submit_cleanup(dev, queue, prep);
+                  return vk_device_set_lost(&dev->vk,
+                                            "Borealis queue timeline overflow");
+               }
+               const uint64_t next_point = queue->drm.timeline_value + 1;
+               int ret = drmSyncobjTransfer(fd, queue->drm.syncobj, next_point,
+                                            queue->drm.sparse_wait_syncobj,
+                                            queue->drm.sparse_wait_point, 0);
+               if (ret) {
+                  if (host_job)
+                     hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+                  hk_queue_empty_submit_cleanup(dev, queue, prep);
+                  return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                                   "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+               }
+               queue->drm.timeline_value = next_point;
+               queue->drm.sparse_wait_folded_point =
+                  queue->drm.sparse_wait_point;
+               p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
+            }
+            queue->drm.sparse_signal_point =
+               MAX2(queue->drm.sparse_signal_point, queue->drm.timeline_value);
+            if (publish_job)
+               hk_host_qcopy_mark_published(publish_job);
+            res = hk_queue_finish_submit_signals(
+               dev, queue, &kernel_submit, 0, VK_SUCCESS, sparse_ordered, 0,
+               queue_signal_timeline);
+         }
       }
-
-      const bool sparse_wait_pending = hk_queue_sparse_wait_pending(dev, queue);
-      if (submit->signal_count > 0 && !pure_gpu_internal)
-         hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
-
-      const unsigned sparse_ordered =
-         pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0;
-      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
-                                NULL, 0);
-
-      if (!sparse_timeline_pending) {
-         if (publish_job)
-            hk_host_qcopy_mark_published(publish_job);
-         return hk_queue_finish_submit_signals(
-            dev, queue, submit, 0, VK_SUCCESS, sparse_ordered, 0,
-            sparse_wait_pending ? queue_signal_sparse_wait
-                                : queue_signal_immediate);
-      }
-
-      /* An earlier sparse SSTT flush or timeline-ordered sparse signal is still
-       * in flight on queue->drm.syncobj. Fold any pending sparse waits onto
-       * queue->drm.syncobj and record sparse_signal_point so later sparse
-       * signals and non-cumulative flush_sstt waits stay ordered after it. */
-      if (sparse_wait_pending &&
-          queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point) {
-         if (queue->drm.timeline_value == UINT64_MAX)
+   } else {
+      /* A signal on this queue must wait for both all earlier work on
+       * queue->drm.syncobj and any still-pending waits on empty_wait_syncobj or
+       * sparse_wait_syncobj (from this or earlier empty submissions). Fold them
+       * into queue->drm.syncobj only when signalling (and at most once per
+       * point), keeping their points armed so later kernel submissions still
+       * carry them until observed complete. */
+      if ((kernel_signal_count > 0 || host_job != NULL) &&
+          queue->drm.empty_wait_point > queue->drm.empty_wait_folded_point &&
+          hk_queue_empty_wait_pending(dev, queue)) {
+         if (queue->drm.timeline_value == UINT64_MAX) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_device_set_lost(&dev->vk,
                                       "Borealis queue timeline overflow");
+         }
+
          const uint64_t next_point = queue->drm.timeline_value + 1;
-         int ret = drmSyncobjTransfer(fd, queue->drm.syncobj, next_point,
-                                      queue->drm.sparse_wait_syncobj,
-                                      queue->drm.sparse_wait_point, 0);
-         if (ret)
+         int ret = drmSyncobjTransfer(
+            fd, queue->drm.syncobj, next_point,
+            queue->drm.empty_wait_syncobj, queue->drm.empty_wait_point, 0);
+         if (ret) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
             return vk_errorf(dev, VK_ERROR_UNKNOWN,
                              "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+         }
+
+         queue->drm.timeline_value = next_point;
+         queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
+         p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
+      }
+      if ((kernel_signal_count > 0 || host_job != NULL) &&
+          queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point &&
+          hk_queue_sparse_wait_pending(dev, queue)) {
+         if (queue->drm.timeline_value == UINT64_MAX) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
+            return vk_device_set_lost(&dev->vk,
+                                      "Borealis queue timeline overflow");
+         }
+
+         const uint64_t next_point = queue->drm.timeline_value + 1;
+         int ret = drmSyncobjTransfer(
+            fd, queue->drm.syncobj, next_point,
+            queue->drm.sparse_wait_syncobj, queue->drm.sparse_wait_point, 0);
+         if (ret) {
+            if (host_job)
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_queue_empty_submit_cleanup(dev, queue, prep);
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+         }
+
          queue->drm.timeline_value = next_point;
          queue->drm.sparse_wait_folded_point = queue->drm.sparse_wait_point;
          p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
       }
-      queue->drm.sparse_signal_point =
-         MAX2(queue->drm.sparse_signal_point, queue->drm.timeline_value);
-      if (publish_job)
-         hk_host_qcopy_mark_published(publish_job);
-      return hk_queue_finish_submit_signals(
-         dev, queue, submit, 0, VK_SUCCESS, sparse_ordered, 0,
-         queue_signal_timeline);
-   }
 
-   /* A signal on this queue must wait for both all earlier work on
-    * queue->drm.syncobj and any still-pending waits on empty_wait_syncobj or
-    * sparse_wait_syncobj (from this or earlier empty submissions). Fold them
-    * into queue->drm.syncobj only when signalling (and at most once per
-    * point), keeping their points armed so later kernel submissions still
-    * carry them until observed complete. */
-   if (submit->signal_count > 0 &&
-       queue->drm.empty_wait_point > queue->drm.empty_wait_folded_point &&
-       hk_queue_empty_wait_pending(dev, queue)) {
-      if (queue->drm.timeline_value == UINT64_MAX)
-         return vk_device_set_lost(&dev->vk,
-                                   "Borealis queue timeline overflow");
-
-      const uint64_t next_point = queue->drm.timeline_value + 1;
-      int ret = drmSyncobjTransfer(
-         fd, queue->drm.syncobj, next_point,
-         queue->drm.empty_wait_syncobj, queue->drm.empty_wait_point, 0);
-      if (ret)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
-                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
-
-      queue->drm.timeline_value = next_point;
-      queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
-      p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
-   }
-   if (submit->signal_count > 0 &&
-       queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point &&
-       hk_queue_sparse_wait_pending(dev, queue)) {
-      if (queue->drm.timeline_value == UINT64_MAX)
-         return vk_device_set_lost(&dev->vk,
-                                   "Borealis queue timeline overflow");
-
-      const uint64_t next_point = queue->drm.timeline_value + 1;
-      int ret = drmSyncobjTransfer(
-         fd, queue->drm.syncobj, next_point,
-         queue->drm.sparse_wait_syncobj, queue->drm.sparse_wait_point, 0);
-      if (ret)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
-                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
-
-      queue->drm.timeline_value = next_point;
-      queue->drm.sparse_wait_folded_point = queue->drm.sparse_wait_point;
-      p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
-   }
-
-   struct hk_gpu_wait_ext_source empty_ext = {0};
-   if (submit->signal_count > 0 && !pure_gpu_internal) {
-      struct hk_gpu_wait_ext_source prior_ext = {0};
-      if (hk_queue_prior_ext_wait_source(dev, queue, &prior_ext)) {
-         if (prior_ext.queue && prior_ext.point) {
-            empty_ext = prior_ext;
-         } else {
-            pure_gpu_internal = true;
+      struct hk_gpu_wait_ext_source empty_ext = {0};
+      if (kernel_signal_count > 0 && !pure_gpu_internal) {
+         struct hk_gpu_wait_ext_source prior_ext = {0};
+         if (hk_queue_prior_ext_wait_source(dev, queue, &prior_ext)) {
+            if (prior_ext.queue && prior_ext.point) {
+               empty_ext = prior_ext;
+            } else {
+               pure_gpu_internal = true;
+            }
+         }
+         if (!pure_gpu_internal) {
+            hk_gpu_waits_taint_signals_ext(dev, kernel_signal_count,
+                                           kernel_signals, empty_ext);
          }
       }
-      if (!pure_gpu_internal) {
-         hk_gpu_waits_taint_signals_ext(dev, submit->signal_count,
-                                        submit->signals, empty_ext);
+
+      /* The signals also cover these waits, which no ordinal names: binary
+       * signals get no record. Any wait transferred above is enforced by
+       * queue->drm.empty_wait_point on queue->drm.empty_wait_syncobj, which
+       * every later submission on this queue carries as a kernel input sync
+       * until hk_queue_empty_wait_pending() observes it complete. Combined with
+       * the queue's current ordinals for earlier work, a timeline signal here
+       * stays ordered on this queue instead of permanently marking the timeline
+       * foreign (hk_gpu_waits.h). */
+      const unsigned ordered =
+         (queue->sync.exact_prior && !queue->sib.used
+             ? HK_GPU_WAITS_ORDERED_TIMELINE
+             : 0) |
+         (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
+      uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
+      hk_queue_prepare_host_seq(dev, kernel_signal_count, kernel_signals,
+                                host_seq_gens, ARRAY_SIZE(host_seq_gens));
+      if (publish_job)
+         hk_host_qcopy_mark_published(publish_job);
+      res = hk_queue_finish_submit_signals_ext(
+         dev, queue, &kernel_submit, 0, VK_SUCCESS, ordered, 0,
+         queue_signal_timeline, empty_ext);
+      if (res == VK_SUCCESS && kernel_signal_count > 0 &&
+          queue->drm.timeline_value != 0 &&
+          p_atomic_read(&queue->drm.non_kick_timeline_point) <
+             queue->drm.timeline_value) {
+         hk_queue_record_host_seq(dev, queue, kernel_signal_count,
+                                  kernel_signals, host_seq_gens,
+                                  ARRAY_SIZE(host_seq_gens),
+                                  queue->drm.timeline_value);
       }
    }
 
-   /* The signals also cover these waits, which no ordinal names: binary
-    * signals get no record. Any wait transferred above is enforced by
-    * queue->drm.empty_wait_point on queue->drm.empty_wait_syncobj, which
-    * every later submission on this queue carries as a kernel input sync
-    * until hk_queue_empty_wait_pending() observes it complete. Combined with
-    * the queue's current ordinals for earlier work, a timeline signal here
-    * stays ordered on this queue instead of permanently marking the timeline
-    * foreign (hk_gpu_waits.h). */
-   const unsigned ordered =
-      (queue->sync.exact_prior && !queue->sib.used
-          ? HK_GPU_WAITS_ORDERED_TIMELINE
-          : 0) |
-      (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
-   uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
-   hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
-                             host_seq_gens, ARRAY_SIZE(host_seq_gens));
-   if (publish_job)
-      hk_host_qcopy_mark_published(publish_job);
-   VkResult res = hk_queue_finish_submit_signals_ext(
-      dev, queue, submit, 0, VK_SUCCESS, ordered, 0, queue_signal_timeline,
-      empty_ext);
-   if (res == VK_SUCCESS && submit->signal_count > 0 &&
-       queue->drm.timeline_value != 0 &&
-       p_atomic_read(&queue->drm.non_kick_timeline_point) <
-          queue->drm.timeline_value) {
-      hk_queue_record_host_seq(dev, queue, submit->signal_count,
-                               submit->signals, host_seq_gens,
-                               ARRAY_SIZE(host_seq_gens),
-                               queue->drm.timeline_value);
+   if (host_job) {
+      if (res == VK_SUCCESS &&
+          queue->drm.sparse_wait_point > queue->drm.sparse_wait_folded_point &&
+          hk_queue_sparse_wait_pending(dev, queue)) {
+         if (queue->drm.timeline_value == UINT64_MAX) {
+            res = vk_device_set_lost(&dev->vk,
+                                     "Borealis queue timeline overflow");
+         } else {
+            const uint64_t next_point = queue->drm.timeline_value + 1;
+            int ret = drmSyncobjTransfer(fd, queue->drm.syncobj, next_point,
+                                         queue->drm.sparse_wait_syncobj,
+                                         queue->drm.sparse_wait_point, 0);
+            if (ret) {
+               res = vk_errorf(dev, VK_ERROR_UNKNOWN,
+                               "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+            } else {
+               queue->drm.timeline_value = next_point;
+               queue->drm.sparse_wait_folded_point =
+                  queue->drm.sparse_wait_point;
+               p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
+            }
+         }
+      }
+      if (res == VK_SUCCESS) {
+         hk_gpu_waits_taint_signals(dev, deferred_signal_count,
+                                    deferred_signals);
+         const uint64_t tok = hk_gpu_waits_begin_submit(
+            dev, deferred_signal_count, deferred_signals);
+         hk_queue_prepare_host_seq(dev, deferred_signal_count, deferred_signals,
+                                   NULL, 0);
+         if (!hk_host_qcopy_reset_binary_signals(dev, host_job)) {
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            hk_gpu_waits_end_submit(dev, queue, tok, deferred_signal_count,
+                                    deferred_signals, VK_ERROR_DEVICE_LOST, 0,
+                                    0);
+            res = VK_ERROR_DEVICE_LOST;
+         } else {
+            hk_host_qcopy_mark_submit_deferred_signals(dev, submit);
+            hk_host_qcopy_arm(dev, queue, host_job, queue->drm.timeline_value,
+                              queue->drm.empty_wait_point);
+            hk_gpu_waits_end_submit(dev, queue, tok, deferred_signal_count,
+                                    deferred_signals, VK_SUCCESS, 0, 0);
+         }
+      } else {
+         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+      }
    }
+
+   hk_queue_empty_submit_cleanup(dev, queue, prep);
    return res;
+}
+
+static VkResult
+queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
+                      struct vk_queue_submit *submit,
+                      struct hk_host_qcopy_job *publish_job,
+                      uint32_t *pre_reserved_qcopy_clock)
+{
+   struct hk_empty_submit_prep prep;
+   VkResult res = hk_queue_empty_submit_prepare(
+      dev, queue, submit, publish_job, pre_reserved_qcopy_clock, &prep);
+   if (res != VK_SUCCESS)
+      return res;
+   return queue_submit_empty_prepared(dev, queue, submit, publish_job, &prep);
 }
 
 static VkResult
 queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                    struct vk_queue_submit *submit)
 {
-   return queue_submit_empty_ex(dev, queue, submit, NULL);
+   return queue_submit_empty_ex(dev, queue, submit, NULL, NULL);
 }
 
 /* The ray-query stage state of a G17P render whose vertex or fragment
@@ -3276,6 +3697,45 @@ hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
    simple_mtx_unlock(&dev->async_fences.lock);
 }
 
+/* Pre-create syncobjs for up to `chunk_count` upcoming async ring slots BEFORE
+ * executing irreversible host query resets so drmSyncobjCreate() OOM stays
+ * untouched and recoverable across both single and multi-chunk submissions. */
+static VkResult
+hk_queue_async_fence_ensure_slots(struct hk_device *dev, struct hk_queue *queue,
+                                  unsigned chunk_count)
+{
+   const uint64_t mask = HK_ASYNC_FENCE_RING - 1u;
+   const unsigned to_ensure = MIN2(chunk_count, HK_ASYNC_FENCE_RING);
+
+   simple_mtx_lock(&dev->async_fences.lock);
+   const uint64_t base = queue->async_fences.tail;
+   unsigned missing_idx[HK_ASYNC_FENCE_RING];
+   unsigned missing_count = 0;
+   for (unsigned i = 0; i < to_ensure; ++i) {
+      const unsigned idx = (unsigned)((base + i) & mask);
+      if (!queue->async_fences.syncobjs[idx])
+         missing_idx[missing_count++] = idx;
+   }
+   simple_mtx_unlock(&dev->async_fences.lock);
+
+   for (unsigned i = 0; i < missing_count; ++i) {
+      uint32_t handle = 0;
+      if (drmSyncobjCreate(dev->dev.fd, 0, &handle))
+         return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+      simple_mtx_lock(&dev->async_fences.lock);
+      const unsigned idx = missing_idx[i];
+      if (!queue->async_fences.syncobjs[idx]) {
+         queue->async_fences.syncobjs[idx] = handle;
+         handle = 0;
+      }
+      simple_mtx_unlock(&dev->async_fences.lock);
+      if (handle)
+         drmSyncobjDestroy(dev->dev.fd, handle);
+   }
+   return VK_SUCCESS;
+}
+
 VkResult
 hk_device_check_async_fences(struct hk_device *dev)
 {
@@ -3335,6 +3795,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     uint64_t first_chunk_point,
                     struct hk_frame_anatomy_submit *anatomy,
                     struct hk_cmd_pending *pending, bool async_submit,
+                    uint32_t first_async_syncobj, uint64_t first_async_seq,
                     bool *refused)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
@@ -3378,6 +3839,10 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
       struct hk_drm_command_span span;
       if (!hk_drm_next_command_span(cmdbuf, submit->cmdbuf_size, base_offs,
                                     count, &span)) {
+         if (first_async_syncobj) {
+            hk_queue_async_fence_end(dev, queue, first_async_seq, false);
+            first_async_syncobj = 0;
+         }
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
@@ -3387,6 +3852,10 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
       unsigned cdm_count = span.compute_count;
       unsigned vdm_count = span.render_count;
       if (last && offs != submit->cmdbuf_size) {
+         if (first_async_syncobj) {
+            hk_queue_async_fence_end(dev, queue, first_async_seq, false);
+            first_async_syncobj = 0;
+         }
          if (chunk_timelines)
             queue->drm.timeline_value = last_attempted_point;
          return vk_device_set_lost(
@@ -3416,6 +3885,10 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          if (!hk_drm_rebase_prior(cmd, cmd + 1, submitted_vdm,
                                   submitted_cdm, prior_base,
                                   queue->sync.exact_prior)) {
+            if (first_async_syncobj) {
+               hk_queue_async_fence_end(dev, queue, first_async_seq, false);
+               first_async_syncobj = 0;
+            }
             if (chunk_timelines)
                queue->drm.timeline_value = last_attempted_point;
             return vk_device_set_lost(&dev->vk,
@@ -3500,9 +3973,20 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
       }
 
       if (async_submit && submit_ioctl.out_sync_count > 0) {
-         VkResult acquire_res =
-            hk_queue_async_fence_begin(dev, queue, &async_syncobj, &async_seq);
+         VkResult acquire_res = VK_SUCCESS;
+         if (first && first_async_syncobj) {
+            async_syncobj = first_async_syncobj;
+            async_seq = first_async_seq;
+            first_async_syncobj = 0;
+         } else {
+            acquire_res = hk_queue_async_fence_begin(dev, queue, &async_syncobj,
+                                                     &async_seq);
+         }
          if (acquire_res != VK_SUCCESS) {
+            if (first_async_syncobj) {
+               hk_queue_async_fence_end(dev, queue, first_async_seq, false);
+               first_async_syncobj = 0;
+            }
             if (restore_slot)
                *restore_slot = saved_sync;
             if (chunk_timelines)
@@ -3714,11 +4198,11 @@ hk_sparse_entry_order_cmp(const void *pa, const void *pb)
    return 0;
 }
 
-static inline void
+static inline bool
 hk_flush_raw_bind(struct hk_bind_builder *b)
 {
    if (b->size == 0)
-      return;
+      return true;
 
    struct hk_raw_bind_op raw = {
       .mem = b->mem,
@@ -3728,11 +4212,16 @@ hk_flush_raw_bind(struct hk_bind_builder *b)
       .seq = util_dynarray_num_elements(&b->batch->raw_ops,
                                         struct hk_raw_bind_op),
    };
-   util_dynarray_append(&b->batch->raw_ops, raw);
+   struct hk_raw_bind_op *slot =
+      util_dynarray_grow(&b->batch->raw_ops, struct hk_raw_bind_op, 1);
+   if (!slot)
+      return false;
+   *slot = raw;
    b->size = 0;
+   return true;
 }
 
-static void
+static bool
 hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
 {
    perf_debug(b->dev, "Sparse bind");
@@ -3770,7 +4259,11 @@ hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
       };
    }
 
-   util_dynarray_append(&b->batch->rw_binds, op);
+   struct drm_asahi_gem_bind_op *rw_slot =
+      util_dynarray_grow(&b->batch->rw_binds, struct drm_asahi_gem_bind_op, 1);
+   if (!rw_slot)
+      return false;
+   *rw_slot = op;
 
    if (b->alias_table) {
       struct hk_sparse_alias_bind_op alias_op = {
@@ -3779,7 +4272,11 @@ hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
          .mem = raw->mem,
          .memory_offset = raw->memory_offset,
       };
-      util_dynarray_append(&b->batch->alias_ops, alias_op);
+      struct hk_sparse_alias_bind_op *alias_slot = util_dynarray_grow(
+         &b->batch->alias_ops, struct hk_sparse_alias_bind_op, 1);
+      if (!alias_slot)
+         return false;
+      *alias_slot = alias_op;
    }
 
    /* Single-VA sparse buffers on soft-fault chips and single-VA sparse images
@@ -3788,7 +4285,7 @@ hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
     * +sparse_ro_offset). Skip it to avoid creating an internal VA alias and
     * halve the VM_BIND op count. */
    if (b->single_va)
-      return;
+      return true;
 
    /* Shadow a read-only mapping to the upper half. Keep RO ops separate from
     * RW ops so the final VM_BIND batch stays strictly monotone in VA (all RW
@@ -3803,7 +4300,12 @@ hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
       op.flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&b->dev->dev);
    }
 
-   util_dynarray_append(&b->batch->ro_binds, op);
+   struct drm_asahi_gem_bind_op *ro_slot =
+      util_dynarray_grow(&b->batch->ro_binds, struct drm_asahi_gem_bind_op, 1);
+   if (!ro_slot)
+      return false;
+   *ro_slot = op;
+   return true;
 }
 
 /* Coalesce pairwise-disjoint logical binds in VA order before lowering to
@@ -3815,12 +4317,13 @@ hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
  * resource, restore original submission order to preserve last-write-wins
  * semantics verbatim.
  */
-static void
+static VkResult
 hk_bind_builder_commit_to_batch(struct hk_bind_builder *b,
                                 const VkSparseBufferMemoryBindInfo *buffer_bind,
                                 bool tracked)
 {
-   hk_flush_raw_bind(b);
+   if (!hk_flush_raw_bind(b))
+      return vk_error(b->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    struct hk_sparse_batch *batch = b->batch;
    struct hk_raw_bind_op *raw = batch->raw_ops.data;
@@ -3881,8 +4384,12 @@ hk_bind_builder_commit_to_batch(struct hk_bind_builder *b,
    const uint32_t alias_op_start = util_dynarray_num_elements(
       &batch->alias_ops, struct hk_sparse_alias_bind_op);
 
-   for (unsigned i = 0; i < raw_count; ++i)
-      hk_emit_bind_op(b, &raw[i]);
+   for (unsigned i = 0; i < raw_count; ++i) {
+      if (!hk_emit_bind_op(b, &raw[i])) {
+         util_dynarray_clear(&batch->raw_ops);
+         return vk_error(b->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
 
    const uint32_t rw_op_count =
       util_dynarray_num_elements(&batch->rw_binds,
@@ -3930,8 +4437,13 @@ hk_bind_builder_commit_to_batch(struct hk_bind_builder *b,
          .ordered_disjoint = ordered_disjoint,
          .tracked = tracked,
       };
-      util_dynarray_append(&batch->entries, entry);
+      struct hk_sparse_batch_entry *slot = util_dynarray_grow(
+         &batch->entries, struct hk_sparse_batch_entry, 1);
+      if (!slot)
+         return vk_error(b->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      *slot = entry;
    }
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -4064,7 +4576,7 @@ hk_sparse_batch_unlock_buffers(struct hk_sparse_batch *batch)
    util_dynarray_clear(&batch->locked_buffers);
 }
 
-static void
+static VkResult
 hk_sparse_batch_lock_buffers(struct hk_sparse_batch *batch,
                              const VkSparseBufferMemoryBindInfo *binds,
                              uint32_t count)
@@ -4072,8 +4584,15 @@ hk_sparse_batch_lock_buffers(struct hk_sparse_batch *batch,
    assert(batch->locked_buffers.size == 0);
    for (uint32_t i = 0; i < count; ++i) {
       VK_FROM_HANDLE(hk_buffer, buffer, binds[i].buffer);
-      if (buffer->ro_shadow_lock_init)
-         util_dynarray_append(&batch->locked_buffers, buffer);
+      if (buffer->ro_shadow_lock_init) {
+         struct hk_buffer **slot =
+            util_dynarray_grow(&batch->locked_buffers, struct hk_buffer *, 1);
+         if (!slot) {
+            util_dynarray_clear(&batch->locked_buffers);
+            return vk_error(batch->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         *slot = buffer;
+      }
    }
 
    struct hk_buffer **locked = batch->locked_buffers.data;
@@ -4084,6 +4603,7 @@ hk_sparse_batch_lock_buffers(struct hk_sparse_batch *batch,
 
    for (unsigned i = 0; i < num_locked; ++i)
       simple_mtx_lock(&locked[i]->ro_shadow_lock);
+   return VK_SUCCESS;
 }
 
 static void
@@ -4243,7 +4763,8 @@ hk_sparse_batch_prepare_binds(struct hk_sparse_batch *batch,
 }
 
 static VkResult
-hk_sparse_batch_flush(struct hk_sparse_batch *batch, bool *sstt_updated)
+hk_sparse_batch_flush(struct hk_sparse_batch *batch, bool *sstt_updated,
+                      bool *committed_out)
 {
    struct hk_device *dev = batch->dev;
    struct hk_sparse_batch_entry *entries = batch->entries.data;
@@ -4289,6 +4810,8 @@ hk_sparse_batch_flush(struct hk_sparse_batch *batch, bool *sstt_updated)
          int ret = dev->dev.ops.bo_bind(&dev->dev, submit_ops, op_count);
          if (ret == AGX_BO_BIND_PARTIAL) {
             /* The kernel mappings no longer match the sparse maps. */
+            if (committed_out)
+               *committed_out = true;
             result =
                vk_device_set_lost(&dev->vk, "Partial sparse VM_BIND: %m");
          } else if (ret) {
@@ -4300,6 +4823,8 @@ hk_sparse_batch_flush(struct hk_sparse_batch *batch, bool *sstt_updated)
                                strerror(error));
          } else {
             kernel_bound = true;
+            if (committed_out)
+               *committed_out = true;
             const struct drm_asahi_gem_bind_op *rw_ops = batch->rw_binds.data;
             for (unsigned i = 0; i < entry_count; ++i) {
                const struct hk_sparse_batch_entry *e = &entries[i];
@@ -4307,8 +4832,15 @@ hk_sparse_batch_flush(struct hk_sparse_batch *batch, bool *sstt_updated)
                   VkResult map_res = hk_sparse_buffer_map_commit_ops(
                      dev, e->buffer, e->va, rw_ops + e->rw_op_start,
                      e->rw_op_count);
-                  if (map_res != VK_SUCCESS && result == VK_SUCCESS)
-                     result = map_res;
+                  if (map_res != VK_SUCCESS && result == VK_SUCCESS) {
+                     /* Kernel VM mappings already committed and now diverge
+                      * from the sparse residency map: must lose the device. */
+                     result = vk_device_set_lost(
+                        &dev->vk,
+                        "Failed to update sparse buffer residency map after "
+                        "VM_BIND: %s",
+                        vk_Result_to_str(map_res));
+                  }
                } else if (e->image) {
                   hk_sparse_image_map_commit_ops(
                      dev, e->image, e->va, rw_ops + e->rw_op_start,
@@ -4355,14 +4887,14 @@ hk_sparse_batch_flush(struct hk_sparse_batch *batch, bool *sstt_updated)
    return result;
 }
 
-static void
+static bool
 hk_add_bind(struct hk_bind_builder *b, struct hk_device_memory *mem,
             VkDeviceSize resourceOffset, VkDeviceSize size,
             VkDeviceSize memoryOffset)
 {
    /* Discard trivial binds to simplify the below logic. */
    if (size == 0)
-      return;
+      return true;
 
    /* Try to merge with the previous bind */
    if (b->size && b->mem == mem &&
@@ -4370,20 +4902,22 @@ hk_add_bind(struct hk_bind_builder *b, struct hk_device_memory *mem,
        (!mem || memoryOffset == b->memoryOffset + b->size)) {
 
       b->size += size;
-      return;
+      return true;
    }
 
    /* Otherwise, flush the previous bind and replace with the new one */
-   hk_flush_raw_bind(b);
+   if (!hk_flush_raw_bind(b))
+      return false;
    b->mem = mem;
    b->resourceOffset = resourceOffset;
    b->size = size;
    b->memoryOffset = memoryOffset;
+   return true;
 }
 
 static inline void
 hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
-                         bool is_image)
+                         uint64_t mem_offset, uint64_t size, bool is_image)
 {
    if (!mem)
       return;
@@ -4404,6 +4938,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
    if (!p_atomic_xchg(&mem->has_sparse_binding, true)) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
+         p_atomic_inc(&mem->qcopy_alias_gen);
          p_atomic_inc(&dev->qcopy_alias_gen);
          bumped = true;
       }
@@ -4412,20 +4947,29 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         if (!bumped && p_atomic_read(&mem->has_qcopy_dst_binding))
+         if (!bumped && p_atomic_read(&mem->has_qcopy_dst_binding)) {
+            p_atomic_inc(&mem->qcopy_alias_gen);
             p_atomic_inc(&dev->qcopy_alias_gen);
+         }
       }
    } else {
       if (!p_atomic_read(&mem->has_gpu_readable_binding)) {
          p_atomic_set(&mem->has_gpu_readable_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         if (!bumped && p_atomic_read(&mem->has_qcopy_dst_binding))
+         if (!bumped && p_atomic_read(&mem->has_qcopy_dst_binding)) {
+            p_atomic_inc(&mem->qcopy_alias_gen);
             p_atomic_inc(&dev->qcopy_alias_gen);
+         }
       }
    }
    if ((had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
-       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-      hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+      if (size > 0 && mem->bo && mem->bo->va)
+         hk_device_wait_host_qcopy_dst_range(
+            dev, mem->bo, hk_device_memory_addr(mem) + mem_offset, size);
+      else
+         hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+   }
 }
 
 static VkResult
@@ -4461,16 +5005,24 @@ hk_sparse_batch_add_buffer(struct hk_sparse_batch *batch,
 
       if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
          cur_mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
-         hk_sparse_note_mem_alias(device, cur_mem, false);
+         hk_sparse_note_mem_alias(device, cur_mem, bind->pBinds[i].memoryOffset,
+                                  bind->pBinds[i].size, false);
          hk_device_memory_note_sparse_buffer_bind(device, cur_mem);
       }
 
-      hk_add_bind(&b, cur_mem, bind->pBinds[i].resourceOffset,
-                  bind->pBinds[i].size, bind->pBinds[i].memoryOffset);
+      if (!hk_add_bind(&b, cur_mem, bind->pBinds[i].resourceOffset,
+                       bind->pBinds[i].size, bind->pBinds[i].memoryOffset)) {
+         util_dynarray_clear(&batch->raw_ops);
+         if (tracked)
+            hk_sparse_alias_abort_buffer(device, buffer, bind);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
 
-   hk_bind_builder_commit_to_batch(&b, bind, tracked);
-   return VK_SUCCESS;
+   VkResult result = hk_bind_builder_commit_to_batch(&b, bind, tracked);
+   if (result != VK_SUCCESS && tracked)
+      hk_sparse_alias_abort_buffer(device, buffer, bind);
+   return result;
 }
 
 static UNUSED VkResult
@@ -4479,19 +5031,19 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 {
    struct hk_sparse_batch batch;
    hk_sparse_batch_init(&batch, device);
-   hk_sparse_batch_lock_buffers(&batch, bind, 1);
-
-   VkResult result = hk_sparse_batch_add_buffer(&batch, bind);
+   VkResult result = hk_sparse_batch_lock_buffers(&batch, bind, 1);
+   if (result == VK_SUCCESS)
+      result = hk_sparse_batch_add_buffer(&batch, bind);
    if (result != VK_SUCCESS)
       hk_sparse_batch_abort(&batch);
    else
-      result = hk_sparse_batch_flush(&batch, NULL);
+      result = hk_sparse_batch_flush(&batch, NULL, NULL);
 
    hk_sparse_batch_fini(&batch);
    return result;
 }
 
-static void
+static VkResult
 hk_sparse_batch_add_image_opaque(
    struct hk_sparse_batch *batch, const VkSparseImageOpaqueMemoryBindInfo *bind)
 {
@@ -4511,7 +5063,8 @@ hk_sparse_batch_add_image_opaque(
          struct hk_device_memory *mem = NULL;
          if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
             mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
-            hk_sparse_note_mem_alias(device, mem, true);
+            hk_sparse_note_mem_alias(device, mem, bind->pBinds[i].memoryOffset,
+                                     bind->pBinds[i].size, true);
          }
 
          VkDeviceSize resourceOffset = bind->pBinds[i].resourceOffset;
@@ -4545,7 +5098,10 @@ hk_sparse_batch_add_image_opaque(
                const uint64_t image_offset =
                   layer * layout->layer_stride_B + tail_offset_B + in_layer;
 
-               hk_add_bind(&b, mem, image_offset, size, mem_offset);
+               if (!hk_add_bind(&b, mem, image_offset, size, mem_offset)) {
+                  util_dynarray_clear(&batch->raw_ops);
+                  return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               }
                offset += size;
                mem_offset += size;
                remaining -= size;
@@ -4559,12 +5115,19 @@ hk_sparse_batch_add_image_opaque(
          if (start >= end)
             continue;
 
-         hk_add_bind(&b, mem, start - plane_start, end - start,
-                     bind->pBinds[i].memoryOffset + (start - resourceOffset));
+         if (!hk_add_bind(&b, mem, start - plane_start, end - start,
+                          bind->pBinds[i].memoryOffset +
+                             (start - resourceOffset))) {
+            util_dynarray_clear(&batch->raw_ops);
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
       }
 
-      hk_bind_builder_commit_to_batch(&b, NULL, false);
+      VkResult result = hk_bind_builder_commit_to_batch(&b, NULL, false);
+      if (result != VK_SUCCESS)
+         return result;
    }
+   return VK_SUCCESS;
 }
 
 static UNUSED VkResult
@@ -4574,8 +5137,11 @@ hk_sparse_image_opaque_bind_memory_ex(
 {
    struct hk_sparse_batch batch;
    hk_sparse_batch_init(&batch, device);
-   hk_sparse_batch_add_image_opaque(&batch, bind);
-   VkResult result = hk_sparse_batch_flush(&batch, sstt_updated);
+   VkResult result = hk_sparse_batch_add_image_opaque(&batch, bind);
+   if (result != VK_SUCCESS)
+      hk_sparse_batch_abort(&batch);
+   else
+      result = hk_sparse_batch_flush(&batch, sstt_updated, NULL);
    hk_sparse_batch_fini(&batch);
    return result;
 }
@@ -4587,7 +5153,7 @@ hk_sparse_image_opaque_bind_memory(
    return hk_sparse_image_opaque_bind_memory_ex(device, bind, NULL);
 }
 
-static void
+static bool
 bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
              struct ail_layout *layout, unsigned layer, unsigned level,
              VkOffset3D offset, VkExtent3D extent, struct ail_tile std_size_el,
@@ -4618,10 +5184,10 @@ bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
    if (y % std_size_el.height_el)
       mem_offset_B += (2 * AIL_PAGESIZE);
 
-   hk_add_bind(b, mem, bo_offset_B, AIL_PAGESIZE, mem_offset_B);
+   return hk_add_bind(b, mem, bo_offset_B, AIL_PAGESIZE, mem_offset_B);
 }
 
-static void
+static VkResult
 hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
                           const VkSparseImageMemoryBindInfo *bind)
 {
@@ -4635,12 +5201,6 @@ hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
       plane->sparse_alias_tracked ? &plane->sparse_va_table : NULL);
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
-      struct hk_device_memory *mem = NULL;
-      if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
-         mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
-         hk_sparse_note_mem_alias(device, mem, true);
-      }
-
       uint64_t mem_offset = bind->pBinds[i].memoryOffset;
       const uint32_t layer = bind->pBinds[i].subresource.arrayLayer;
       const uint32_t level = bind->pBinds[i].subresource.mipLevel;
@@ -4669,19 +5229,42 @@ hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
       std_size_el.width_el *= 2;
       std_size_el.height_el *= 2;
 
+      struct hk_device_memory *mem = NULL;
+      if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
+         mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
+         const uint64_t ext_w_stl =
+            DIV_ROUND_UP(bind_extent.width, std_size_el.width_el);
+         const uint64_t ext_h_stl =
+            DIV_ROUND_UP(bind_extent.height, std_size_el.height_el);
+         uint64_t tile_bytes = 0;
+         if (ext_w_stl && ext_h_stl && bind_extent.depth &&
+             ext_w_stl <= UINT64_MAX / ext_h_stl &&
+             ext_w_stl * ext_h_stl <= UINT64_MAX / bind_extent.depth &&
+             ext_w_stl * ext_h_stl * (uint64_t)bind_extent.depth <=
+                UINT64_MAX / (4u * AIL_PAGESIZE)) {
+            tile_bytes = ext_w_stl * ext_h_stl * (uint64_t)bind_extent.depth *
+                         4u * AIL_PAGESIZE;
+         }
+         hk_sparse_note_mem_alias(device, mem, mem_offset, tile_bytes, true);
+      }
+
       for (unsigned z = 0; z < bind_extent.depth; z += 1) {
          for (unsigned y = 0; y < bind_extent.height;
               y += tilesize_el.height_el) {
             for (unsigned x = 0; x < bind_extent.width;
                  x += tilesize_el.width_el) {
-               bind_hw_tile(&b, mem, layout, layer, level, bind_offset,
-                            bind_extent, std_size_el, mem_offset, x, y, z);
+               if (!bind_hw_tile(&b, mem, layout, layer, level, bind_offset,
+                                 bind_extent, std_size_el, mem_offset, x, y,
+                                 z)) {
+                  util_dynarray_clear(&batch->raw_ops);
+                  return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               }
             }
          }
       }
    }
 
-   hk_bind_builder_commit_to_batch(&b, NULL, false);
+   return hk_bind_builder_commit_to_batch(&b, NULL, false);
 }
 
 static UNUSED VkResult
@@ -4691,8 +5274,11 @@ hk_sparse_image_bind_memory_ex(struct hk_device *device,
 {
    struct hk_sparse_batch batch;
    hk_sparse_batch_init(&batch, device);
-   hk_sparse_batch_add_image(&batch, bind);
-   VkResult result = hk_sparse_batch_flush(&batch, sstt_updated);
+   VkResult result = hk_sparse_batch_add_image(&batch, bind);
+   if (result != VK_SUCCESS)
+      hk_sparse_batch_abort(&batch);
+   else
+      result = hk_sparse_batch_flush(&batch, sstt_updated, NULL);
    hk_sparse_batch_fini(&batch);
    return result;
 }
@@ -4704,45 +5290,106 @@ hk_sparse_image_bind_memory(struct hk_device *device,
    return hk_sparse_image_bind_memory_ex(device, bind, NULL);
 }
 
+struct hk_sparse_buf_seen_entry {
+   VkBuffer handle;
+   uint32_t gen;
+};
+
+struct hk_sparse_buf_seen {
+   struct hk_sparse_buf_seen_entry stack[128];
+   struct hk_sparse_buf_seen_entry *table;
+   size_t cap;
+   uint32_t gen;
+};
+
+static inline void
+hk_sparse_buf_seen_init(struct hk_sparse_buf_seen *seen)
+{
+   memset(seen->stack, 0, sizeof(seen->stack));
+   seen->table = seen->stack;
+   seen->cap = ARRAY_SIZE(seen->stack);
+   seen->gen = 0;
+}
+
+static inline void
+hk_sparse_buf_seen_fini(struct hk_sparse_buf_seen *seen)
+{
+   if (seen->table != seen->stack)
+      free(seen->table);
+   seen->table = seen->stack;
+   seen->cap = ARRAY_SIZE(seen->stack);
+}
+
+static inline size_t
+hk_sparse_buf_hash_slot(VkBuffer handle, size_t mask)
+{
+   uint64_t h = (uint64_t)(uintptr_t)handle;
+   h ^= h >> 33;
+   h *= UINT64_C(0xff51afd7ed558ccd);
+   h ^= h >> 33;
+   return (size_t)h & mask;
+}
+
+/* Reusable generation-tagged hash table that grows only with the active unique
+ * run length (O(N) total time and O(max_run_len) memory across the whole
+ * submission, never O(N^2) on repeated handles). */
 static uint32_t
-hk_sparse_buffer_unique_run_end(const VkSparseBufferMemoryBindInfo *binds,
+hk_sparse_buffer_unique_run_end(struct hk_sparse_buf_seen *seen,
+                                const VkSparseBufferMemoryBindInfo *binds,
                                 uint32_t start, uint32_t count)
 {
-   const uint32_t rem = count - start;
-   if (rem <= 1)
+   if (count - start <= 1)
       return count;
 
-   VkBuffer stack_ht[128] = {0};
-   VkBuffer *ht = stack_ht;
-   size_t cap = ARRAY_SIZE(stack_ht);
-
-   if (rem > ARRAY_SIZE(stack_ht) / 2) {
-      if (rem > (1u << 20))
-         return start + 1;
-      cap = (size_t)util_next_power_of_two64((uint64_t)rem * 2);
-      ht = calloc(cap, sizeof(*ht));
-      if (!ht)
-         return start + 1;
+   if (++seen->gen == 0) {
+      memset(seen->table, 0, seen->cap * sizeof(*seen->table));
+      seen->gen = 1;
    }
 
-   const size_t mask = cap - 1;
+   const uint32_t gen = seen->gen;
+   uint32_t run_len = 0;
    uint32_t end = start;
    for (; end < count; ++end) {
       const VkBuffer handle = binds[end].buffer;
       if (handle == VK_NULL_HANDLE)
          break;
-      uint64_t h = (uint64_t)(uintptr_t)handle;
-      h ^= h >> 33;
-      h *= UINT64_C(0xff51afd7ed558ccd);
-      h ^= h >> 33;
-      size_t slot = (size_t)h & mask;
+
+      if ((size_t)(run_len + 1) * 2 > seen->cap) {
+         if (seen->cap >= (1u << 21))
+            break;
+         const size_t new_cap = seen->cap * 2;
+         struct hk_sparse_buf_seen_entry *new_table =
+            calloc(new_cap, sizeof(*new_table));
+         if (!new_table)
+            break;
+         const size_t new_mask = new_cap - 1;
+         for (size_t i = 0; i < seen->cap; ++i) {
+            if (seen->table[i].gen != gen)
+               continue;
+            size_t s = hk_sparse_buf_hash_slot(seen->table[i].handle, new_mask);
+            while (new_table[s].gen == gen)
+               s = (s + 1) & new_mask;
+            new_table[s] = seen->table[i];
+         }
+         if (seen->table != seen->stack)
+            free(seen->table);
+         seen->table = new_table;
+         seen->cap = new_cap;
+      }
+
+      const size_t mask = seen->cap - 1;
+      size_t slot = hk_sparse_buf_hash_slot(handle, mask);
       bool dup = false;
       for (;;) {
-         if (ht[slot] == VK_NULL_HANDLE) {
-            ht[slot] = handle;
+         if (seen->table[slot].gen != gen) {
+            seen->table[slot] = (struct hk_sparse_buf_seen_entry){
+               .handle = handle,
+               .gen = gen,
+            };
+            run_len++;
             break;
          }
-         if (ht[slot] == handle) {
+         if (seen->table[slot].handle == handle) {
             dup = true;
             break;
          }
@@ -4752,8 +5399,6 @@ hk_sparse_buffer_unique_run_end(const VkSparseBufferMemoryBindInfo *binds,
          break;
    }
 
-   if (ht != stack_ht)
-      free(ht);
    return end > start ? end : start + 1;
 }
 
@@ -4898,53 +5543,236 @@ hk_queue_submit_bind_sparse_memory_ex(struct hk_device *device,
    }
 
    bool sstt_updated = false;
+   bool any_committed = false;
    struct hk_sparse_batch batch;
    hk_sparse_batch_init(&batch, device);
+   struct hk_sparse_buf_seen seen;
+   hk_sparse_buf_seen_init(&seen);
 
+   /* Pre-size reusable batch dynarrays before the first irreversible VM_BIND
+    * so host OOM in bind-array growth fails cleanly while untouched whenever
+    * possible. Track any_committed across multi-run submissions so any failure
+    * after an earlier run modified kernel mappings is reported as device loss
+    * rather than recoverable OOM. */
+   {
+      uint64_t max_run_bufs = 0;
+      uint64_t max_run_rw = 0;
+      uint64_t max_run_ro = 0;
+      uint64_t max_raw_per_res = 0;
+      uint64_t max_run_entries = 0;
+      uint64_t last_buf_rw = 0;
+      uint64_t last_buf_ro = 0;
+      uint64_t last_buf_entries = 0;
+
+      uint32_t scan = 0;
+      while (scan < submission->buffer_bind_count) {
+         const uint32_t scan_end = hk_sparse_buffer_unique_run_end(
+            &seen, submission->buffer_binds, scan,
+            submission->buffer_bind_count);
+         uint64_t run_rw = 0;
+         uint64_t run_ro = 0;
+         for (uint32_t i = scan; i < scan_end; ++i) {
+            VK_FROM_HANDLE(hk_buffer, buf, submission->buffer_binds[i].buffer);
+            const uint64_t n = submission->buffer_binds[i].bindCount;
+            run_rw += n;
+            if (!hk_buffer_single_va_sparse(device, buf))
+               run_ro += n;
+            max_raw_per_res = MAX2(max_raw_per_res, n);
+         }
+         max_run_bufs = MAX2(max_run_bufs, (uint64_t)(scan_end - scan));
+         max_run_rw = MAX2(max_run_rw, run_rw);
+         max_run_ro = MAX2(max_run_ro, run_ro);
+         max_run_entries =
+            MAX2(max_run_entries, (uint64_t)(scan_end - scan));
+         if (scan_end == submission->buffer_bind_count) {
+            last_buf_rw = run_rw;
+            last_buf_ro = run_ro;
+            last_buf_entries = scan_end - scan;
+         }
+         scan = scan_end;
+      }
+
+      uint64_t img_rw = 0;
+      uint64_t img_ro = 0;
+      uint64_t img_entries = 0;
+      uint64_t img_alias_ops = 0;
+      for (uint32_t i = 0; i < submission->image_opaque_bind_count; ++i) {
+         const VkSparseImageOpaqueMemoryBindInfo *ob =
+            &submission->image_opaque_binds[i];
+         VK_FROM_HANDLE(hk_image, img, ob->image);
+         const bool single_va = hk_image_single_va_sparse(device, img);
+         img_entries += img->plane_count;
+         for (unsigned p = 0; p < img->plane_count; ++p) {
+            uint64_t pn = 0;
+            const uint64_t depth =
+               MAX2((uint64_t)img->planes[p].layout.depth_px, 1u);
+            for (uint32_t j = 0; j < ob->bindCount; ++j) {
+               const uint64_t add =
+                  (p == 0 && ob->pBinds[j].resourceOffset >=
+                                HK_MIP_TAIL_START_OFFSET)
+                     ? depth
+                     : 1u;
+               if (pn <= UINT64_MAX - add)
+                  pn += add;
+            }
+            img_rw += pn;
+            if (!single_va)
+               img_ro += pn;
+            if (img->planes[p].sparse_alias_tracked)
+               img_alias_ops += pn;
+            max_raw_per_res = MAX2(max_raw_per_res, pn);
+         }
+      }
+      for (uint32_t i = 0; i < submission->image_bind_count; ++i) {
+         VK_FROM_HANDLE(hk_image, img, submission->image_binds[i].image);
+         const struct ail_layout *layout = &img->planes[0].layout;
+         const bool single_va = hk_image_single_va_sparse(device, img);
+         const unsigned bw = vk_format_get_blockwidth(img->vk.format);
+         const unsigned bh = vk_format_get_blockheight(img->vk.format);
+         uint64_t tiles = 0;
+         for (uint32_t j = 0; j < submission->image_binds[i].bindCount; ++j) {
+            const VkSparseImageMemoryBind *b =
+               &submission->image_binds[i].pBinds[j];
+            const struct ail_tile ts =
+               layout->tilesize_el[b->subresource.mipLevel];
+            if (!ts.width_el || !ts.height_el)
+               continue;
+            const uint64_t ew = DIV_ROUND_UP(b->extent.width, bw);
+            const uint64_t eh = DIV_ROUND_UP(b->extent.height, bh);
+            const uint64_t tx = DIV_ROUND_UP(ew, ts.width_el);
+            const uint64_t ty = DIV_ROUND_UP(eh, ts.height_el);
+            if (tx && ty && b->extent.depth &&
+                tx <= UINT64_MAX / ty &&
+                tx * ty <= UINT64_MAX / b->extent.depth &&
+                tiles <= UINT64_MAX - tx * ty * b->extent.depth) {
+               tiles += tx * ty * b->extent.depth;
+            }
+         }
+         img_entries++;
+         img_rw += tiles;
+         if (!single_va)
+            img_ro += tiles;
+         if (img->planes[0].sparse_alias_tracked)
+            img_alias_ops += tiles;
+         max_raw_per_res = MAX2(max_raw_per_res, tiles);
+      }
+
+      const uint64_t final_rw = last_buf_rw + img_rw;
+      const uint64_t final_ro = last_buf_ro + img_ro;
+      const uint64_t final_entries = last_buf_entries + img_entries;
+      const uint64_t need_rw = MAX2(max_run_rw, final_rw);
+      const uint64_t need_ro = MAX2(max_run_ro, final_ro);
+      const uint64_t need_binds = need_rw + need_ro;
+      const uint64_t need_entries = MAX2(max_run_entries, final_entries);
+
+      const bool cap_ok =
+         (!max_run_bufs ||
+          (max_run_bufs <= SIZE_MAX / sizeof(struct hk_buffer *) &&
+           util_dynarray_ensure_cap(
+              &batch.locked_buffers,
+              (size_t)max_run_bufs * sizeof(struct hk_buffer *)))) &&
+         (!max_raw_per_res ||
+          (max_raw_per_res <= SIZE_MAX / sizeof(struct hk_raw_bind_op) &&
+           util_dynarray_ensure_cap(
+              &batch.raw_ops,
+              (size_t)max_raw_per_res * sizeof(struct hk_raw_bind_op)))) &&
+         (!need_rw ||
+          (need_rw <= SIZE_MAX / sizeof(struct drm_asahi_gem_bind_op) &&
+           util_dynarray_ensure_cap(
+              &batch.rw_binds,
+              (size_t)need_rw * sizeof(struct drm_asahi_gem_bind_op)))) &&
+         (!need_ro ||
+          (need_ro <= SIZE_MAX / sizeof(struct drm_asahi_gem_bind_op) &&
+           util_dynarray_ensure_cap(
+              &batch.ro_binds,
+              (size_t)need_ro * sizeof(struct drm_asahi_gem_bind_op)))) &&
+         (!need_binds ||
+          (need_binds <= SIZE_MAX / sizeof(struct drm_asahi_gem_bind_op) &&
+           util_dynarray_ensure_cap(
+              &batch.binds,
+              (size_t)need_binds * sizeof(struct drm_asahi_gem_bind_op)))) &&
+         (!img_alias_ops ||
+          (img_alias_ops <= SIZE_MAX / sizeof(struct hk_sparse_alias_bind_op) &&
+           util_dynarray_ensure_cap(
+              &batch.alias_ops,
+              (size_t)img_alias_ops *
+                 sizeof(struct hk_sparse_alias_bind_op)))) &&
+         (!need_entries ||
+          (need_entries <= SIZE_MAX / sizeof(struct hk_sparse_batch_entry) &&
+           util_dynarray_ensure_cap(
+              &batch.entries,
+              (size_t)need_entries * sizeof(struct hk_sparse_batch_entry))));
+      if (!cap_ok) {
+         hk_sparse_buf_seen_fini(&seen);
+         hk_sparse_batch_fini(&batch);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   VkResult result = VK_SUCCESS;
    uint32_t buf_start = 0;
    while (buf_start < submission->buffer_bind_count) {
       const uint32_t buf_end = hk_sparse_buffer_unique_run_end(
-         submission->buffer_binds, buf_start, submission->buffer_bind_count);
+         &seen, submission->buffer_binds, buf_start,
+         submission->buffer_bind_count);
       const bool is_last_run = (buf_end == submission->buffer_bind_count);
 
-      hk_sparse_batch_lock_buffers(&batch,
-                                   submission->buffer_binds + buf_start,
-                                   buf_end - buf_start);
+      result = hk_sparse_batch_lock_buffers(
+         &batch, submission->buffer_binds + buf_start, buf_end - buf_start);
+      if (result != VK_SUCCESS) {
+         hk_sparse_batch_abort(&batch);
+         goto fail;
+      }
 
       for (uint32_t i = buf_start; i < buf_end; ++i) {
-         VkResult result =
+         result =
             hk_sparse_batch_add_buffer(&batch, submission->buffer_binds + i);
          if (result != VK_SUCCESS) {
             hk_sparse_batch_abort(&batch);
-            hk_sparse_batch_fini(&batch);
-            return result;
+            goto fail;
          }
       }
 
       if (!is_last_run) {
-         VkResult result = hk_sparse_batch_flush(&batch, &sstt_updated);
-         if (result != VK_SUCCESS) {
-            hk_sparse_batch_fini(&batch);
-            return result;
-         }
+         result = hk_sparse_batch_flush(&batch, &sstt_updated, &any_committed);
+         if (result != VK_SUCCESS)
+            goto fail;
       }
 
       buf_start = buf_end;
    }
 
    for (uint32_t i = 0; i < submission->image_opaque_bind_count; ++i) {
-      hk_sparse_batch_add_image_opaque(&batch,
-                                       submission->image_opaque_binds + i);
+      result = hk_sparse_batch_add_image_opaque(
+         &batch, submission->image_opaque_binds + i);
+      if (result != VK_SUCCESS) {
+         hk_sparse_batch_abort(&batch);
+         goto fail;
+      }
    }
 
    for (uint32_t i = 0; i < submission->image_bind_count; ++i) {
-      hk_sparse_batch_add_image(&batch, submission->image_binds + i);
+      result = hk_sparse_batch_add_image(&batch, submission->image_binds + i);
+      if (result != VK_SUCCESS) {
+         hk_sparse_batch_abort(&batch);
+         goto fail;
+      }
    }
 
-   VkResult result = hk_sparse_batch_flush(&batch, &sstt_updated);
+   result = hk_sparse_batch_flush(&batch, &sstt_updated, &any_committed);
+
+fail:
+   hk_sparse_buf_seen_fini(&seen);
    hk_sparse_batch_fini(&batch);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      if (any_committed && result != VK_ERROR_DEVICE_LOST) {
+         return vk_device_set_lost(
+            &device->vk,
+            "Sparse bind failed after committing earlier mappings: %s",
+            vk_Result_to_str(result));
+      }
       return result;
+   }
 
    if (sstt_updated_out)
       *sstt_updated_out = sstt_updated;
@@ -5949,6 +6777,7 @@ struct hk_host_qcopy_job {
    bool trailing_xfer_mem_barrier;
    bool trailing_xfer_exec_barrier;
    bool had_bda_conflict;
+   bool ts_aliases_done;
    bool ops_done;
    bool has_private_signals;
 
@@ -6064,25 +6893,173 @@ hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
-/* Whether every queue on dev has drained its GPU submissions and every other
- * queue's host-qcopy worker is idle. Used on HAL300 (M5 and G18G) to detect
- * survivable GPU recovery victims that completed with error without writing
- * their timestamp slots, matching hk_queues_idle() in hk_query_pool.c. */
-static bool
-hk_host_qcopy_other_work_idle(struct hk_device *dev,
-                              const struct hk_queue *self_queue)
+static inline bool hk_host_ts_alias_ops_overlap_dst_span(
+   const struct hk_host_ts_alias_op *ops, unsigned op_count, uint32_t handle,
+   uint64_t start_B, uint64_t end_B);
+
+/* Capture an immutable summary of all query ranges written by `submit` before
+ * `submit` is linked onto `vk_queue::submit.submits`.  HAL300 recovery-victim
+ * scans inspect only this submission-owned summary under `submit.mutex` and
+ * never dereference application-owned command buffers that may be retired
+ * once `head_waits_completed` is set. */
+void
+hk_queue_capture_submit_query_writes(const struct vk_queue_submit *submit,
+                                     struct vk_queue_query_writes *out)
 {
+   memset(out, 0, sizeof(*out));
+   out->valid = true;
+
+   for (uint32_t c = 0; c < submit->command_buffer_count; ++c) {
+      const struct hk_cmd_buffer *cmd =
+         (const struct hk_cmd_buffer *)submit->command_buffers[c];
+      if (!cmd) {
+         out->untracked = true;
+         return;
+      }
+      list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->timestamp.start.handle) {
+            const uint64_t off = cs->timestamp.start.offset_B;
+            vk_queue_query_writes_add_range(
+               out, cs->timestamp.start.handle, off,
+               off <= UINT64_MAX - 8 ? off + 8 : UINT64_MAX);
+         }
+         if (cs->timestamp.end.handle) {
+            const uint64_t off = cs->timestamp.end.offset_B;
+            vk_queue_query_writes_add_range(
+               out, cs->timestamp.end.handle, off,
+               off <= UINT64_MAX - 8 ? off + 8 : UINT64_MAX);
+         }
+         if (cs->timestamp.vtx_end.handle) {
+            const uint64_t off = cs->timestamp.vtx_end.offset_B;
+            vk_queue_query_writes_add_range(
+               out, cs->timestamp.vtx_end.handle, off,
+               off <= UINT64_MAX - 8 ? off + 8 : UINT64_MAX);
+         }
+         for (unsigned s = 0; s < ARRAY_SIZE(cs->oq_stamp); ++s) {
+            if (cs->oq_stamp[s].handle) {
+               const uint64_t off = cs->oq_stamp[s].offset_B;
+               out->has_non_ts_writes = true;
+               vk_queue_query_writes_add_range(
+                  out, cs->oq_stamp[s].handle, off,
+                  off <= UINT64_MAX - 8 ? off + 8 : UINT64_MAX);
+            }
+         }
+         const unsigned n_aliases = hk_cs_end_alias_count(cs);
+         for (unsigned a = 0; a < n_aliases; ++a) {
+            const struct agx_timestamp_req *req = hk_cs_end_alias_get(cs, a);
+            if (req->handle) {
+               const uint64_t off = req->offset_B;
+               vk_queue_query_writes_add_range(
+                  out, req->handle, off,
+                  off <= UINT64_MAX - 8 ? off + 8 : UINT64_MAX);
+            }
+         }
+         if (!hk_qcopy_is_pure_query_copy_cs(cs)) {
+            if (cs->query_access_untracked || cs->imm_write_query_untracked) {
+               out->untracked = true;
+               return;
+            }
+            util_dynarray_foreach(&cs->query_access_ranges,
+                                  struct hk_query_access_range, r) {
+               vk_queue_query_writes_add_range(out, r->handle, r->start_B,
+                                               r->end_B);
+            }
+            util_dynarray_foreach(&cs->imm_write_query_ranges,
+                                  struct hk_query_access_range, r) {
+               vk_queue_query_writes_add_range(out, r->handle, r->start_B,
+                                               r->end_B);
+            }
+         }
+         if (out->untracked)
+            return;
+      }
+   }
+}
+
+/* Whether any queue's host-qcopy worker has an incomplete ts_alias copy that
+ * writes into [start_B, end_B) of pool_handle. Ordinary VkBuffer copy jobs
+ * (consumers waiting on query results) never write to query pools and are
+ * excluded so two waiting host workers can never deadlock each other. */
+bool
+hk_device_has_pending_host_ts_alias_for_slot(struct hk_device *dev,
+                                             uint32_t pool_handle,
+                                             uint64_t start_B, uint64_t end_B)
+{
+   if (!dev || !dev->host_qcopy_enabled || !pool_handle ||
+       likely(p_atomic_read(&dev->host_qcopy_inflight) == 0))
+      return false;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &q->host_qcopy;
+      if (!w->lock_init || p_atomic_read(&w->inflight) == 0)
+         continue;
+
+      bool pending = false;
+      mtx_lock(&w->lock);
+      list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+         if (!job->ts_alias_count ||
+             __atomic_load_n(&job->ts_aliases_done, __ATOMIC_ACQUIRE))
+            continue;
+         if (hk_host_ts_alias_ops_overlap_dst_span(
+                job->ts_aliases, job->ts_alias_count, pool_handle, start_B,
+                end_B)) {
+            pending = true;
+            break;
+         }
+      }
+      mtx_unlock(&w->lock);
+      if (pending)
+         return true;
+   }
+   return false;
+}
+
+/* Whether every GPU/ts_alias/queued producer that could write timestamp slot
+ * (pool_handle, query_off) has retired. Excludes unrelated host-qcopy
+ * consumers and unrelated queued submissions so two HAL300 recovery victims on
+ * distinct queues can never deadlock each other. */
+static bool
+hk_host_qcopy_query_producer_idle(struct hk_device *dev,
+                                  const struct hk_queue *self_queue,
+                                  uint32_t pool_handle, uint64_t query_off)
+{
+   (void)self_queue;
+
+   /* Check in strict producer-handoff order:
+    *   1. Queued Vulkan runtime submissions (removed after driver_submit),
+    *      inspected via the runtime's locked immutable query-write summary so
+    *      retired command buffers are never dereferenced.
+    *   2. GPU timestamp/access tracker (populated during driver_submit).
+    *   3. In-flight host ts_alias workers (enqueued during driver_submit,
+    *      executed after GPU producer finishes).
+    * Checking in this order avoids any handoff gap without holding nested
+    * locks. */
+   vk_foreach_queue(vk_queue, &dev->vk) {
+      if (vk_queue_has_pending_query_write(
+             vk_queue, pool_handle, query_off,
+             query_off <= UINT64_MAX - sizeof(uint64_t)
+                ? query_off + sizeof(uint64_t)
+                : UINT64_MAX))
+         return false;
+   }
+
+   bool stamps_tracked = false;
+   if (pool_handle &&
+       hk_query_stamps_has_live_producer(dev, pool_handle, query_off,
+                                         &stamps_tracked))
+      return false;
+
+   if (pool_handle &&
+       hk_device_has_pending_host_ts_alias_for_slot(
+          dev, pool_handle, query_off, query_off + sizeof(uint64_t)))
+      return false;
+
+   if (stamps_tracked)
+      return true;
+
    vk_foreach_queue(vk_queue, &dev->vk) {
       struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
-
-      if (vk_queue->submit.submits.next != NULL) {
-         mtx_lock(&vk_queue->submit.mutex);
-         const bool queued = !list_is_empty(&vk_queue->submit.submits);
-         mtx_unlock(&vk_queue->submit.mutex);
-         if (queued)
-            return false;
-      }
-
       if (queue->is_video_encode)
          continue;
 
@@ -6096,10 +7073,6 @@ hk_host_qcopy_other_work_idle(struct hk_device *dev,
          if (point < submitted)
             return false;
       }
-
-      if (queue != self_queue &&
-          p_atomic_read(&queue->host_qcopy.inflight) > 0)
-         return false;
    }
    return true;
 }
@@ -6116,6 +7089,10 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
 
    const bool victims = dev && agx_chip_hal300_path(dev->dev.chip);
+   const uint64_t wait_timeout_ns =
+      dev ? MAX2(UINT64_C(2000000000),
+                 (uint64_t)dev->dev.compute_timeout_ms * 1000000ull)
+          : UINT64_C(2000000000);
 
    for (unsigned i = 0; i < op_count; ++i) {
       const struct hk_host_qcopy_op *op = &ops[i];
@@ -6125,6 +7102,8 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
       const bool wait = (op->flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
 
       for (uint32_t q = 0; q < op->query_count; ++q) {
+         const uint64_t query_off =
+            op->pool_offset + (uint64_t)q * op->pool_stride;
          const uint64_t *src =
             (const uint64_t *)(src_base + (size_t)q * op->pool_stride);
          uint64_t val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
@@ -6133,11 +7112,14 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
 
          if (unlikely(!avail && wait && dev)) {
             /* Honor VK_QUERY_RESULT_WAIT_BIT until the slot becomes available,
-             * the device is lost, or the worker is shutting down. On HAL300
-             * (M5 and G18G), also detect survivable GPU recovery victims
-             * (matching hk_query_wait_for_available()) so a victim command that
-             * never writes its timestamp cannot permanently deadlock the
-             * worker. */
+             * the device is lost, the worker is shutting down, or the wait
+             * exceeds its bounded timeout. On HAL300 (M5 and G18G), detect
+             * survivable GPU recovery victims by checking only producers that
+             * can actually write (op->pool_handle, query_off) so two waiting
+             * host-copy workers or unrelated queued submits cannot deadlock
+             * each other. */
+            const uint64_t abs_deadline =
+               os_time_get_absolute_timeout(wait_timeout_ns);
             uint32_t spins = 0;
             uint64_t sleep_ns = 10000;
             uint64_t next_status_check = 0;
@@ -6156,7 +7138,8 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
                      next_status_check = now + 50000000ull;
                   }
                   if (victims && now >= next_idle_check) {
-                     if (hk_host_qcopy_other_work_idle(dev, self_queue)) {
+                     if (hk_host_qcopy_query_producer_idle(
+                            dev, self_queue, op->pool_handle, query_off)) {
                         val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
                         avail = (val != LIBAGX_QUERY_UNAVAILABLE);
                         if (avail)
@@ -6166,13 +7149,25 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
                            return;
                         mesa_logw_once(
                            "host_qcopy query %u became unavailable for good: "
-                           "all submitted work completed without writing it "
+                           "all producing work completed without writing it "
                            "(a command the kernel failed as a recovery victim)",
                            op->first_query + q);
                         victim_never = true;
                         break;
                      }
                      next_idle_check = now + 500000ull; /* 500 us */
+                  }
+                  if (now >= abs_deadline) {
+                     val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
+                     avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+                     if (avail)
+                        break;
+                     vk_device_set_lost(
+                        &dev->vk,
+                        "host_qcopy query %u wait timed out without producer "
+                        "completion",
+                        op->first_query + q);
+                     return;
                   }
                   struct timespec ts = {0, (long)sleep_ns};
                   nanosleep(&ts, NULL);
@@ -6663,6 +7658,23 @@ hk_host_qcopy_cs_conflicts_with_ops(const struct hk_host_qcopy_op *ops,
    return reasons;
 }
 
+static inline bool
+hk_host_qcopy_ops_alias_changed(const struct hk_host_qcopy_op *ops,
+                                unsigned op_count, uint32_t job_alias_gen,
+                                uint32_t current_alias_gen)
+{
+   bool any_mem = false;
+   for (unsigned i = 0; i < op_count; ++i) {
+      const struct hk_device_memory *mem = ops[i].dst_mem;
+      if (!mem)
+         continue;
+      any_mem = true;
+      if (p_atomic_read(&mem->qcopy_alias_gen) != ops[i].dst_mem_alias_gen)
+         return true;
+   }
+   return !any_mem && job_alias_gen != current_alias_gen;
+}
+
 uint32_t
 hk_host_qcopy_ops_conflict_mask(const struct hk_host_qcopy_op *ops,
                                 unsigned op_count, uint32_t job_alias_gen,
@@ -6675,7 +7687,8 @@ hk_host_qcopy_ops_conflict_mask(const struct hk_host_qcopy_op *ops,
       return 0;
 
    uint32_t reasons = 0;
-   if (job_alias_gen != current_alias_gen)
+   if (hk_host_qcopy_ops_alias_changed(ops, op_count, job_alias_gen,
+                                       current_alias_gen))
       reasons |= HK_HOST_QCOPY_CONFLICT_ALIAS;
 
    unsigned stream_idx = 0;
@@ -6793,13 +7806,16 @@ hk_host_qcopy_select_streams_for_dev(struct hk_device *dev,
          }
          streams[idx] = cs;
          stream_cb[idx] = i;
-         if (hk_cs_is_pure_host_qcopy(cs, current_alias_gen) &&
-             hk_host_qcopy_ops_live_eligible(
-                dev, self_queue, cs->host_qcopies.data,
-                util_dynarray_num_elements(&cs->host_qcopies,
-                                           struct hk_host_qcopy_op))) {
-            strip_mask[idx] = true;
-            any_candidate = true;
+         if (hk_cs_has_only_host_qcopies(cs)) {
+            const struct hk_host_qcopy_op *ops = cs->host_qcopies.data;
+            const unsigned n_ops = util_dynarray_num_elements(
+               &cs->host_qcopies, struct hk_host_qcopy_op);
+            if (!hk_host_qcopy_ops_alias_changed(
+                   ops, n_ops, cs->query_copy_alias_gen, current_alias_gen) &&
+                hk_host_qcopy_ops_live_eligible(dev, self_queue, ops, n_ops)) {
+               strip_mask[idx] = true;
+               any_candidate = true;
+            }
          }
          idx++;
       }
@@ -7270,6 +8286,9 @@ hk_host_qcopy_wait_syncobj_point(struct hk_device *dev,
             return false;
          continue;
       }
+      vk_device_set_lost(
+         &dev->vk,
+         "DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT failed in host_qcopy worker: %m");
       return false;
    }
 }
@@ -7283,11 +8302,26 @@ hk_host_qcopy_signal_user_outputs(struct hk_device *dev,
       const struct hk_host_qcopy_signal *sig = &job->signals[i];
       if (!sig->syncobj)
          continue;
+      int ret;
       if (sig->is_timeline) {
          uint64_t val = sig->signal_value;
-         drmSyncobjTimelineSignal(fd, &sig->syncobj, &val, 1);
+         do {
+            ret = drmSyncobjTimelineSignal(fd, &sig->syncobj, &val, 1);
+         } while (ret == -EINTR || (ret == -1 && errno == EINTR));
+         if (unlikely(ret != 0)) {
+            vk_device_set_lost(
+               &dev->vk,
+               "DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL failed in host_qcopy worker: %m");
+         }
       } else {
-         drmSyncobjSignal(fd, &sig->syncobj, 1);
+         do {
+            ret = drmSyncobjSignal(fd, &sig->syncobj, 1);
+         } while (ret == -EINTR || (ret == -1 && errno == EINTR));
+         if (unlikely(ret != 0)) {
+            vk_device_set_lost(
+               &dev->vk,
+               "DRM_IOCTL_SYNCOBJ_SIGNAL failed in host_qcopy worker: %m");
+         }
       }
    }
 }
@@ -7353,6 +8387,7 @@ hk_host_qcopy_worker_main(void *arg)
          if (wait_ok && job->ts_alias_count > 0) {
             hk_host_ts_alias_execute(job->ts_aliases, job->ts_alias_count);
          }
+         __atomic_store_n(&job->ts_aliases_done, true, __ATOMIC_RELEASE);
          if (wait_ok && job->op_count > 0) {
             hk_host_qcopy_execute_ops_ex(dev, queue, job->ops, job->op_count,
                                          &w->stop_atomic);
@@ -7390,18 +8425,30 @@ hk_host_qcopy_worker_main(void *arg)
        * waking from vkWaitForFences and immediately submitting new work does
        * not falsely count this already-completed job as a demotion conflict
        * before the worker acquires w->lock to unlink it. */
+      __atomic_store_n(&job->ts_aliases_done, true, __ATOMIC_RELEASE);
       __atomic_store_n(&job->ops_done, true, __ATOMIC_RELEASE);
 
       /* Always signal output syncobjs and the queue's host timeline syncobj
        * (even on device loss or shutdown abort) so kernel syncobjs never leak
        * unsignaled and blocked waiters unblock promptly to observe loss.
+       * Record device loss on any unrecoverable signal failure BEFORE dropping
+       * inflight counters or waking waiters.
        * Release duplicated output syncobj handles before signaling
        * w->timeline_syncobj and publishing completion. */
       hk_host_qcopy_signal_user_outputs(dev, job);
       hk_host_qcopy_job_release_signals(dev, job);
       if (w->timeline_syncobj && host_point) {
          uint64_t pt = host_point;
-         drmSyncobjTimelineSignal(dev->dev.fd, &w->timeline_syncobj, &pt, 1);
+         int ret;
+         do {
+            ret = drmSyncobjTimelineSignal(dev->dev.fd, &w->timeline_syncobj,
+                                           &pt, 1);
+         } while (ret == -EINTR || (ret == -1 && errno == EINTR));
+         if (unlikely(ret != 0)) {
+            vk_device_set_lost(
+               &dev->vk,
+               "DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL failed for host_qcopy timeline: %m");
+         }
       }
 
       const bool has_ops = job->op_count > 0;
@@ -7476,8 +8523,12 @@ hk_host_qcopy_worker_init(struct hk_device *dev, struct hk_queue *queue)
       return;
    }
    uint64_t initial_point = 1;
-   if (drmSyncobjTimelineSignal(dev->dev.fd, &w->timeline_syncobj,
-                                &initial_point, 1)) {
+   int init_ret;
+   do {
+      init_ret = drmSyncobjTimelineSignal(dev->dev.fd, &w->timeline_syncobj,
+                                          &initial_point, 1);
+   } while (init_ret == -EINTR || (init_ret == -1 && errno == EINTR));
+   if (init_ret) {
       drmSyncobjDestroy(dev->dev.fd, w->timeline_syncobj);
       w->timeline_syncobj = 0;
       w->disabled = true;
@@ -7588,7 +8639,7 @@ hk_host_qcopy_worker_wait_point(struct hk_device *dev, struct hk_queue *queue,
          if (ret == -EINTR || (ret == -1 && errno == EINTR))
             continue;
          if (ret == -ETIME || (ret == -1 && errno == ETIME)) {
-            if (!w->started)
+            if (!w->started || vk_device_is_lost_no_report(&dev->vk))
                break;
             continue;
          }
@@ -7975,6 +9026,80 @@ hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
    }
 }
 
+static bool
+hk_host_qcopy_ops_overlap_dst_range(const struct hk_host_qcopy_op *ops,
+                                    unsigned op_count, const struct agx_bo *bo,
+                                    uint64_t range_va, uint64_t range_size)
+{
+   const uint64_t r_start = range_va & ~UINT64_C(63);
+   const uint64_t r_raw_end =
+      (range_va <= UINT64_MAX - range_size) ? (range_va + range_size) : UINT64_MAX;
+   const uint64_t r_end =
+      (r_raw_end <= UINT64_MAX - 63) ? ((r_raw_end + 63) & ~UINT64_C(63)) : UINT64_MAX;
+   for (unsigned i = 0; i < op_count; ++i) {
+      if (ops[i].dst_bo != bo)
+         continue;
+      if (!ops[i].dst_size)
+         return true;
+      const uint64_t o_start = ops[i].dst_va & ~UINT64_C(63);
+      const uint64_t o_raw_end =
+         (ops[i].dst_va <= UINT64_MAX - ops[i].dst_size)
+            ? (ops[i].dst_va + ops[i].dst_size)
+            : UINT64_MAX;
+      const uint64_t o_end =
+         (o_raw_end <= UINT64_MAX - 63) ? ((o_raw_end + 63) & ~UINT64_C(63))
+                                        : UINT64_MAX;
+      if (r_start < o_end && o_start < r_end)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_device_wait_host_qcopy_dst_range(struct hk_device *dev,
+                                    const struct agx_bo *bo,
+                                    uint64_t range_va, uint64_t range_size)
+{
+   if (!dev || !dev->host_qcopy_enabled || !bo ||
+       likely(p_atomic_read(&dev->host_qcopy_inflight) == 0))
+      return;
+   if (!range_size) {
+      hk_device_wait_host_qcopy_dst_bo(dev, bo);
+      return;
+   }
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &q->host_qcopy;
+      if (!w->lock_init || p_atomic_read(&w->inflight) == 0)
+         continue;
+
+      uint64_t target_point = 0;
+      mtx_lock(&w->lock);
+      for (;;) {
+         target_point = 0;
+         bool wait_unarmed = false;
+         list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+            if (!hk_host_qcopy_ops_overlap_dst_range(job->ops, job->op_count,
+                                                     bo, range_va, range_size))
+               continue;
+            if (!job->armed) {
+               wait_unarmed = true;
+               break;
+            }
+            target_point = MAX2(target_point, job->host_point);
+         }
+         if (!wait_unarmed)
+            break;
+         cnd_wait(&w->done_cond, &w->lock);
+      }
+      mtx_unlock(&w->lock);
+
+      if (target_point > 0)
+         hk_host_qcopy_worker_wait_point(dev, q, target_point);
+   }
+}
+
 bool
 hk_device_host_qcopy_overlaps_resets(struct hk_device *dev,
                                      const struct hk_ts_query_reset *resets,
@@ -8032,30 +9157,31 @@ hk_device_host_qcopy_overlaps_resets(struct hk_device *dev,
 static VkResult
 hk_host_qcopy_wait_pending_inputs_ex(struct hk_device *dev,
                                      const struct vk_queue_submit *submit,
-                                     bool *waited_out)
+                                     bool *waited_out,
+                                     bool *checked_private_out)
 {
    if (waited_out)
       *waited_out = false;
+   if (checked_private_out)
+      *checked_private_out = false;
+   if (dev && unlikely(vk_device_is_lost_no_report(&dev->vk)))
+      return VK_ERROR_DEVICE_LOST;
    if (!dev || !dev->host_qcopy_enabled || !submit || !submit->wait_count ||
        likely(p_atomic_read(&dev->host_qcopy_signal_inflight) == 0))
       return VK_SUCCESS;
 
-   uint32_t handles_stack[16];
    uint64_t points_stack[16];
-   uint32_t *handles = handles_stack;
+   uint32_t handles_stack[16];
    uint64_t *points = points_stack;
-   uint32_t *handles_heap = NULL;
-   uint64_t *points_heap = NULL;
+   uint32_t *handles = handles_stack;
+   void *wait_heap = NULL;
    if (unlikely(submit->wait_count > ARRAY_SIZE(handles_stack))) {
-      handles_heap = malloc((size_t)submit->wait_count * sizeof(*handles_heap));
-      points_heap = malloc((size_t)submit->wait_count * sizeof(*points_heap));
-      if (!handles_heap || !points_heap) {
-         free(handles_heap);
-         free(points_heap);
+      wait_heap = malloc((size_t)submit->wait_count *
+                         (sizeof(*points) + sizeof(*handles)));
+      if (!wait_heap)
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-      handles = handles_heap;
-      points = points_heap;
+      points = (uint64_t *)wait_heap;
+      handles = (uint32_t *)(points + submit->wait_count);
    }
 
    const bool need_private_waits =
@@ -8083,6 +9209,8 @@ hk_host_qcopy_wait_pending_inputs_ex(struct hk_device *dev,
       const unsigned wait_flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+      const unsigned probe_flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
       for (;;) {
          if (vk_device_is_lost_no_report(&dev->vk)) {
             result = VK_ERROR_DEVICE_LOST;
@@ -8096,13 +9224,39 @@ hk_host_qcopy_wait_pending_inputs_ex(struct hk_device *dev,
          if (ret == -EINTR || (ret == -1 && errno == EINTR))
             continue;
          if (ret == -ETIME || (ret == -1 && errno == ETIME)) {
-            if (dev->vk.check_status &&
-                dev->vk.check_status(&dev->vk) != VK_SUCCESS) {
+            if (vk_device_is_lost_no_report(&dev->vk) ||
+                (dev->vk.check_status &&
+                 dev->vk.check_status(&dev->vk) != VK_SUCCESS)) {
                result = VK_ERROR_DEVICE_LOST;
                break;
             }
-            if (p_atomic_read(&dev->host_qcopy_signal_inflight) == 0)
+            if (p_atomic_read(&dev->host_qcopy_signal_inflight) == 0) {
+               /* Do not trust a zero global inflight counter alone: verify
+                * with a zero-timeout availability probe that every required
+                * payload actually materialized rather than failing in a worker. */
+               int probe;
+               do {
+                  probe = drmSyncobjTimelineWait(dev->dev.fd, handles, points,
+                                                 count, 0, probe_flags, NULL);
+               } while (probe == -EINTR || (probe == -1 && errno == EINTR));
+               if (probe == 0)
+                  break;
+               if (vk_device_is_lost_no_report(&dev->vk)) {
+                  result = VK_ERROR_DEVICE_LOST;
+                  break;
+               }
+               if (probe == -ETIME || (probe == -1 && errno == ETIME)) {
+                  if (p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)
+                     continue;
+                  result = vk_device_set_lost(
+                     &dev->vk,
+                     "Pending input syncobj payload missing after host_qcopy signals drained");
+                  break;
+               }
+               result = vk_errorf(dev, VK_ERROR_UNKNOWN,
+                                  "DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT failed: %m");
                break;
+            }
             continue;
          }
          result = vk_errorf(dev, VK_ERROR_UNKNOWN,
@@ -8111,10 +9265,13 @@ hk_host_qcopy_wait_pending_inputs_ex(struct hk_device *dev,
       }
    }
 
-   if (waited_out && count > 0 && result == VK_SUCCESS)
-      *waited_out = true;
-   free(handles_heap);
-   free(points_heap);
+   if (result == VK_SUCCESS) {
+      if (waited_out && count > 0)
+         *waited_out = true;
+      if (checked_private_out && need_private_waits)
+         *checked_private_out = true;
+   }
+   free(wait_heap);
    return result;
 }
 
@@ -8122,7 +9279,7 @@ VkResult
 hk_host_qcopy_wait_pending_inputs(struct hk_device *dev,
                                   const struct vk_queue_submit *submit)
 {
-   return hk_host_qcopy_wait_pending_inputs_ex(dev, submit, NULL);
+   return hk_host_qcopy_wait_pending_inputs_ex(dev, submit, NULL, NULL);
 }
 
 static bool
@@ -8283,17 +9440,28 @@ hk_host_qcopy_job_set_ts_aliases(struct hk_host_qcopy_job *job,
    return true;
 }
 
-static void
+static bool
 hk_host_qcopy_reset_binary_signals(struct hk_device *dev,
                                    const struct hk_host_qcopy_job *job)
 {
    if (!job)
-      return;
+      return true;
    for (unsigned i = 0; i < job->signal_count; ++i) {
       const struct hk_host_qcopy_signal *sig = &job->signals[i];
-      if (!sig->is_timeline && sig->syncobj)
-         drmSyncobjReset(dev->dev.fd, &sig->syncobj, 1);
+      if (!sig->is_timeline && sig->syncobj) {
+         int ret;
+         do {
+            ret = drmSyncobjReset(dev->dev.fd, &sig->syncobj, 1);
+         } while (ret == -EINTR || (ret == -1 && errno == EINTR));
+         if (unlikely(ret != 0)) {
+            vk_device_set_lost(
+               &dev->vk,
+               "DRM_IOCTL_SYNCOBJ_RESET failed for host_qcopy binary signal: %m");
+            return false;
+         }
+      }
    }
+   return true;
 }
 
 static void
@@ -8471,7 +9639,10 @@ hk_host_qcopy_enqueue_direct(struct hk_device *dev, struct hk_queue *queue,
    }
 
    hk_host_qcopy_enqueue_unarmed(dev, queue, job);
-   hk_host_qcopy_reset_binary_signals(dev, job);
+   if (!hk_host_qcopy_reset_binary_signals(dev, job)) {
+      hk_host_qcopy_cancel_unarmed(dev, queue, job);
+      return VK_ERROR_DEVICE_LOST;
+   }
    hk_host_qcopy_arm(dev, queue, job, wait_point, empty_wait_point);
    return VK_SUCCESS;
 }
@@ -8503,9 +9674,24 @@ hk_host_qcopy_enqueue_ts_alias_direct(struct hk_device *dev,
    }
 
    hk_host_qcopy_enqueue_unarmed(dev, queue, job);
-   hk_host_qcopy_reset_binary_signals(dev, job);
+   if (!hk_host_qcopy_reset_binary_signals(dev, job)) {
+      hk_host_qcopy_cancel_unarmed(dev, queue, job);
+      return VK_ERROR_DEVICE_LOST;
+   }
    hk_host_qcopy_arm(dev, queue, job, wait_point, empty_wait_point);
    return VK_SUCCESS;
+}
+
+static bool
+hk_host_qcopy_job_alias_changed(const struct hk_device *dev,
+                                const struct hk_host_qcopy_job *job,
+                                uint32_t baseline_alias_gen)
+{
+   if (!job || !job->op_count)
+      return false;
+   return hk_host_qcopy_ops_alias_changed(
+      job->ops, job->op_count, baseline_alias_gen,
+      p_atomic_read(&dev->qcopy_alias_gen));
 }
 
 /* Wait on any queue's in-flight host-CPU query copy jobs that have a Vulkan
@@ -8577,6 +9763,12 @@ hk_host_qcopy_wait_conflicts_ex(struct hk_device *dev,
                             cmds, count, skip_mask, skip_count);
             const bool sem_bar =
                hk_queue_waited_on_qcopy(self_queue, q, job->op_seq);
+            /* Never force an unrelated queue without a causal semaphore edge
+             * to synchronously drain q's host worker due to non-overlapping
+             * event usage or late alias generation bumps. */
+            if (q != self_queue && !sem_bar)
+               r &= ~(HK_HOST_QCOPY_CONFLICT_EVENTS |
+                      HK_HOST_QCOPY_CONFLICT_ALIAS);
             if (job->op_count > 0 && (q == self_queue || sem_bar)) {
                const bool init_mem =
                   (q == self_queue && job->trailing_xfer_mem_barrier) ||
@@ -8652,8 +9844,10 @@ hk_host_qcopy_wait_conflicts_ex(struct hk_device *dev,
                if (seen)
                   continue;
                if (job_waw) {
-                  if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true))
+                  if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true)) {
+                     p_atomic_inc(&mem->qcopy_alias_gen);
                      demoted_count++;
+                  }
                } else if (job_bda && p_atomic_read(&mem->qcopy_bda_queried)) {
                   const uint32_t total =
                      p_atomic_inc_return(&mem->qcopy_bda_conflicts);
@@ -8662,8 +9856,10 @@ hk_host_qcopy_wait_conflicts_ex(struct hk_device *dev,
                   const uint32_t clean =
                      p_atomic_read(&mem->qcopy_clean_offloads);
                   if (total >= 4 || streak >= 2 || clean < 4) {
-                     if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true))
+                     if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true)) {
+                        p_atomic_inc(&mem->qcopy_alias_gen);
                         demoted_count++;
+                     }
                   } else {
                      p_atomic_set(&mem->qcopy_clean_offloads, 0);
                   }
@@ -10166,17 +11362,45 @@ hk_submit_mark_skipped_timeline_waits(const struct vk_sync_wait *waits,
    free(heap_ht);
 }
 
+static inline bool
+hk_queue_exec_deferred_host_qresets(struct hk_device *dev,
+                                    struct hk_queue *queue)
+{
+   if (!queue->deferred_host_qreset_count)
+      return false;
+   hk_host_reset_timestamp_queries(queue->deferred_host_qresets,
+                                   queue->deferred_host_qreset_count);
+   if (unlikely(dev->host_qreset_stats)) {
+      p_atomic_add(&dev->host_qreset_counters.elided_cbs,
+                   queue->deferred_host_qreset_cbs);
+      p_atomic_add(&dev->host_qreset_counters.elided_resets,
+                   queue->deferred_host_qreset_count);
+      p_atomic_add(&dev->host_qreset_counters.elided_queries,
+                   queue->deferred_host_qreset_queries);
+   }
+   queue->deferred_host_qresets = NULL;
+   queue->deferred_host_qreset_count = 0;
+   queue->deferred_host_qreset_cbs = 0;
+   queue->deferred_host_qreset_queries = 0;
+   return true;
+}
+
 static VkResult
 queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                               struct vk_queue_submit *submit,
                               const struct vk_queue_submit *original,
                               struct agx_bo *const *extra_bos,
-                              unsigned extra_bo_count, bool has_packed_bos,
+                              unsigned extra_bo_count,
+                              bool has_packed_compute_atomics,
                               const struct hk_submit_rt_stacks *rt_stacks,
                               struct hk_queue_done_cache *done_cache,
                               bool allow_gpu_waits, bool *untouched,
                               bool *packed_atomic_retry,
-                              uint8_t *heap_slots_locked)
+                              uint8_t *heap_slots_locked,
+                              uint32_t *qcopy_clock_reserved,
+                              struct vk_sync_signal **sig_part_heap_out,
+                              struct hk_query_stamps_txn *stamp_txn,
+                              struct hk_qcopy_txn *qcopy_txn)
 {
    struct hk_queue_done_cache local_cache = {0};
    if (!done_cache)
@@ -10197,18 +11421,22 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       } else {
          VkResult result = hk_queue_submit_bind_sparse_memory_ex(
             dev, queue, submit, queue->sparse_inputs_waited, &sstt_updated);
-         if (result != VK_SUCCESS)
+         if (result != VK_SUCCESS) {
+            *untouched = (result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                          result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
             return result;
+         }
       }
 
       flush_sstt = agx_sparse_map_scheme(&dev->dev) && sstt_updated;
    }
 
    bool qcopy_input_waited = false;
+   bool qcopy_input_checked_private = false;
    if (dev->host_qcopy_enabled && submit->wait_count > 0) {
       if (unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
          VkResult wait_res = hk_host_qcopy_wait_pending_inputs_ex(
-            dev, submit, &qcopy_input_waited);
+            dev, submit, &qcopy_input_waited, &qcopy_input_checked_private);
          if (wait_res != VK_SUCCESS) {
             *untouched = !bound;
             return wait_res;
@@ -10439,14 +11667,17 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          memset(combined_strip_mask, 0,
                 stream_count * sizeof(*combined_strip_mask));
          if (dev->host_qcopy_enabled && has_host_qcopy_candidates &&
-             !hk_device_has_unpublished_qcopy_cdm(dev, queue)) {
+             !hk_device_has_unpublished_qcopy_cdm(dev, queue) &&
+             !hk_queue_has_pending_external_wait_for_qreset(dev, queue) &&
+             hk_queue_submit_waits_internal(dev, queue, submit)) {
             host_alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
             stripped_qcopy = hk_host_qcopy_select_streams_for_dev(
                dev, queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
                submit->command_buffer_count, host_alias_gen, strip_mask,
                fb_reasons, stream_count, &host_op_count);
          }
-         if (dev->host_qreset_enabled && has_host_qreset_candidates &&
+         if (dev->host_qreset_enabled && !queue->disallow_host_qreset &&
+             has_host_qreset_candidates &&
              !submit->is_protected && dev->query_stamps.ready) {
             if (hk_queue_has_pending_external_wait_for_qreset(dev, queue)) {
                if (unlikely(dev->host_qreset_stats))
@@ -10715,12 +11946,21 @@ check_ts_aliases:
    }
 
    /* All recorded streams in this submit are pure host-CPU query resets (with
-    * no GPU work or host_qcopy remaining): resolve sync ordinals, write
-    * LIBAGX_QUERY_UNAVAILABLE synchronously on the host, and forward signals
-    * via queue_submit_empty(). */
+    * no GPU work or host_qcopy remaining): prepare all fallible empty-submit
+    * resources FIRST so host OOM stays untouched, then resolve sync ordinals,
+    * write LIBAGX_QUERY_UNAVAILABLE synchronously on the host, and forward
+    * signals via queue_submit_empty_prepared(). */
    if (stripped_qreset > 0 && stripped_qcopy == 0 &&
        stripped_qreset == stream_count && !flush_sstt && !host_flush &&
        !any_oq_ends) {
+      struct hk_empty_submit_prep empty_prep;
+      VkResult prep_res = hk_queue_empty_submit_prepare(
+         dev, queue, submit, NULL, qcopy_clock_reserved, &empty_prep);
+      if (prep_res != VK_SUCCESS) {
+         free(strip_mask_heap);
+         *untouched = !bound;
+         return prep_res;
+      }
       struct hk_cmd_buffer *const *cmds =
          (struct hk_cmd_buffer *const *)submit->command_buffers;
       bool tail_raised = false;
@@ -10728,6 +11968,7 @@ check_ts_aliases:
              queue, cmds, submit->command_buffer_count, false, false, 0,
              &sq_count[HK_SYNC_CDM], stream_count, qreset_mask,
              stripped_qreset, &tail_raised)) {
+         hk_queue_empty_submit_cleanup(dev, queue, &empty_prep);
          free(strip_mask_heap);
          return vk_device_set_lost(&dev->vk,
                                    "Borealis sync resolution failed");
@@ -10740,11 +11981,12 @@ check_ts_aliases:
          queue->drm.last_tail_point =
             MAX2(queue->drm.last_tail_point, sq_pt);
       }
+      hk_queue_exec_deferred_host_qresets(dev, queue);
       hk_host_qreset_execute_masked(dev, cmds, submit->command_buffer_count,
                                     qreset_mask, stream_count);
       *untouched = false;
       free(strip_mask_heap);
-      return queue_submit_empty(dev, queue, submit);
+      return queue_submit_empty_prepared(dev, queue, submit, NULL, &empty_prep);
    }
 
    /* All recorded streams in this submit are pure host-CPU query copies
@@ -10756,21 +11998,58 @@ check_ts_aliases:
    if (stripped_qcopy > 0 && stripped_total == stream_count && !flush_sstt &&
        !host_flush && !any_oq_ends &&
        hk_host_qcopy_worker_ensure(dev, queue)) {
-      const bool defer_empty_signals =
-         hk_host_qcopy_must_defer_signals(dev, submit);
-      if (dev->host_qcopy_kernel_signals && defer_empty_signals)
-         hk_device_wait_other_queues_host_qcopy_ops(dev, queue);
-      struct hk_host_qcopy_job *empty_job = hk_host_qcopy_job_create(
-         dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
-         submit->command_buffer_count, strip_mask, stream_count, host_op_count,
-         host_alias_gen, stripped_qcopy);
+      struct vk_sync_signal empty_sig_stack[16];
+      struct vk_sync_signal *empty_sig_heap = NULL;
+      struct vk_sync_signal *empty_kernel_sigs = submit->signals;
+      struct vk_sync_signal *empty_deferred_sigs = NULL;
+      uint32_t empty_kernel_sig_count = submit->signal_count;
+      uint32_t empty_deferred_sig_count = 0;
+      bool empty_prep_ok = hk_host_qcopy_partition_signals(
+         dev, submit, empty_sig_stack, ARRAY_SIZE(empty_sig_stack),
+         &empty_sig_heap, &empty_kernel_sigs, &empty_kernel_sig_count,
+         &empty_deferred_sigs, &empty_deferred_sig_count);
+      if (empty_prep_ok && empty_kernel_sig_count > 0 &&
+          !hk_queue_reserve_qcopy_signals(dev, queue, empty_kernel_sig_count,
+                                          true, qcopy_clock_reserved)) {
+         empty_prep_ok = false;
+      }
+      struct hk_host_qcopy_job *empty_job =
+         empty_prep_ok
+            ? hk_host_qcopy_job_create(
+                 dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
+                 submit->command_buffer_count, strip_mask, stream_count,
+                 host_op_count, host_alias_gen, stripped_qcopy)
+            : NULL;
       if (empty_job &&
-          hk_host_qcopy_job_set_signals(
-             dev, empty_job, defer_empty_signals ? submit->signal_count : 0,
-             defer_empty_signals ? submit->signals : NULL)) {
+          hk_host_qcopy_job_set_signals(dev, empty_job,
+                                        empty_deferred_sig_count,
+                                        empty_deferred_sigs)) {
+         const bool need_second_wait =
+            empty_kernel_sig_count > 0 && dev->host_qcopy_enabled &&
+            submit->wait_count > 0 &&
+            unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0) &&
+            !qcopy_input_checked_private &&
+            (!qcopy_input_waited || !dev->host_qcopy_kernel_signals ||
+             p_atomic_read(&dev->host_qcopy_private_signal_inflight) > 0);
+         if (need_second_wait) {
+            VkResult wait_res = hk_host_qcopy_wait_pending_inputs(dev, submit);
+            if (wait_res != VK_SUCCESS) {
+               hk_host_qcopy_job_destroy_unref(dev, empty_job);
+               free(empty_sig_heap);
+               free(strip_mask_heap);
+               *untouched = !bound;
+               return wait_res;
+            }
+            hk_queue_note_qcopy_waits(dev, queue, submit);
+         }
+         if (dev->host_qcopy_kernel_signals && submit->signal_count > 0 &&
+             hk_submit_has_shareable_signal(submit) &&
+             unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0))
+            hk_device_wait_other_queues_host_qcopy_ops(dev, queue);
          hk_host_qcopy_enqueue_unarmed(dev, queue, empty_job);
-         if (p_atomic_read(&dev->qcopy_alias_gen) != host_alias_gen) {
+         if (hk_host_qcopy_job_alias_changed(dev, empty_job, host_alias_gen)) {
             hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+            free(empty_sig_heap);
             stripped_qcopy = 0;
             host_op_count = 0;
             host_flush = orig_host_flush;
@@ -10801,6 +12080,7 @@ check_ts_aliases:
                    &sq_count[HK_SYNC_CDM], stream_count, combined_strip_mask,
                    stripped_total, &tail_raised)) {
                hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+               free(empty_sig_heap);
                free(strip_mask_heap);
                return vk_device_set_lost(&dev->vk,
                                          "Borealis sync resolution failed");
@@ -10814,23 +12094,68 @@ check_ts_aliases:
                   MAX2(queue->drm.last_tail_point, sq_pt);
             }
 
-            if (!defer_empty_signals && submit->signal_count > 0) {
+            if (empty_kernel_sig_count > 0) {
+               struct vk_queue_submit kernel_submit = *submit;
+               kernel_submit.signals = empty_kernel_sigs;
+               kernel_submit.signal_count = empty_kernel_sig_count;
+               struct hk_empty_submit_prep empty_prep;
+               VkResult prep_res = hk_queue_empty_submit_prepare(
+                  dev, queue, &kernel_submit, empty_job, qcopy_clock_reserved,
+                  &empty_prep);
+               if (prep_res != VK_SUCCESS) {
+                  hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+                  free(empty_sig_heap);
+                  free(strip_mask_heap);
+                  return prep_res;
+               }
+               hk_queue_exec_deferred_host_qresets(dev, queue);
                if (stripped_qreset > 0) {
                   hk_host_qreset_execute_masked(dev, cmds,
                                                 submit->command_buffer_count,
                                                 qreset_mask, stream_count);
                }
                *untouched = false;
-               VkResult empty_res =
-                  queue_submit_empty_ex(dev, queue, submit, empty_job);
+               VkResult empty_res = queue_submit_empty_prepared(
+                  dev, queue, &kernel_submit, empty_job, &empty_prep);
                if (empty_res != VK_SUCCESS) {
                   hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+                  free(empty_sig_heap);
                   free(strip_mask_heap);
                   return empty_res;
                }
-               hk_host_qcopy_arm(dev, queue, empty_job,
-                                 queue->drm.timeline_value,
-                                 queue->drm.empty_wait_point);
+               if (empty_deferred_sig_count > 0) {
+                  hk_queue_note_qcopy_deferred_signals_arr(
+                     dev, empty_deferred_sig_count, empty_deferred_sigs);
+                  hk_gpu_waits_taint_signals(dev, empty_deferred_sig_count,
+                                             empty_deferred_sigs);
+                  const uint64_t tok = hk_gpu_waits_begin_submit(
+                     dev, empty_deferred_sig_count, empty_deferred_sigs);
+                  hk_queue_prepare_host_seq(dev, empty_deferred_sig_count,
+                                            empty_deferred_sigs, NULL, 0);
+                  if (!hk_host_qcopy_reset_binary_signals(dev, empty_job)) {
+                     hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+                     hk_gpu_waits_end_submit(dev, queue, tok,
+                                             empty_deferred_sig_count,
+                                             empty_deferred_sigs,
+                                             VK_ERROR_DEVICE_LOST, 0, 0);
+                     free(empty_sig_heap);
+                     free(strip_mask_heap);
+                     return VK_ERROR_DEVICE_LOST;
+                  }
+                  hk_host_qcopy_mark_submit_deferred_signals(dev, submit);
+                  hk_host_qcopy_arm(dev, queue, empty_job,
+                                    queue->drm.timeline_value,
+                                    queue->drm.empty_wait_point);
+                  hk_gpu_waits_end_submit(dev, queue, tok,
+                                          empty_deferred_sig_count,
+                                          empty_deferred_sigs, VK_SUCCESS, 0,
+                                          0);
+               } else {
+                  hk_host_qcopy_arm(dev, queue, empty_job,
+                                    queue->drm.timeline_value,
+                                    queue->drm.empty_wait_point);
+               }
+               free(empty_sig_heap);
                free(strip_mask_heap);
                return VK_SUCCESS;
             }
@@ -10850,6 +12175,7 @@ check_ts_aliases:
 
                if (queue->drm.empty_wait_value == UINT64_MAX) {
                   hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+                  free(empty_sig_heap);
                   free(strip_mask_heap);
                   return vk_device_set_lost(
                      &dev->vk, "Borealis empty-wait timeline overflow");
@@ -10861,6 +12187,7 @@ check_ts_aliases:
                   syncobj->syncobj, wait->wait_value, 0);
                if (ret) {
                   hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+                  free(empty_sig_heap);
                   free(strip_mask_heap);
                   return vk_errorf(dev, VK_ERROR_UNKNOWN,
                                    "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
@@ -10871,6 +12198,7 @@ check_ts_aliases:
                   queue->drm.empty_wait_external_point = next_point;
             }
 
+            hk_queue_exec_deferred_host_qresets(dev, queue);
             if (stripped_qreset > 0) {
                hk_host_qreset_execute_masked(dev, cmds,
                                              submit->command_buffer_count,
@@ -10880,34 +12208,56 @@ check_ts_aliases:
                                                  submit->waits);
             if (submit->wait_count > 0)
                queue->host_qcopy.foreign_wait_unflushed = true;
-            if (defer_empty_signals && submit->signal_count > 0) {
-               hk_queue_note_qcopy_deferred_signals(dev, submit);
-               hk_gpu_waits_taint_signals(dev, submit->signal_count,
-                                          submit->signals);
+            if (empty_deferred_sig_count > 0) {
+               hk_queue_note_qcopy_deferred_signals_arr(
+                  dev, empty_deferred_sig_count, empty_deferred_sigs);
+               hk_gpu_waits_taint_signals(dev, empty_deferred_sig_count,
+                                          empty_deferred_sigs);
                const uint64_t tok = hk_gpu_waits_begin_submit(
-                  dev, submit->signal_count, submit->signals);
-               hk_queue_prepare_host_seq(dev, submit->signal_count,
-                                         submit->signals, NULL, 0);
-               hk_host_qcopy_reset_binary_signals(dev, empty_job);
+                  dev, empty_deferred_sig_count, empty_deferred_sigs);
+               hk_queue_prepare_host_seq(dev, empty_deferred_sig_count,
+                                         empty_deferred_sigs, NULL, 0);
+               if (!hk_host_qcopy_reset_binary_signals(dev, empty_job)) {
+                  hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+                  hk_gpu_waits_end_submit(dev, queue, tok,
+                                          empty_deferred_sig_count,
+                                          empty_deferred_sigs,
+                                          VK_ERROR_DEVICE_LOST, 0, 0);
+                  free(empty_sig_heap);
+                  free(strip_mask_heap);
+                  return VK_ERROR_DEVICE_LOST;
+               }
+               hk_host_qcopy_mark_submit_deferred_signals(dev, submit);
                hk_host_qcopy_arm(dev, queue, empty_job,
                                  queue->drm.timeline_value,
                                  queue->drm.empty_wait_point);
-               hk_gpu_waits_end_submit(dev, queue, tok, submit->signal_count,
-                                       submit->signals, VK_SUCCESS, 0, 0);
+               hk_gpu_waits_end_submit(dev, queue, tok,
+                                       empty_deferred_sig_count,
+                                       empty_deferred_sigs, VK_SUCCESS, 0, 0);
             } else {
                hk_host_qcopy_arm(dev, queue, empty_job,
                                  queue->drm.timeline_value,
                                  queue->drm.empty_wait_point);
             }
+            free(empty_sig_heap);
             free(strip_mask_heap);
             return VK_SUCCESS;
          }
       } else {
          hk_host_qcopy_job_destroy_unref(dev, empty_job);
+         free(empty_sig_heap);
       }
    }
 
    if (!flush_sstt && !host_flush && stream_count == 0) {
+      struct hk_empty_submit_prep empty_prep;
+      VkResult prep_res = hk_queue_empty_submit_prepare(
+         dev, queue, submit, NULL, qcopy_clock_reserved, &empty_prep);
+      if (prep_res != VK_SUCCESS) {
+         free(strip_mask_heap);
+         *untouched = !bound;
+         return prep_res;
+      }
       free(strip_mask_heap);
       /* A barrier-only command buffer still has a second scope in later
        * submissions, while a barrier-free empty submission (sync.epoch == 0)
@@ -10917,8 +12267,10 @@ check_ts_aliases:
          if (!hk_sync_resolve_submit_ex(
                 queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
                 submit->command_buffer_count, false, false, 0, NULL,
-                &tail_raised))
+                &tail_raised)) {
+            hk_queue_empty_submit_cleanup(dev, queue, &empty_prep);
             return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
+         }
          if (tail_raised) {
             uint64_t sq_pt = MAX2(queue->drm.last_sq_point[HK_SYNC_VDM],
                                   queue->drm.last_sq_point[HK_SYNC_CDM]);
@@ -10927,7 +12279,9 @@ check_ts_aliases:
             queue->drm.last_tail_point = MAX2(queue->drm.last_tail_point, sq_pt);
          }
       }
-      return queue_submit_empty(dev, queue, submit);
+      if (hk_queue_exec_deferred_host_qresets(dev, queue))
+         *untouched = false;
+      return queue_submit_empty_prepared(dev, queue, submit, NULL, &empty_prep);
    }
    /* VDM and CDM subqueues (and sibling kernel queues) can start commands
     * independently. If the opposite subqueue, a sibling kernel queue, an
@@ -11060,37 +12414,73 @@ check_ts_aliases:
       }
    }
 
-   /* Allocate, duplicate output syncobjs, and enqueue unarmed before mutating
-    * queue/sync state so host OOM/dup failure or concurrent alias_gen bump
-    * falls back or fails cleanly without publishing signals early. */
-   const bool defer_signals = hk_host_qcopy_must_defer_signals(dev, submit);
-   if (dev->host_qcopy_kernel_signals && defer_signals &&
+   /* Partition submit->signals into kernel-owned and host-deferred subsets,
+    * reserve causal-clock tracking capacity, and enqueue any host_job unarmed
+    * before mutating queue/sync state so host OOM, dup failure, or concurrent
+    * per-memory alias_gen bump falls back or fails cleanly without publishing
+    * signals early or creating device-wide dependencies. */
+   struct vk_sync_signal sig_part_stack[16];
+   struct vk_sync_signal *api_kernel_signals = submit->signals;
+   struct vk_sync_signal *deferred_signals = NULL;
+   uint32_t api_kernel_signal_count = submit->signal_count;
+   uint32_t deferred_signal_count = 0;
+
+   const bool may_defer_host_signals =
+      dev->host_qcopy_enabled && submit->signal_count > 0 &&
+      (stripped_qcopy > 0 ||
+       unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) > 0));
+   if (may_defer_host_signals) {
+      free(*sig_part_heap_out);
+      *sig_part_heap_out = NULL;
+      if (!hk_host_qcopy_partition_signals(
+             dev, submit, sig_part_stack, ARRAY_SIZE(sig_part_stack),
+             sig_part_heap_out, &api_kernel_signals, &api_kernel_signal_count,
+             &deferred_signals, &deferred_signal_count)) {
+         free(strip_mask_heap);
+         *untouched = !bound;
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   /* Drain other queues' causal host_qcopy ops whenever this submission
+    * exports ANY shareable output, independently of whether this queue has a
+    * local stripped copy or local signal barrier. */
+   const bool has_shareable_signal = dev->host_qcopy_kernel_signals &&
+                                     submit->signal_count > 0 &&
+                                     hk_submit_has_shareable_signal(submit);
+   if (has_shareable_signal &&
        unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0)) {
       hk_device_wait_other_queues_host_qcopy_ops(dev, queue);
    }
+
    struct hk_host_qcopy_job *host_job = NULL;
    if (stripped_qcopy > 0) {
-      host_job = hk_host_qcopy_job_create(
-         dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
-         submit->command_buffer_count, strip_mask, stream_count, host_op_count,
-         host_alias_gen, stripped_qcopy);
-      bool ok = host_job != NULL &&
-                hk_host_qcopy_job_set_ts_aliases(
-                   host_job, queue->ts_mat.host_ops.data,
-                   host_ts_alias_count) &&
-                hk_host_qcopy_job_set_signals(
-                   dev, host_job, defer_signals ? submit->signal_count : 0,
-                   defer_signals ? submit->signals : NULL);
+      bool ok = api_kernel_signal_count == 0 ||
+                hk_queue_reserve_qcopy_signals(dev, queue,
+                                               api_kernel_signal_count, true,
+                                               qcopy_clock_reserved);
       if (ok) {
-         hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
-         if (p_atomic_read(&dev->qcopy_alias_gen) != host_alias_gen) {
-            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+         host_job = hk_host_qcopy_job_create(
+            dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
+            submit->command_buffer_count, strip_mask, stream_count,
+            host_op_count, host_alias_gen, stripped_qcopy);
+         ok = host_job != NULL &&
+              hk_host_qcopy_job_set_ts_aliases(
+                 host_job, queue->ts_mat.host_ops.data, host_ts_alias_count) &&
+              hk_host_qcopy_job_set_signals(dev, host_job, deferred_signal_count,
+                                            deferred_signals);
+         if (ok) {
+            hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
+            if (hk_host_qcopy_job_alias_changed(dev, host_job,
+                                                host_alias_gen)) {
+               hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+               host_job = NULL;
+               ok = false;
+            }
+         } else {
+            hk_host_qcopy_job_destroy_unref(dev, host_job);
             host_job = NULL;
-            ok = false;
          }
-      } else {
-         hk_host_qcopy_job_destroy_unref(dev, host_job);
-         host_job = NULL;
       }
       if (!ok) {
          stripped_qcopy = 0;
@@ -11136,12 +12526,12 @@ check_ts_aliases:
        * host_qcopy_inflight. Keep submit->signals on the kernel submit unless
        * an earlier job on this queue requires FIFO signal deferral. */
       const bool take_signals =
-         defer_signals &&
+         deferred_signal_count > 0 &&
          unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) >
                   0);
       host_job = hk_host_qcopy_job_alloc_empty(
-         dev, take_signals ? submit->signal_count : 0,
-         take_signals ? submit->signals : NULL);
+         dev, take_signals ? deferred_signal_count : 0,
+         take_signals ? deferred_signals : NULL);
       if (!host_job ||
           !hk_host_qcopy_job_set_ts_aliases(
              host_job, queue->ts_mat.host_ops.data, host_ts_alias_count)) {
@@ -11164,7 +12554,7 @@ check_ts_aliases:
       }
    }
 
-   if (!host_job && dev->host_qcopy_enabled && defer_signals &&
+   if (!host_job && dev->host_qcopy_enabled && deferred_signal_count > 0 &&
        unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) >
                 0)) {
       if (!hk_host_qcopy_worker_ensure(dev, queue)) {
@@ -11172,8 +12562,8 @@ check_ts_aliases:
          *untouched = !bound;
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
-      host_job = hk_host_qcopy_job_alloc_empty(dev, submit->signal_count,
-                                               submit->signals);
+      host_job = hk_host_qcopy_job_alloc_empty(dev, deferred_signal_count,
+                                               deferred_signals);
       if (!host_job) {
          free(strip_mask_heap);
          *untouched = !bound;
@@ -11182,7 +12572,25 @@ check_ts_aliases:
       hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
    }
 
-   const bool host_owns_signals = host_job != NULL && host_job->signal_count > 0;
+   const bool host_owns_deferred =
+      host_job != NULL && host_job->signal_count > 0;
+   if (!host_owns_deferred) {
+      api_kernel_signals = submit->signals;
+      api_kernel_signal_count = submit->signal_count;
+      deferred_signals = NULL;
+      deferred_signal_count = 0;
+   }
+
+   if (dev->host_qcopy_enabled && api_kernel_signal_count > 0 &&
+       !hk_queue_reserve_qcopy_signals(dev, queue, api_kernel_signal_count,
+                                       stripped_qcopy > 0,
+                                       qcopy_clock_reserved)) {
+      if (host_job)
+         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+      free(strip_mask_heap);
+      *untouched = !bound;
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    const unsigned resolved_count = command_count - prepend_cdm - host_flush;
    unsigned fused_vdm_stripped = 0;
    bool *fused_prod_mask = NULL;
@@ -11317,12 +12725,9 @@ check_ts_aliases:
       agx_chip_is_admitted(dev->dev.chip) &&
       post_strip_command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
-      &dev->dev, cumulative_signals, chunk_timelines,
-      host_owns_signals ? 0 : submit->signal_count);
+      &dev->dev, cumulative_signals, chunk_timelines, api_kernel_signal_count);
    const unsigned kernel_signal_count =
-      host_owns_signals || (cumulative_signals && !kernel_cumulative)
-         ? 0
-         : submit->signal_count;
+      (cumulative_signals && !kernel_cumulative) ? 0 : api_kernel_signal_count;
 
    unsigned other_non_emulated_queues = 0;
    {
@@ -11434,14 +12839,30 @@ check_ts_aliases:
    if (replaced)
       hk_queue_restart_sync(queue);
 
-   /* What a refused submission must undo (hk_drm_submit_refusal()): the
-    * queue's synchronization state, its timeline cursor and its sibling
-    * rotation. Only where the kernel can refuse without touching the outputs.
-    * Sparse binds are already done by now, and virtio's host answers for its
-    * own kernel. */
+   /* What a refused or pre-ioctl-aborted submission must undo
+    * (hk_drm_submit_refusal(), packed-atomic retry, async-fence / stamp-txn
+    * OOM): the queue's synchronization state, its timeline cursor and its
+    * sibling rotation. Compute a single common need_sync_undo covering EVERY
+    * possible async submission target (including lazily-created siblings) so
+    * rollback never replays an uninitialized or stale undo snapshot when
+    * DRM_ASAHI_FEATURE_ASYNC_SUBMIT is enabled without
+    * DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED. */
    const bool may_refuse =
       !bound && !dev->dev.is_virtio &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
+   bool any_async_target =
+      queue->drm.async_submit ||
+      (!dev->dev.is_virtio &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_ASYNC_SUBMIT) != 0);
+   for (unsigned s = 1; s < queue->sib.count && !any_async_target; ++s) {
+      if (queue->sib.async_submit[s])
+         any_async_target = true;
+   }
+   const bool need_sync_undo =
+      may_refuse || packed_atomic_retry != NULL || any_async_target ||
+      (dev->query_stamps.ready &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)) ||
+      (dev->host_qcopy_kernel_signals && submit->signal_count > 0);
    const uint64_t undo_timeline_value = queue->drm.timeline_value;
    const uint32_t undo_sib_next = queue->sib.next;
    const uint64_t undo_wait_floor_render_point =
@@ -11554,6 +12975,13 @@ check_ts_aliases:
    }
    const bool waits_gpu_internal =
       !heap_slots_external && hk_queue_submit_waits_internal(dev, queue, submit);
+   const bool submit_carries_ext_wait =
+      !waits_gpu_internal ||
+      (empty_wait_pending && !flush_sstt &&
+       queue->drm.empty_wait_external_point != 0) ||
+      (sparse_wait_pending && !flush_sstt &&
+       queue->drm.sparse_wait_external_point != 0) ||
+      any_uses_events || bound;
    const bool pure_gpu_internal =
       !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
 
@@ -11715,8 +13143,8 @@ check_ts_aliases:
    free(wait_skip_heap);
 
    for (unsigned i = 0; i < kernel_signal_count; ++i) {
-      asahi_fill_sync(&syncs[wait_count + i], submit->signals[i].sync,
-                      submit->signals[i].signal_value);
+      asahi_fill_sync(&syncs[wait_count + i], api_kernel_signals[i].sync,
+                      api_kernel_signals[i].signal_value);
    }
 
    /* Signal progress on the queue itself. On Aurora with progress-page
@@ -11910,7 +13338,7 @@ check_ts_aliases:
    unsigned emitted_command_count = post_strip_command_count;
    bool tail_raised = false;
    bool wait_stamp_raised = false;
-   if (may_refuse || packed_atomic_retry)
+   if (need_sync_undo)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    if (resolve && has_wait_tail) {
       hk_sync_apply_wait_tails(&queue->sync, completed, wait_tail,
@@ -12022,7 +13450,7 @@ check_ts_aliases:
          }
       }
    }
-   if (may_refuse || packed_atomic_retry)
+   if (need_sync_undo)
       hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
@@ -12214,7 +13642,7 @@ check_ts_aliases:
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          const unsigned cur_stream_idx = stream_idx++;
-         if (has_packed_bos && cs->uses_global_atomics)
+         if (has_packed_compute_atomics && cs->uses_global_atomics)
             packed_atomics = true;
          const struct hk_sync_resolved *sync =
             resolved ? resolved++ : &cs->sync.resolved;
@@ -12683,6 +14111,7 @@ check_ts_aliases:
                    dev, cs, bg, cover_elide_z_load, eot,
                    fuse_copy || dead_clear_pet, dead_clear_pet,
                    fc != NULL && fc->dst_attachment.size != 0, &cmd.legacy)) {
+               queue->drm.timeline_value = undo_timeline_value;
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -12966,10 +14395,16 @@ check_ts_aliases:
                          queue->sync.exact_prior ? cmd.prior_vdm : 0,
                          queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
                          &sp, &g18_staged_cmd, &g18_header.size)) {
-                     assert(!"G18 staged graphics scratch render pack failed");
+                     queue->drm.timeline_value = undo_timeline_value;
                      hk_queue_reset_submit_payload(queue);
+                     if (unlikely(anatomy))
+                        hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                                    VK_ERROR_DEVICE_LOST);
                      hk_cmd_pending_end(dev, pending, queue,
                                         VK_ERROR_DEVICE_LOST);
+                     if (host_job)
+                        hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+                     free(strip_mask_heap);
                      free(syncs_heap);
                      return vk_device_set_lost(
                         &dev->vk,
@@ -12985,10 +14420,16 @@ check_ts_aliases:
                          queue->sync.exact_prior ? cmd.prior_vdm : 0,
                          queue->sync.exact_prior ? cmd.prior_cdm : 0, &g18_res,
                          &g18_cmd, &g18_header.size)) {
-                     assert(!"G18 graphics scratch render pack failed");
+                     queue->drm.timeline_value = undo_timeline_value;
                      hk_queue_reset_submit_payload(queue);
+                     if (unlikely(anatomy))
+                        hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                                    VK_ERROR_DEVICE_LOST);
                      hk_cmd_pending_end(dev, pending, queue,
                                         VK_ERROR_DEVICE_LOST);
+                     if (host_job)
+                        hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+                     free(strip_mask_heap);
                      free(syncs_heap);
                      return vk_device_set_lost(
                         &dev->vk,
@@ -13200,10 +14641,15 @@ check_ts_aliases:
                    other->drm.syncobj &&
                    pt > p_atomic_read(&other->drm.signalled_value)) {
                   uint64_t done = 0;
-                  if (!hk_queue_query_progress(dev, other, pt, NULL, &done) ||
-                      done < pt) {
-                     if (other->drm.has_pending_ext_wait &&
-                         submit->signal_count > 0 && !bound && !replaced &&
+                  const bool queried =
+                     hk_queue_query_progress(dev, other, pt, NULL, &done);
+                  if (!queried || done < pt) {
+                     const uint64_t ext_pt =
+                        p_atomic_read(&other->drm.submitted_ext_wait_point);
+                     const uint64_t eff_done =
+                        queried ? done
+                                : p_atomic_read(&other->drm.signalled_value);
+                     if (ext_pt > eff_done && !bound && !replaced &&
                          packed_atomic_retry) {
                         retry_unpacked = true;
                      } else {
@@ -13226,10 +14672,15 @@ check_ts_aliases:
                       other->drm.syncobj &&
                       pt > p_atomic_read(&other->drm.signalled_value)) {
                      uint64_t done = 0;
-                     if (!hk_queue_query_progress(dev, other, pt, NULL, &done) ||
-                         done < pt) {
-                        if (other->drm.has_pending_ext_wait &&
-                            submit->signal_count > 0 && !bound && !replaced &&
+                     const bool queried =
+                        hk_queue_query_progress(dev, other, pt, NULL, &done);
+                     if (!queried || done < pt) {
+                        const uint64_t ext_pt =
+                           p_atomic_read(&other->drm.submitted_ext_wait_point);
+                        const uint64_t eff_done =
+                           queried ? done
+                                   : p_atomic_read(&other->drm.signalled_value);
+                        if (ext_pt > eff_done && !bound && !replaced &&
                             packed_atomic_retry) {
                            retry_unpacked = true;
                            break;
@@ -13244,6 +14695,7 @@ check_ts_aliases:
          }
          if (retry_unpacked) {
             u_rwlock_wrunlock(&dev->pack_atomics_lock);
+            assert(need_sync_undo);
             hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
             queue->drm.timeline_value = undo_timeline_value;
             queue->sib.next = undo_sib_next;
@@ -13257,6 +14709,7 @@ check_ts_aliases:
                                    original->command_buffer_count,
                                    first_chunk_point + point_count - 1);
             hk_cmd_pending_untried(pending);
+            hk_cmd_pending_end(dev, pending, queue, VK_SUCCESS);
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
             hk_queue_reset_submit_payload(queue);
@@ -13332,13 +14785,104 @@ check_ts_aliases:
       .cmdbuf = (uint64_t)(uintptr_t)(payload->data),
    };
 
+   const bool has_kernel_signals = api_kernel_signal_count > 0;
+   const bool has_deferred_signals = host_owns_deferred;
+
+   /* Complete ALL fallible pre-ioctl preparation (query-stamp staging OOM,
+    * qcopy signal-txn metadata capture, async fence ring allocation, and
+    * transactional query-stamp publication) BEFORE beginning shared qcopy/gpu
+    * wait mutations or executing host query resets so OOM stays cleanly
+    * untouched and recoverable. */
+   const bool target_async = sib_target ? queue->sib.async_submit[sib_target]
+                                        : queue->drm.async_submit;
+   const bool single_ioctl =
+      post_strip_command_count <= max_commands_per_submit(dev);
+   uint32_t async_syncobj = 0;
+   uint64_t async_seq = 0;
+   VkResult pre_ioctl_res = VK_SUCCESS;
+
+   if (stamp_txn->oom)
+      pre_ioctl_res = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (pre_ioctl_res == VK_SUCCESS && has_kernel_signals &&
+       dev->host_qcopy_kernel_signals &&
+       !hk_gpu_waits_qcopy_txn_prepare(qcopy_txn, api_kernel_signal_count,
+                                       api_kernel_signals))
+      pre_ioctl_res = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (pre_ioctl_res == VK_SUCCESS && target_async) {
+      if (single_ioctl) {
+         if (submit_ioctl.out_sync_count > 0 || pending != NULL) {
+            pre_ioctl_res = hk_queue_async_fence_begin(
+               dev, queue, &async_syncobj, &async_seq);
+         }
+      } else {
+         const unsigned chunk_count = DIV_ROUND_UP(
+            post_strip_command_count, max_commands_per_submit(dev));
+         pre_ioctl_res =
+            hk_queue_async_fence_ensure_slots(dev, queue, chunk_count);
+         if (pre_ioctl_res == VK_SUCCESS &&
+             (pending != NULL ||
+              (chunk_timelines && submit_ioctl.out_sync_count > 0))) {
+            pre_ioctl_res = hk_queue_async_fence_begin(
+               dev, queue, &async_syncobj, &async_seq);
+         }
+      }
+   }
+
+   if (pre_ioctl_res == VK_SUCCESS &&
+       !hk_query_stamps_txn_publish(dev, queue, queue->drm.timeline_value,
+                                    stamp_txn)) {
+      if (async_syncobj) {
+         hk_queue_async_fence_end(dev, queue, async_seq, false);
+         async_syncobj = 0;
+      }
+      pre_ioctl_res = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   if (pre_ioctl_res != VK_SUCCESS) {
+      if (multi_queue_atomic_guard) {
+         if (pack_atomics_wrlock)
+            u_rwlock_wrunlock(&dev->pack_atomics_lock);
+         else
+            u_rwlock_rdunlock(&dev->pack_atomics_lock);
+      }
+      if (unlikely(heap_slots)) {
+         hk_heap_slots_unlock(dev, heap_slots);
+         *heap_slots_locked = 0;
+      }
+      assert(need_sync_undo);
+      hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
+      queue->drm.timeline_value = undo_timeline_value;
+      queue->sib.next = undo_sib_next;
+      queue->drm.wait_floor_render_point = undo_wait_floor_render_point;
+      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+         hk_query_forget_submit(
+            (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+            first_chunk_point + point_count - 1);
+      }
+      hk_event_forget_submit(queue, original->command_buffers,
+                             original->command_buffer_count,
+                             first_chunk_point + point_count - 1);
+      hk_cmd_pending_untried(pending);
+      hk_cmd_pending_end(dev, pending, queue, pre_ioctl_res);
+      if (host_job)
+         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+      hk_queue_reset_submit_payload(queue);
+      if (unlikely(anatomy))
+         hk_frame_anatomy_end_submit(anatomy, dev, queue, pre_ioctl_res);
+      free(strip_mask_heap);
+      free(syncs_heap);
+      *untouched = !bound;
+      return pre_ioctl_res;
+   }
+
    /* Profiler: "edges" timestamp claims happen in the final payload. */
    if (unlikely(anatomy))
       hk_frame_anatomy_prepare(anatomy, dev, payload->data, payload->size);
 
-   const bool has_signals = submit->signal_count > 0;
-   const bool forward_signals = !host_owns_signals && has_signals &&
-                                cumulative_signals && !kernel_cumulative;
+   const bool forward_signals =
+      has_kernel_signals && cumulative_signals && !kernel_cumulative;
    /* The ordinals cover the signals on the primary kernel queue, except for
     * flush_sstt whose non-cumulative signals cover only the SSTT flush itself
     * and not earlier unrelated vkQueueSubmit() work on this queue. */
@@ -13351,36 +14895,46 @@ check_ts_aliases:
       !flush_sstt && (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
 
-   const struct hk_gpu_wait_ext_source eff_signal_ext =
-      host_owns_signals ? (struct hk_gpu_wait_ext_source){0} : signal_ext;
+   if (has_kernel_signals && !pure_gpu_internal)
+      hk_gpu_waits_taint_signals_ext(dev, api_kernel_signal_count,
+                                     api_kernel_signals, signal_ext);
+   if (has_deferred_signals)
+      hk_gpu_waits_taint_signals(dev, deferred_signal_count, deferred_signals);
 
-   if (has_signals && (!pure_gpu_internal || host_owns_signals))
-      hk_gpu_waits_taint_signals_ext(dev, submit->signal_count,
-                                     submit->signals, eff_signal_ext);
-
-   if (!host_owns_signals)
-      hk_queue_note_qcopy_signals(dev, queue, submit);
-   else
-      hk_queue_note_qcopy_deferred_signals(dev, submit);
+   if (has_kernel_signals) {
+      hk_queue_note_qcopy_signals_txn_begin(dev, queue, qcopy_txn,
+                                            qcopy_clock_reserved);
+   }
 
    hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count, submit->waits);
    uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
-   uint64_t gpu_waits_token = 0;
-   if (has_signals && !forward_signals) {
-      gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
-                                                  submit->signals);
-      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
-                                host_seq_gens, ARRAY_SIZE(host_seq_gens));
+   uint64_t kernel_gpu_waits_token = 0;
+   uint64_t deferred_gpu_waits_token = 0;
+   if (has_kernel_signals && !forward_signals) {
+      kernel_gpu_waits_token = hk_gpu_waits_begin_submit(
+         dev, api_kernel_signal_count, api_kernel_signals);
+      hk_queue_prepare_host_seq(dev, api_kernel_signal_count,
+                                api_kernel_signals, host_seq_gens,
+                                ARRAY_SIZE(host_seq_gens));
+   }
+   if (has_deferred_signals) {
+      deferred_gpu_waits_token = hk_gpu_waits_begin_submit(
+         dev, deferred_signal_count, deferred_signals);
+      hk_queue_prepare_host_seq(dev, deferred_signal_count, deferred_signals,
+                                NULL, 0);
    }
 
+   bool qreset_executed = hk_queue_exec_deferred_host_qresets(dev, queue);
    if (stripped_qreset > 0) {
-      /* All prep, sync resolution, and payload building succeeded: write
-       * LIBAGX_QUERY_UNAVAILABLE + release fence synchronously BEFORE the
-       * kernel ioctl so every subsequent GPU command and kernel timestamp
-       * publication observes the reset strictly in submission order. */
+      /* All prep, sync resolution, payload building, and async fence
+       * allocation succeeded: write LIBAGX_QUERY_UNAVAILABLE + release fence
+       * synchronously BEFORE the kernel ioctl so every subsequent GPU command
+       * and kernel timestamp publication observes the reset strictly in
+       * submission order. */
       hk_host_qreset_execute_masked(
          dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
          submit->command_buffer_count, qreset_mask, stream_count);
+      qreset_executed = true;
       /* Only count remaining unstripped GPU query resets for
        * last_query_reset_point so elided resets do not force leading-stamp
        * carriers on the next submission. */
@@ -13408,9 +14962,7 @@ check_ts_aliases:
 
    VkResult result;
    bool refused = false;
-   const bool target_async = sib_target ? queue->sib.async_submit[sib_target]
-                                        : queue->drm.async_submit;
-   if (post_strip_command_count <= max_commands_per_submit(dev)) {
+   if (single_ioctl) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
       assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
@@ -13424,27 +14976,17 @@ check_ts_aliases:
             };
          submit_ioctl.out_sync_count++;
       }
-      uint32_t async_syncobj = 0;
-      uint64_t async_seq = 0;
-      if (target_async && submit_ioctl.out_sync_count > 0) {
-         result = hk_queue_async_fence_begin(dev, queue, &async_syncobj,
-                                             &async_seq);
-         if (result != VK_SUCCESS) {
-            if (may_refuse && result == VK_ERROR_OUT_OF_HOST_MEMORY)
-               refused = true;
-         } else {
-            syncs[submit_ioctl.in_sync_count + submit_ioctl.out_sync_count] =
-               (struct drm_asahi_sync){
-                  .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
-                  .handle = async_syncobj,
-               };
-            submit_ioctl.out_sync_count++;
-            result = queue_submit_single(dev, &submit_ioctl,
-                                         queue->drm.virt_ring_idx,
-                                         may_refuse ? &refused : NULL);
-            hk_queue_async_fence_end(dev, queue, async_seq,
-                                     result == VK_SUCCESS);
-         }
+      if (async_syncobj) {
+         syncs[submit_ioctl.in_sync_count + submit_ioctl.out_sync_count] =
+            (struct drm_asahi_sync){
+               .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+               .handle = async_syncobj,
+            };
+         submit_ioctl.out_sync_count++;
+         result = queue_submit_single(dev, &submit_ioctl,
+                                      queue->drm.virt_ring_idx,
+                                      may_refuse ? &refused : NULL);
+         hk_queue_async_fence_end(dev, queue, async_seq, result == VK_SUCCESS);
       } else {
          result = queue_submit_single(dev, &submit_ioctl,
                                       queue->drm.virt_ring_idx,
@@ -13455,14 +14997,19 @@ check_ts_aliases:
                                    post_strip_command_count,
                                    queue->drm.virt_ring_idx, kq_base,
                                    chunk_timelines, first_chunk_point, anatomy,
-                                   pending, target_async,
-                                   may_refuse ? &refused : NULL);
+                                   pending, target_async, async_syncobj,
+                                   async_seq, may_refuse ? &refused : NULL);
    }
    if (multi_queue_atomic_guard) {
       if (result == VK_SUCCESS) {
          p_atomic_set(&queue->drm.submitted_timeline_value,
                       queue->drm.timeline_value);
-         p_atomic_set(&queue->drm.has_pending_ext_wait, !waits_gpu_internal);
+         if (submit_carries_ext_wait &&
+             queue->drm.timeline_value >
+                p_atomic_read(&queue->drm.submitted_ext_wait_point)) {
+            p_atomic_set(&queue->drm.submitted_ext_wait_point,
+                         queue->drm.timeline_value);
+         }
          if (packed_atomics) {
             queue->drm.packed_atomic_point = queue->drm.timeline_value;
             p_atomic_set(&dev->packed_atomics_live, 1);
@@ -13482,10 +15029,13 @@ check_ts_aliases:
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {
          /* An older kernel fenced the outputs with its error. */
+         hk_query_stamps_txn_commit(dev, stamp_txn);
+         hk_gpu_waits_qcopy_txn_commit(dev, qcopy_txn, false);
          result = vk_device_set_lost(&dev->vk,
                                      "DRM_IOCTL_ASAHI_SUBMIT failed: %s",
                                      vk_Result_to_str(result));
       } else {
+         assert(need_sync_undo);
          hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
          queue->drm.timeline_value = undo_timeline_value;
          queue->sib.next = undo_sib_next;
@@ -13498,37 +15048,55 @@ check_ts_aliases:
          hk_event_forget_submit(queue, original->command_buffers,
                                 original->command_buffer_count,
                                 first_chunk_point + point_count - 1);
-         /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
-          * a stale entry only keeps later commands conservative about query
-          * access until its point completes. */
+         hk_query_stamps_txn_rollback(dev, queue, stamp_txn);
+         hk_gpu_waits_qcopy_txn_abort(dev, qcopy_txn);
          hk_cmd_pending_untried(pending);
          *untouched = true;
       }
+   } else {
+      hk_query_stamps_txn_commit(dev, stamp_txn);
+      hk_gpu_waits_qcopy_txn_commit(dev, qcopy_txn, result == VK_SUCCESS);
    }
    if (host_job) {
       if (result == VK_SUCCESS) {
-         hk_host_qcopy_reset_binary_signals(dev, host_job);
-         hk_host_qcopy_arm(dev, queue, host_job, queue->drm.timeline_value, 0);
+         if (has_deferred_signals) {
+            hk_queue_note_qcopy_deferred_signals_arr(dev, deferred_signal_count,
+                                                     deferred_signals);
+         }
+         if (!hk_host_qcopy_reset_binary_signals(dev, host_job)) {
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+            result = VK_ERROR_DEVICE_LOST;
+         } else {
+            if (has_deferred_signals)
+               hk_host_qcopy_mark_submit_deferred_signals(dev, submit);
+            hk_host_qcopy_arm(dev, queue, host_job, queue->drm.timeline_value,
+                              0);
+         }
       } else {
          hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
       }
       host_job = NULL;
    }
-   if (has_signals && !forward_signals) {
+   if (has_kernel_signals && !forward_signals) {
+      struct vk_queue_submit kernel_sig_submit = *submit;
+      kernel_sig_submit.signals = api_kernel_signals;
+      kernel_sig_submit.signal_count = api_kernel_signal_count;
       result = hk_queue_finish_submit_signals_ext(
-         dev, queue, submit, gpu_waits_token, result,
-         host_owns_signals ? 0 : signals_ordered,
-         host_owns_signals
-            ? 0
-            : (completion_eligible ? queue->drm.timeline_value : 0),
-         NULL, eff_signal_ext);
-      if (result == VK_SUCCESS && !host_owns_signals && completion_eligible &&
+         dev, queue, &kernel_sig_submit, kernel_gpu_waits_token, result,
+         signals_ordered, completion_eligible ? queue->drm.timeline_value : 0,
+         NULL, signal_ext);
+      if (result == VK_SUCCESS && completion_eligible &&
           aurora_progress_anchor && !sib_target) {
-         hk_queue_record_host_seq(dev, queue, submit->signal_count,
-                                  submit->signals, host_seq_gens,
+         hk_queue_record_host_seq(dev, queue, api_kernel_signal_count,
+                                  api_kernel_signals, host_seq_gens,
                                   ARRAY_SIZE(host_seq_gens),
                                   queue->drm.timeline_value);
       }
+   }
+   if (has_deferred_signals) {
+      hk_gpu_waits_end_submit(dev, queue, deferred_gpu_waits_token,
+                              deferred_signal_count, deferred_signals, result,
+                              0, 0);
    }
    hk_cmd_pending_end(dev, pending, queue, result);
    if (result == VK_SUCCESS) {
@@ -13654,21 +15222,25 @@ check_ts_aliases:
    /* After an untouched refusal the queue point does not exist: nothing to
     * forward, and the outputs keep their payloads. */
    if (forward_signals && !*untouched) {
-      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
-                                host_seq_gens, ARRAY_SIZE(host_seq_gens));
+      struct vk_queue_submit kernel_sig_submit = *submit;
+      kernel_sig_submit.signals = api_kernel_signals;
+      kernel_sig_submit.signal_count = api_kernel_signal_count;
+      hk_queue_prepare_host_seq(dev, api_kernel_signal_count,
+                                api_kernel_signals, host_seq_gens,
+                                ARRAY_SIZE(host_seq_gens));
       result = hk_queue_finish_submit_signals_ext(
-         dev, queue, submit, 0, result, signals_ordered,
+         dev, queue, &kernel_sig_submit, 0, result, signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0,
-         queue_signal_timeline, eff_signal_ext);
+         queue_signal_timeline, signal_ext);
       if (result == VK_SUCCESS && completion_eligible &&
           aurora_progress_anchor && !sib_target) {
-         hk_queue_record_host_seq(dev, queue, submit->signal_count,
-                                  submit->signals, host_seq_gens,
+         hk_queue_record_host_seq(dev, queue, api_kernel_signal_count,
+                                  api_kernel_signals, host_seq_gens,
                                   ARRAY_SIZE(host_seq_gens),
                                   queue->drm.timeline_value);
       }
    }
-   if (result != VK_SUCCESS && stripped_qreset > 0)
+   if (result != VK_SUCCESS && qreset_executed)
       *untouched = false;
 
    hk_queue_reset_submit_payload(queue);
@@ -13681,25 +15253,62 @@ check_ts_aliases:
    return result;
 }
 
-/* queue_submit_recordings_inner(), releasing the geometry heap slots it still
- * holds when it returns before the kernel has the submission. */
+/* queue_submit_recordings_inner(), releasing the geometry heap slots,
+ * causal-clock reservation, uncommitted causal-clock join, and signal-partition
+ * scratch it still holds when it returns before the kernel has the submission. */
 static VkResult
 queue_submit_recordings_heap(struct hk_device *dev, struct hk_queue *queue,
                              struct vk_queue_submit *submit,
                              const struct vk_queue_submit *original,
                              struct agx_bo *const *extra_bos,
-                             unsigned extra_bo_count, bool has_packed_bos,
+                             unsigned extra_bo_count,
+                             bool has_packed_compute_atomics,
                              const struct hk_submit_rt_stacks *rt_stacks,
                              struct hk_queue_done_cache *done_cache,
                              bool allow_gpu_waits, bool *untouched,
                              bool *packed_atomic_retry)
 {
+   const struct hk_qcopy_clock saved_causal = queue->host_qcopy.causal;
+   const bool saved_has_causal = queue->host_qcopy.has_causal;
    uint8_t heap_slots_locked = 0;
+   uint32_t qcopy_clock_reserved = 0;
+   struct vk_sync_signal *sig_part_heap = NULL;
+   struct hk_query_stamps_txn stamp_txn;
+   hk_query_stamps_txn_init(&stamp_txn);
+   struct hk_qcopy_txn qcopy_txn;
+   hk_gpu_waits_qcopy_txn_init(&qcopy_txn);
+   queue->stamp_txn = &stamp_txn;
    VkResult result = queue_submit_recordings_inner(
-      dev, queue, submit, original, extra_bos, extra_bo_count, has_packed_bos,
-      rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry,
-      &heap_slots_locked);
+      dev, queue, submit, original, extra_bos, extra_bo_count,
+      has_packed_compute_atomics, rt_stacks, done_cache, allow_gpu_waits,
+      untouched, packed_atomic_retry, &heap_slots_locked, &qcopy_clock_reserved,
+      &sig_part_heap, &stamp_txn, &qcopy_txn);
+   queue->stamp_txn = NULL;
+   const bool reverted =
+      (result != VK_SUCCESS && *untouched) ||
+      (packed_atomic_retry && *packed_atomic_retry);
+   if (stamp_txn.published) {
+      if (reverted)
+         hk_query_stamps_txn_rollback(dev, queue, &stamp_txn);
+      else
+         hk_query_stamps_txn_commit(dev, &stamp_txn);
+   }
+   hk_query_stamps_txn_fini(&stamp_txn);
+   if (qcopy_txn.active) {
+      if (reverted)
+         hk_gpu_waits_qcopy_txn_abort(dev, &qcopy_txn);
+      else
+         hk_gpu_waits_qcopy_txn_commit(dev, &qcopy_txn, result == VK_SUCCESS);
+   }
+   hk_gpu_waits_qcopy_txn_fini(&qcopy_txn);
    hk_heap_slots_unlock(dev, heap_slots_locked);
+   if (qcopy_clock_reserved)
+      hk_gpu_waits_unreserve_qcopies(dev, qcopy_clock_reserved);
+   free(sig_part_heap);
+   if (reverted) {
+      queue->host_qcopy.causal = saved_causal;
+      queue->host_qcopy.has_causal = saved_has_causal;
+   }
    return result;
 }
 
@@ -13710,6 +15319,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                         uint32_t submit_flags,
                         struct agx_bo *const *extra_bos,
                         unsigned extra_bo_count,
+                        bool has_packed_compute_atomics,
                         struct hk_queue_done_cache *done_cache,
                         bool allow_gpu_waits, bool *untouched,
                         bool *packed_atomic_retry)
@@ -13730,8 +15340,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (likely(!any_rt_replay)) {
       return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
-         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
-         packed_atomic_retry);
+         has_packed_compute_atomics, NULL, done_cache, allow_gpu_waits,
+         untouched, packed_atomic_retry);
    }
 
    struct hk_submit_rt_stacks rt_stacks;
@@ -13744,8 +15354,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (!rt_stacks.count) {
       return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
-         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
-         packed_atomic_retry);
+         has_packed_compute_atomics, NULL, done_cache, allow_gpu_waits,
+         untouched, packed_atomic_retry);
    }
 
    const unsigned merged_count = extra_bo_count + ARRAY_SIZE(rt_stacks.bos);
@@ -13766,8 +15376,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    memcpy(merged + extra_bo_count, rt_stacks.bos, sizeof(rt_stacks.bos));
 
    VkResult result = queue_submit_recordings_heap(
-      dev, queue, submit, original, merged, merged_count, extra_bo_count != 0,
-      &rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry);
+      dev, queue, submit, original, merged, merged_count,
+      has_packed_compute_atomics, &rt_stacks, done_cache, allow_gpu_waits,
+      untouched, packed_atomic_retry);
    hk_submit_rt_stacks_fini(dev, &rt_stacks);
    free(merged_heap);
    return result;
@@ -13870,11 +15481,42 @@ hk_pack_attachment_limit(const struct hk_device *dev)
  * another VM's: several commands of one VM may be in flight there, but the
  * firmware runs them one after another, never beside a packet, unless
  * DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL is advertised. */
+static unsigned
+hk_submit_render_rq(const struct hk_device *dev,
+                    const struct vk_queue_submit *submit)
+{
+   if (!submit || !hk_queue_legacy_render_rq(dev))
+      return 0;
+   unsigned render_rq = 0;
+   for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+      struct hk_cmd_buffer *cb =
+         (struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (likely(cb->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)) {
+         if (cb->submit_summary.has_vertex_rq)
+            render_rq |= HK_RENDER_RQ_VERTEX;
+         if (cb->submit_summary.has_fragment_rq)
+            render_rq |= HK_RENDER_RQ_FRAGMENT;
+      } else {
+         render_rq |= hk_cmd_buffer_needs_render_rq(cb);
+      }
+   }
+   return hk_queue_supported_render_rq(dev, render_rq);
+}
+
 static bool
 hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
                                struct hk_queue_done_cache *done_cache,
                                const struct vk_queue_submit *submit)
 {
+   /* Disallow atomic packing whenever this submission will replace an
+    * existing kernel queue for new render ray-query scratch stages, because
+    * queue replacement cannot roll back for an unpacked atomic retry. */
+   if (submit && p_atomic_read(&queue->drm.id) != UINT32_MAX) {
+      const unsigned render_rq = hk_submit_render_rq(dev, submit);
+      if (render_rq && !hk_queue_drm_covers(queue, render_rq))
+         return false;
+   }
+
    struct hk_queue *as = dev->host_as.queue;
    const bool classic_single_fw =
       agx_chip_native_agx3(dev->dev.chip) &&
@@ -21018,6 +22660,9 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
                     bool frame_anatomy, struct vk_command_buffer *const *cmds,
                     const uint64_t *gens, struct hk_packed_runs *runs)
 {
+   assert(!runs->has_atomics || atomics);
+   if (runs->has_atomics && !atomics)
+      return NULL;
    if (!queue->pack_cache) {
       queue->pack_cache = calloc(1, sizeof(*queue->pack_cache));
       if (!queue->pack_cache)
@@ -21258,9 +22903,12 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       const bool prev_force_full_agx2 = queue->force_full_agx2_barriers;
       queue->force_full_agx2_barriers = sparse_used;
       have_runs = hk_pack_runs(dev, queue, submit, submit == original,
-                               &runs, &done_cache, allow_atomics);
+                               &runs, &done_cache, atomics);
       queue->force_full_agx2_barriers = prev_force_full_agx2;
-      if (have_runs && cache_hash && runs.loop_count == 0 &&
+      if (have_runs)
+         assert(!runs.has_atomics || atomics);
+      if (have_runs && cache_hash && (!runs.has_atomics || atomics) &&
+          runs.loop_count == 0 &&
           runs.packet_count > 0 &&
           runs.bo_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
           runs.ioto_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
@@ -21291,24 +22939,25 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
          bool packed_atomic_retry = false;
          VkResult res = queue_submit_recordings(
             dev, queue, &effective, original, 0, cached_entry->extra_bos,
-            cached_entry->extra_bo_count, &done_cache, allow_gpu_waits,
-            untouched, cached_entry->has_atomics ? &packed_atomic_retry : NULL);
+            cached_entry->extra_bo_count, cached_entry->has_atomics,
+            &done_cache, allow_gpu_waits, untouched,
+            cached_entry->has_atomics ? &packed_atomic_retry : NULL);
          if (!packed_atomic_retry)
             return res;
          *packed_atomics = false;
       }
       /* Fallback on scratch OOM or concurrent external-wait race: submit
-       * unpacked original recordings. */
+       * unpacked original recordings while retaining any render-pack BOs. */
       return queue_submit_recordings(dev, queue, submit, original, 0, rpack_bos,
-                                     rpack_bo_count, &done_cache,
+                                     rpack_bo_count, false, &done_cache,
                                      allow_gpu_waits, untouched, NULL);
    }
 
    const uint64_t prev_pt = queue->drm.timeline_value;
    if (!have_runs) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, 0, rpack_bos, rpack_bo_count, &done_cache,
-         allow_gpu_waits, untouched, NULL);
+         dev, queue, submit, original, 0, rpack_bos, rpack_bo_count, false,
+         &done_cache, allow_gpu_waits, untouched, NULL);
       if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
           queue->drm.timeline_value > prev_pt)
          hk_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
@@ -21320,8 +22969,9 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       if (!hk_pack_add_bo(runs.extra_bos, rpack_bos[i])) {
          hk_packed_runs_free(dev, &runs);
          return queue_submit_recordings(dev, queue, submit, original, 0,
-                                        rpack_bos, rpack_bo_count, &done_cache,
-                                        allow_gpu_waits, untouched, NULL);
+                                        rpack_bos, rpack_bo_count, false,
+                                        &done_cache, allow_gpu_waits, untouched,
+                                        NULL);
       }
    }
 
@@ -21332,13 +22982,14 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    bool packed_atomic_retry = false;
    VkResult result = queue_submit_recordings(
       dev, queue, &effective, original, 0, util_dynarray_begin(runs.extra_bos),
-      util_dynarray_num_elements(runs.extra_bos, struct agx_bo *), &done_cache,
-      allow_gpu_waits, untouched, runs.has_atomics ? &packed_atomic_retry : NULL);
+      util_dynarray_num_elements(runs.extra_bos, struct agx_bo *),
+      runs.has_atomics, &done_cache, allow_gpu_waits, untouched,
+      runs.has_atomics ? &packed_atomic_retry : NULL);
    if (packed_atomic_retry) {
       *packed_atomics = false;
       hk_packed_runs_free(dev, &runs);
       return queue_submit_recordings(dev, queue, submit, original, 0, rpack_bos,
-                                     rpack_bo_count, &done_cache,
+                                     rpack_bo_count, false, &done_cache,
                                      allow_gpu_waits, untouched, NULL);
    }
    if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
@@ -21476,7 +23127,7 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
       VkResult result = queue_submit_recordings(
          dev, queue, submit, original,
          did_rpack || did_detach ? 0 : submit_flags,
-         rpack_bo_count ? rpack_bos : NULL, rpack_bo_count, NULL,
+         rpack_bo_count ? rpack_bos : NULL, rpack_bo_count, false, NULL,
          allow_gpu_waits, untouched, NULL);
       for (unsigned i = 0; i < rpack_bo_count; ++i)
          agx_bo_unreference(&dev->dev, rpack_bos[i]);
@@ -21559,12 +23210,30 @@ hk_host_qreset_conflict_name(enum hk_host_qreset_conflict reason)
  * Only a leading prefix (command buffers 0..prefix-1 before any non-reset
  * command buffer) is ever elided, so later command buffers in the same
  * submission always execute strictly after the host resets. */
-VkResult
-hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
-                               struct vk_queue_submit *submit,
-                               unsigned *elided_prefix, bool *untouched)
+struct hk_deferred_host_qreset {
+   struct hk_ts_query_reset stack[HK_HOST_QRESET_STACK_RESETS];
+   struct hk_ts_query_reset *heap;
+   const struct hk_ts_query_reset *resets;
+   unsigned count;
+   unsigned pure_reset_cbs;
+   uint64_t total_queries;
+};
+
+static VkResult
+hk_queue_try_host_reset_submit_ex(struct hk_device *dev, struct hk_queue *queue,
+                                  struct vk_queue_submit *submit,
+                                  bool allow_partial_prefix,
+                                  struct hk_deferred_host_qreset *defer_out,
+                                  unsigned *elided_prefix, bool *untouched)
 {
    *elided_prefix = 0;
+   if (defer_out) {
+      defer_out->heap = NULL;
+      defer_out->resets = NULL;
+      defer_out->count = 0;
+      defer_out->pure_reset_cbs = 0;
+      defer_out->total_queries = 0;
+   }
 
    if (!dev || !queue || !submit || !submit->command_buffer_count ||
        !dev->host_qreset_enabled ||
@@ -21577,8 +23246,8 @@ hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
 
    struct hk_ts_query_reset resets_stack[HK_HOST_QRESET_STACK_RESETS];
    struct hk_ts_query_reset *resets_heap = NULL;
-   struct hk_ts_query_reset *resets = resets_stack;
-   unsigned resets_cap = ARRAY_SIZE(resets_stack);
+   struct hk_ts_query_reset *resets = defer_out ? defer_out->stack : resets_stack;
+   unsigned resets_cap = HK_HOST_QRESET_STACK_RESETS;
    unsigned total_resets = 0;
    unsigned pure_reset_cbs = 0;
    uint64_t total_queries = 0;
@@ -21679,6 +23348,35 @@ hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
       return VK_SUCCESS;
    }
 
+   const bool full_submit = (prefix == submit->command_buffer_count);
+   if (!full_submit) {
+      if (defer_out) {
+         defer_out->heap = resets_heap;
+         defer_out->resets = resets;
+         defer_out->count = total_resets;
+         defer_out->pure_reset_cbs = pure_reset_cbs;
+         defer_out->total_queries = total_queries;
+         *elided_prefix = prefix;
+         return VK_SUCCESS;
+      }
+      if (!allow_partial_prefix) {
+         free(resets_heap);
+         return VK_SUCCESS;
+      }
+   }
+
+   struct hk_empty_submit_prep empty_prep;
+   if (full_submit) {
+      VkResult prep_res = hk_queue_empty_submit_prepare(
+         dev, queue, submit, NULL, NULL, &empty_prep);
+      if (prep_res != VK_SUCCESS) {
+         free(resets_heap);
+         if (untouched)
+            *untouched = true;
+         return prep_res;
+      }
+   }
+
    hk_host_reset_timestamp_queries(resets, total_resets);
    free(resets_heap);
 
@@ -21694,12 +23392,62 @@ hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
    }
 
    *elided_prefix = prefix;
-   if (prefix == submit->command_buffer_count) {
+   if (full_submit) {
       if (untouched)
          *untouched = false;
-      return queue_submit_empty(dev, queue, submit);
+      return queue_submit_empty_prepared(dev, queue, submit, NULL, &empty_prep);
    }
    return VK_SUCCESS;
+}
+
+static uint32_t
+hk_queue_qcopy_floor_count(const struct hk_device *dev,
+                           const struct vk_queue_submit *submit)
+{
+   uint32_t floors = 0;
+   if (dev->host_qcopy_kernel_signals) {
+      for (uint32_t i = 0; i < submit->signal_count; ++i) {
+         if (vk_sync_get_flags(submit->signals[i].sync) & VK_SYNC_IS_TIMELINE)
+            ++floors;
+      }
+   }
+   return floors;
+}
+
+VkResult
+hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
+                               struct vk_queue_submit *submit,
+                               unsigned *elided_prefix, bool *untouched)
+{
+   const uint32_t floors = hk_queue_qcopy_floor_count(dev, submit);
+   if (floors && !hk_gpu_waits_reserve_floors(
+                    dev, floors, submit->signal_count, submit->signals)) {
+      *elided_prefix = 0;
+      if (untouched)
+         *untouched = true;
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   VkResult result = hk_queue_try_host_reset_submit_ex(
+      dev, queue, submit, true, NULL, elided_prefix, untouched);
+   if (floors)
+      hk_gpu_waits_unreserve_floors(dev, floors);
+   return result;
+}
+
+static bool
+hk_submit_needs_uts_split(const struct vk_queue_submit *submit,
+                          uint32_t submit_flags)
+{
+   if (submit->command_buffer_count <= 1 ||
+       !(submit_flags & HK_CMD_SUBMIT_HAS_UNORDERED_TS))
+      return false;
+   for (unsigned i = 1; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (cmd->sync.has_unordered_start_ts)
+         return true;
+   }
+   return false;
 }
 
 static VkResult
@@ -21707,51 +23455,64 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit, uint32_t submit_flags,
              bool *untouched)
 {
+   bool needs_split = hk_submit_needs_uts_split(submit, submit_flags);
    unsigned host_reset_prefix = 0;
+   struct hk_deferred_host_qreset deferred = {0};
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_PURE_TS_QRESET)) {
-      VkResult host_reset_res = hk_queue_try_host_reset_submit(
-         dev, queue, submit, &host_reset_prefix, untouched);
-      if (host_reset_prefix == submit->command_buffer_count &&
-          host_reset_prefix > 0)
+      /* Elide full pure-reset submissions transactionally ahead of segment
+       * submission. For mixed submissions without an unordered-ts split, let
+       * queue_submit_recordings_inner() strip resets transactionally right
+       * before the kernel ioctl. For a split submission whose leading prefix
+       * is a pure timestamp reset followed by a single post-prefix segment
+       * (e.g. [pure_reset_cb, unordered_start_ts_cb]), defer execution of the
+       * prefix resets into that single segment so tail preparation and async
+       * fence allocation still complete BEFORE any query slot is mutated. */
+      VkResult host_reset_res = hk_queue_try_host_reset_submit_ex(
+         dev, queue, submit, false, needs_split ? &deferred : NULL,
+         &host_reset_prefix, untouched);
+      if (host_reset_res != VK_SUCCESS ||
+          (host_reset_prefix == submit->command_buffer_count &&
+           host_reset_prefix > 0)) {
+         free(deferred.heap);
          return host_reset_res;
+      }
    }
 
    struct vk_queue_submit trimmed;
-   if (host_reset_prefix > 0) {
+   bool attached_deferred = false;
+   if (host_reset_prefix > 0 && deferred.count > 0) {
       trimmed = *submit;
       trimmed.command_buffers = submit->command_buffers + host_reset_prefix;
       trimmed.command_buffer_count =
          submit->command_buffer_count - host_reset_prefix;
-      submit = &trimmed;
-   }
-
-   if (submit->command_buffer_count <= 1) {
-      VkResult result = queue_submit_segment(dev, queue, submit, true,
-                                             submit_flags, untouched);
-      if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
-         *untouched = false;
-      return result;
-   }
-   bool needs_split = false;
-   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_UNORDERED_TS)) {
-      for (unsigned i = 1; i < submit->command_buffer_count; ++i) {
-         const struct hk_cmd_buffer *cmd =
-            (const struct hk_cmd_buffer *)submit->command_buffers[i];
-         if (cmd->sync.has_unordered_start_ts) {
-            needs_split = true;
-            break;
-         }
+      if (!hk_submit_needs_uts_split(&trimmed, submit_flags)) {
+         submit = &trimmed;
+         needs_split = false;
+         queue->deferred_host_qresets = deferred.resets;
+         queue->deferred_host_qreset_count = deferred.count;
+         queue->deferred_host_qreset_cbs = deferred.pure_reset_cbs;
+         queue->deferred_host_qreset_queries = deferred.total_queries;
+         attached_deferred = true;
+      } else {
+         free(deferred.heap);
+         deferred.heap = NULL;
       }
    }
-   if (!needs_split) {
+
+   if (submit->command_buffer_count <= 1 || !needs_split) {
       VkResult result = queue_submit_segment(dev, queue, submit, true,
                                              submit_flags, untouched);
-      if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
-         *untouched = false;
+      if (attached_deferred) {
+         queue->deferred_host_qresets = NULL;
+         queue->deferred_host_qreset_count = 0;
+         queue->deferred_host_qreset_cbs = 0;
+         queue->deferred_host_qreset_queries = 0;
+      }
+      free(deferred.heap);
       return result;
    }
 
-   *untouched = host_reset_prefix == 0;
+   *untouched = true;
    unsigned start = 0;
    while (start < submit->command_buffer_count) {
       unsigned end = start + 1;
@@ -21776,18 +23537,24 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       }
 
       bool seg_untouched = false;
+      /* Do not commit host-reset elision on a non-final split segment ahead of
+       * a fallible later segment. */
+      queue->disallow_host_qreset = (end < submit->command_buffer_count);
       VkResult result = queue_submit_segment(dev, queue, &seg, false,
                                              submit_flags, &seg_untouched);
+      queue->disallow_host_qreset = false;
       if (start > 0 || !seg_untouched)
          *untouched = false;
       if (result != VK_SUCCESS) {
          hk_gpu_waits_forget_signals(dev, submit->signal_count,
                                      submit->signals);
+         free(deferred.heap);
          return result;
       }
       start = end;
    }
 
+   free(deferred.heap);
    return VK_SUCCESS;
 }
 
@@ -22142,7 +23909,7 @@ hk_submit_aggregate_flags(const struct vk_queue_submit *submit,
 }
 
 static VkResult
-hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+hk_queue_submit_reserved(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
    struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
    struct hk_device *dev = hk_queue_device(queue);
@@ -22278,8 +24045,12 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct vk_queue_submit *effective_submit = submit;
    VkResult prep_res = hk_g17p_storage_submit_prepare(
       dev, queue, submit, &storage_prep_ctx, &effective_submit);
-   if (unlikely(prep_res != VK_SUCCESS))
+   if (unlikely(prep_res != VK_SUCCESS)) {
+      if (sparse_bound_done)
+         return vk_queue_set_lost(
+            &queue->vk, "Submit preparation failed after sparse bind commit");
       return prep_res;
+   }
 
    const bool storage_wrapped = (effective_submit != submit);
    struct hk_gen1_as_table_submit_ctx gen1_as_prep_ctx;
@@ -22288,6 +24059,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (unlikely(prep_res != VK_SUCCESS)) {
       hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, prep_res,
                                     queue->drm.timeline_value);
+      if (sparse_bound_done)
+         return vk_queue_set_lost(
+            &queue->vk, "Submit preparation failed after sparse bind commit");
       return prep_res;
    }
 
@@ -22384,9 +24158,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       prev_external_wait =
          hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
    }
+   const struct hk_qcopy_clock saved_submit_causal = queue->host_qcopy.causal;
+   const bool saved_submit_has_causal = queue->host_qcopy.has_causal;
    hk_desc_drain_flush_fence();
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   if (result != VK_SUCCESS && untouched) {
+      queue->host_qcopy.causal = saved_submit_causal;
+      queue->host_qcopy.has_causal = saved_submit_has_causal;
+   }
    queue->sparse_inputs_waited = false;
    queue->sparse_bound_done = false;
    queue->sparse_bound_sstt_updated = false;
@@ -22448,14 +24228,14 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                    prev_external_wait, point);
       }
    }
-   if (result != VK_SUCCESS && !untouched)
+   if (result != VK_SUCCESS && (!untouched || sparse_bound_done))
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS) {
       if (has_compute && queue->drm.timeline_value > prev_timeline)
          hk_compute_kick_note(dev, queue);
    }
 
-   if (dev->dev.debug & AGX_DBG_SYNC) {
+   if (result == VK_SUCCESS && (dev->dev.debug & AGX_DBG_SYNC)) {
       /* Wait for completion */
       int err = drmSyncobjTimelineWait(
          dev->dev.fd, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
@@ -22492,6 +24272,23 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       }
    }
 
+   return result;
+}
+
+static VkResult
+hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+{
+   struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+   struct hk_device *dev = hk_queue_device(queue);
+   /* Include clockless and deferred outputs. Reserve before even a sparse
+    * bind, and retain capacity across all split segments and retries. */
+   const uint32_t floors = hk_queue_qcopy_floor_count(dev, submit);
+   if (floors && !hk_gpu_waits_reserve_floors(
+                    dev, floors, submit->signal_count, submit->signals))
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   VkResult result = hk_queue_submit_reserved(vk_queue, submit);
+   if (floors)
+      hk_gpu_waits_unreserve_floors(dev, floors);
    return result;
 }
 
@@ -22980,6 +24777,8 @@ hk_queue_create(struct hk_device *dev,
       vk_free(&dev->vk.alloc, queue);
       return result;
    }
+
+   queue->vk.capture_submit_query_writes = hk_queue_capture_submit_query_writes;
 
    const bool is_video =
       !kick &&

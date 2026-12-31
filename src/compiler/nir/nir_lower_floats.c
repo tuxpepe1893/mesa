@@ -99,7 +99,7 @@ lower_float_instr_to_soft(nir_builder *b, nir_instr *instr,
       assert(func);
    }
 
-   return nir_lower_softfloat_func(b, alu, func, return_type);
+   return nir_lower_softfloat_func(b, alu, func, return_type, NULL);
 }
 
 static bool

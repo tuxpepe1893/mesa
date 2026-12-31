@@ -12,12 +12,15 @@
 #include "compiler/nir/nir_range_analysis.h"
 #include "util/hash_table.h"
 #include "util/set.h"
-#include "util/stack_array.h"
 #include "util/u_dynarray.h"
 
 static const struct glsl_type *
-remap_matrix_type(struct hash_table *mapping, const struct glsl_type *orig)
+remap_matrix_type(struct hash_table *mapping, const struct glsl_type *orig,
+                  bool *failed)
 {
+   if (*failed)
+      return orig;
+
    struct hash_entry *entry = _mesa_hash_table_search(mapping, orig);
 
    if (entry)
@@ -34,37 +37,50 @@ remap_matrix_type(struct hash_table *mapping, const struct glsl_type *orig)
    } else if (glsl_type_is_array(orig)) {
       const struct glsl_type *elem_type = glsl_get_array_element(orig);
       const struct glsl_type *new_elem_type =
-         remap_matrix_type(mapping, elem_type);
+         remap_matrix_type(mapping, elem_type, failed);
+      if (*failed)
+         return orig;
 
       if (elem_type != new_elem_type) {
          new_type = glsl_array_type(new_elem_type, glsl_get_length(orig),
                                     glsl_get_explicit_stride(orig));
+         if (!new_type) {
+            *failed = true;
+            return orig;
+         }
       }
    } else if (glsl_type_is_struct(orig)) {
       unsigned i;
       for (i = 0; i < orig->length; i++) {
          const struct glsl_type *field_type = glsl_get_struct_field(orig, i);
          const struct glsl_type *new_field_type =
-            remap_matrix_type(mapping, field_type);
+            remap_matrix_type(mapping, field_type, failed);
+         if (*failed)
+            return orig;
 
          if (field_type != new_field_type) {
             break;
          }
       }
 
-      
       if (i < orig->length) {
          struct glsl_struct_field *fields =
             malloc(sizeof(struct glsl_struct_field) * orig->length);
+         if (!fields) {
+            *failed = true;
+            return orig;
+         }
 
-         
          memcpy(fields, orig->fields.structure,
                 sizeof(struct glsl_struct_field) * i);
 
-         
          for (; i < orig->length; i++) {
             fields[i] = *glsl_get_struct_field_data(orig, i);
-            fields[i].type = remap_matrix_type(mapping, fields[i].type);
+            fields[i].type = remap_matrix_type(mapping, fields[i].type, failed);
+            if (*failed) {
+               free(fields);
+               return orig;
+            }
          }
 
          new_type =
@@ -72,10 +88,17 @@ remap_matrix_type(struct hash_table *mapping, const struct glsl_type *orig)
                              glsl_struct_type_is_packed(orig));
 
          free(fields);
+         if (!new_type) {
+            *failed = true;
+            return orig;
+         }
       }
    }
 
-   _mesa_hash_table_insert(mapping, orig, (void *)new_type);
+   if (!_mesa_hash_table_insert(mapping, orig, (void *)new_type)) {
+      *failed = true;
+      return orig;
+   }
    return new_type;
 }
 
@@ -891,8 +914,11 @@ collect_b_var_src(nir_src *src, void *data)
       return false;
    }
    if (!_mesa_hash_table_search(c->var_ids, var)) {
-      _mesa_hash_table_insert(c->var_ids, var,
-                              (void *)(uintptr_t)(++c->num_vars));
+      if (!_mesa_hash_table_insert(c->var_ids, var,
+                                   (void *)(uintptr_t)(++c->num_vars))) {
+         c->invalid = true;
+         return false;
+      }
    }
    return true;
 }
@@ -902,13 +928,13 @@ enum cmat_b_layout_state {
    CMAT_B_BK = 2,
 };
 
-static void
+static bool
 step_b_fwd_instr(nir_instr *instr, unsigned b_sizes,
                  struct hash_table *var_ids, struct hash_table *load_ids,
                  const bool *use_btk, uint8_t *cur, struct set *bk_uses)
 {
    if (instr->type != nir_instr_type_intrinsic)
-      return;
+      return true;
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    bool wd, ws;
@@ -955,8 +981,9 @@ step_b_fwd_instr(nir_instr *instr, unsigned b_sizes,
       int vs1 = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
       int vs2 = cmat_b_src_var_id(intr->src[2], var_ids, &ws);
       uint8_t lay = cur[vs1] | cur[vs2];
-      if (bk_uses && lay == (CMAT_B_BTK | CMAT_B_BK))
-         _mesa_set_add(bk_uses, intr);
+      if (bk_uses && lay == (CMAT_B_BTK | CMAT_B_BK) &&
+          !_mesa_set_add(bk_uses, intr))
+         return false;
       if (wd)
          cur[vd] = lay;
       else
@@ -976,8 +1003,8 @@ step_b_fwd_instr(nir_instr *instr, unsigned b_sizes,
          else
             cur[vd] |= lay;
       } else {
-         if (bk_uses)
-            _mesa_set_add(bk_uses, intr);
+         if (bk_uses && !_mesa_set_add(bk_uses, intr))
+            return false;
          cur[vd] |= CMAT_B_BK;
       }
       break;
@@ -997,21 +1024,23 @@ step_b_fwd_instr(nir_instr *instr, unsigned b_sizes,
       if (!bk_uses || !cmat_b_candidate(matrix_desc(intr->src[2]), b_sizes))
          break;
       int vs = cmat_b_src_var_id(intr->src[2], var_ids, &ws);
-      if (cur[vs] != CMAT_B_BTK)
-         _mesa_set_add(bk_uses, intr);
+      if (cur[vs] != CMAT_B_BTK && !_mesa_set_add(bk_uses, intr))
+         return false;
       break;
    }
    case nir_intrinsic_load_deref: {
       if (!bk_uses)
          break;
       nir_deref_instr *src_d = nir_src_as_deref(intr->src[0]);
-      if (type_has_b_candidate(src_d->type, b_sizes))
-         _mesa_set_add(bk_uses, intr);
+      if (type_has_b_candidate(src_d->type, b_sizes) &&
+          !_mesa_set_add(bk_uses, intr))
+         return false;
       break;
    }
    default:
       break;
    }
+   return true;
 }
 
 /*
@@ -1031,13 +1060,19 @@ step_b_fwd_instr(nir_instr *instr, unsigned b_sizes,
  *     column-major cmat_load that reaches such a use back to BK.
  *   - Repeats until no column-major load is demoted (guaranteed monotone).
  */
-static void
+static bool
 collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
                        struct set *bt_instrs)
 {
    void *memctx = ralloc_context(NULL);
+   if (!memctx)
+      return false;
    struct hash_table *var_ids = _mesa_pointer_hash_table_create(memctx);
    struct hash_table *load_ids = _mesa_pointer_hash_table_create(memctx);
+   if (!var_ids || !load_ids) {
+      ralloc_free(memctx);
+      return false;
+   }
    struct util_dynarray col_loads;
    util_dynarray_init(&col_loads, memctx);
 
@@ -1049,7 +1084,7 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
          nir_foreach_src(instr, collect_b_var_src, &vc);
          if (vc.invalid) {
             ralloc_free(memctx);
-            return;
+            return true;
          }
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -1058,11 +1093,20 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
              cmat_b_candidate(matrix_desc(intr->src[0]), b_sizes) &&
              nir_intrinsic_matrix_layout(intr) ==
                 GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) {
-            util_dynarray_append(&col_loads, intr);
-            _mesa_hash_table_insert(
-               load_ids, intr,
-               (void *)(uintptr_t)util_dynarray_num_elements(
-                  &col_loads, nir_intrinsic_instr *));
+            nir_intrinsic_instr **slot =
+               util_dynarray_grow(&col_loads, nir_intrinsic_instr *, 1);
+            if (!slot) {
+               ralloc_free(memctx);
+               return false;
+            }
+            *slot = intr;
+            if (!_mesa_hash_table_insert(
+                   load_ids, intr,
+                   (void *)(uintptr_t)util_dynarray_num_elements(
+                      &col_loads, nir_intrinsic_instr *))) {
+               ralloc_free(memctx);
+               return false;
+            }
          }
       }
    }
@@ -1072,29 +1116,42 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
       util_dynarray_num_elements(&col_loads, nir_intrinsic_instr *);
    if (!num_vars || !num_loads) {
       ralloc_free(memctx);
-      return;
+      return true;
    }
 
    nir_index_blocks(impl);
    const unsigned num_blocks = impl->num_blocks;
+   if (!num_blocks) {
+      ralloc_free(memctx);
+      return true;
+   }
+   if (num_vars && num_blocks > UINT_MAX / num_vars) {
+      ralloc_free(memctx);
+      return false;
+   }
+   const unsigned cells = num_blocks * num_vars;
    nir_intrinsic_instr **loads = util_dynarray_begin(&col_loads);
    bool *use_btk = rzalloc_array(memctx, bool, num_loads);
-   for (unsigned i = 0; i < num_loads; ++i)
-      use_btk[i] = true;
-
-   uint8_t *fwd_in = rzalloc_array(memctx, uint8_t, num_blocks * num_vars);
-   uint8_t *fwd_out = rzalloc_array(memctx, uint8_t, num_blocks * num_vars);
+   uint8_t *fwd_in = rzalloc_array(memctx, uint8_t, cells);
+   uint8_t *fwd_out = rzalloc_array(memctx, uint8_t, cells);
    uint8_t *cur = rzalloc_array(memctx, uint8_t, num_vars);
-   bool *need_in = rzalloc_array(memctx, bool, num_blocks * num_vars);
-   bool *need_out = rzalloc_array(memctx, bool, num_blocks * num_vars);
+   bool *need_in = rzalloc_array(memctx, bool, cells);
+   bool *need_out = rzalloc_array(memctx, bool, cells);
    bool *ncur = rzalloc_array(memctx, bool, num_vars);
    struct set *bk_uses = _mesa_pointer_set_create(memctx);
+   if (!use_btk || !fwd_in || !fwd_out || !cur || !need_in || !need_out ||
+       !ncur || !bk_uses) {
+      ralloc_free(memctx);
+      return false;
+   }
+   for (unsigned i = 0; i < num_loads; ++i)
+      use_btk[i] = true;
 
    bool demoted;
    do {
       demoted = false;
-      memset(fwd_in, 0, num_blocks * num_vars * sizeof(uint8_t));
-      memset(fwd_out, 0, num_blocks * num_vars * sizeof(uint8_t));
+      memset(fwd_in, 0, (size_t)cells * sizeof(uint8_t));
+      memset(fwd_out, 0, (size_t)cells * sizeof(uint8_t));
 
       bool changed = true;
       while (changed) {
@@ -1103,18 +1160,18 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
             memset(cur, 0, num_vars * sizeof(uint8_t));
             util_dynarray_foreach(&block->predecessors, nir_block *, pred_ptr) {
                const nir_block *pred = *pred_ptr;
-               const uint8_t *pout = &fwd_out[pred->index * num_vars];
+               const uint8_t *pout = &fwd_out[(size_t)pred->index * num_vars];
                for (unsigned v = 0; v < num_vars; ++v)
                   cur[v] |= pout[v];
             }
-            memcpy(&fwd_in[block->index * num_vars], cur,
+            memcpy(&fwd_in[(size_t)block->index * num_vars], cur,
                    num_vars * sizeof(uint8_t));
 
             nir_foreach_instr(instr, block)
                step_b_fwd_instr(instr, b_sizes, var_ids, load_ids, use_btk, cur,
                                 NULL);
 
-            uint8_t *bout = &fwd_out[block->index * num_vars];
+            uint8_t *bout = &fwd_out[(size_t)block->index * num_vars];
             if (memcmp(bout, cur, num_vars * sizeof(uint8_t)) != 0) {
                memcpy(bout, cur, num_vars * sizeof(uint8_t));
                changed = true;
@@ -1125,16 +1182,20 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
       /* Identify every use whose converged forward state cannot take BTK. */
       _mesa_set_clear(bk_uses, NULL);
       nir_foreach_block(block, impl) {
-         memcpy(cur, &fwd_in[block->index * num_vars],
+         memcpy(cur, &fwd_in[(size_t)block->index * num_vars],
                 num_vars * sizeof(uint8_t));
-         nir_foreach_instr(instr, block)
-            step_b_fwd_instr(instr, b_sizes, var_ids, load_ids, use_btk, cur,
-                             bk_uses);
+         nir_foreach_instr(instr, block) {
+            if (!step_b_fwd_instr(instr, b_sizes, var_ids, load_ids, use_btk,
+                                  cur, bk_uses)) {
+               ralloc_free(memctx);
+               return false;
+            }
+         }
       }
 
       /* Propagate BK demand backwards and demote any reaching BTK load. */
-      memset(need_in, 0, num_blocks * num_vars * sizeof(bool));
-      memset(need_out, 0, num_blocks * num_vars * sizeof(bool));
+      memset(need_in, 0, (size_t)cells * sizeof(bool));
+      memset(need_out, 0, (size_t)cells * sizeof(bool));
 
       changed = true;
       while (changed) {
@@ -1145,11 +1206,11 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
                nir_block *succ = block->successors[s];
                if (!succ || succ == impl->end_block)
                   continue;
-               const bool *sin = &need_in[succ->index * num_vars];
+               const bool *sin = &need_in[(size_t)succ->index * num_vars];
                for (unsigned v = 0; v < num_vars; ++v)
                   ncur[v] |= sin[v];
             }
-            memcpy(&need_out[block->index * num_vars], ncur,
+            memcpy(&need_out[(size_t)block->index * num_vars], ncur,
                    num_vars * sizeof(bool));
 
             nir_foreach_instr_reverse(instr, block) {
@@ -1251,7 +1312,7 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
                }
             }
 
-            bool *bin = &need_in[block->index * num_vars];
+            bool *bin = &need_in[(size_t)block->index * num_vars];
             if (memcmp(bin, ncur, num_vars * sizeof(bool)) != 0) {
                memcpy(bin, ncur, num_vars * sizeof(bool));
                changed = true;
@@ -1261,8 +1322,10 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
    } while (demoted);
 
    for (unsigned i = 0; i < num_loads; ++i) {
-      if (use_btk[i])
-         _mesa_set_add(bt_instrs, loads[i]);
+      if (use_btk[i] && !_mesa_set_add(bt_instrs, loads[i])) {
+         ralloc_free(memctx);
+         return false;
+      }
    }
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -1271,20 +1334,34 @@ collect_bt_instrs_impl(nir_function_impl *impl, unsigned b_sizes,
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic == nir_intrinsic_cmat_muladd &&
              cmat_b_candidate(matrix_desc(intr->src[2]), b_sizes) &&
-             !_mesa_set_search(bk_uses, intr))
-            _mesa_set_add(bt_instrs, intr);
+             !_mesa_set_search(bk_uses, intr) &&
+             !_mesa_set_add(bt_instrs, intr)) {
+            ralloc_free(memctx);
+            return false;
+         }
       }
    }
 
    ralloc_free(memctx);
+   return true;
 }
 
 static struct set *
 collect_bt_instrs(nir_shader *nir, unsigned b_sizes)
 {
    struct set *bt_instrs = _mesa_pointer_set_create(NULL);
-   nir_foreach_function_impl(impl, nir)
-      collect_bt_instrs_impl(impl, b_sizes, bt_instrs);
+   if (!bt_instrs)
+      return NULL;
+   nir_foreach_function_impl(impl, nir) {
+      if (!collect_bt_instrs_impl(impl, b_sizes, bt_instrs)) {
+         _mesa_set_destroy(bt_instrs, NULL);
+         return NULL;
+      }
+   }
+   if (bt_instrs->entries == 0) {
+      _mesa_set_destroy(bt_instrs, NULL);
+      return NULL;
+   }
    return bt_instrs;
 }
 
@@ -1351,8 +1428,11 @@ collect_m_var_src(nir_src *src, void *data)
       return false;
    }
    if (!_mesa_hash_table_search(c->var_ids, var)) {
-      _mesa_hash_table_insert(c->var_ids, var,
-                              (void *)(uintptr_t)(++c->num_vars));
+      if (!_mesa_hash_table_insert(c->var_ids, var,
+                                   (void *)(uintptr_t)(++c->num_vars))) {
+         c->invalid = true;
+         return false;
+      }
    }
    return true;
 }
@@ -1402,7 +1482,7 @@ mark_m_src_std_bwd(nir_src *src, void *data)
    return true;
 }
 
-static void
+static bool
 step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
                  struct hash_table *load_ids, const bool *use_m_load,
                  struct hash_table *muladd_ids, const bool *use_m_muladd,
@@ -1410,7 +1490,7 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
                  struct set *m_stores)
 {
    if (instr->type != nir_instr_type_intrinsic)
-      return;
+      return true;
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    bool wd, ws;
@@ -1438,10 +1518,11 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
          cmat_cd_m_candidate(desc) &&
          nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
       if (!allow_m || cur[vs] == (CMAT_M_RELABEL | CMAT_M_STD)) {
-         if (std_uses)
-            _mesa_set_add(std_uses, intr);
+         if (std_uses && !_mesa_set_add(std_uses, intr))
+            return false;
       } else if (m_stores && cur[vs] == CMAT_M_RELABEL) {
-         _mesa_set_add(m_stores, intr);
+         if (!_mesa_set_add(m_stores, intr))
+            return false;
       }
       break;
    }
@@ -1474,8 +1555,9 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
       int vs1 = cmat_b_src_var_id(intr->src[1], var_ids, &ws);
       int vs2 = cmat_b_src_var_id(intr->src[2], var_ids, &ws);
       uint8_t lay = cur[vs1] | cur[vs2];
-      if (std_uses && lay == (CMAT_M_RELABEL | CMAT_M_STD))
-         _mesa_set_add(std_uses, intr);
+      if (std_uses && lay == (CMAT_M_RELABEL | CMAT_M_STD) &&
+          !_mesa_set_add(std_uses, intr))
+         return false;
       if (wd)
          cur[vd] = lay;
       else
@@ -1495,8 +1577,8 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
          else
             cur[vd] |= lay;
       } else {
-         if (std_uses)
-            _mesa_set_add(std_uses, intr);
+         if (std_uses && !_mesa_set_add(std_uses, intr))
+            return false;
          cur[vd] |= CMAT_M_STD;
       }
       break;
@@ -1516,10 +1598,11 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
                          !(cur[vC] & CMAT_M_STD);
       uint8_t lay = can_m ? CMAT_M_RELABEL : CMAT_M_STD;
       if (can_m) {
-         if (m_muladds)
-            _mesa_set_add(m_muladds, intr);
+         if (m_muladds && !_mesa_set_add(m_muladds, intr))
+            return false;
       } else if (std_uses) {
-         _mesa_set_add(std_uses, intr);
+         if (!_mesa_set_add(std_uses, intr))
+            return false;
       }
       if (vD >= 0) {
          if (wd)
@@ -1545,8 +1628,9 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
    case nir_intrinsic_load_deref:
    case nir_intrinsic_cmat_extract: {
       nir_deref_instr *src_d = nir_src_as_deref(intr->src[0]);
-      if (type_has_m_candidate(src_d->type) && std_uses)
-         _mesa_set_add(std_uses, intr);
+      if (type_has_m_candidate(src_d->type) && std_uses &&
+          !_mesa_set_add(std_uses, intr))
+         return false;
       break;
    }
    case nir_intrinsic_cmat_insert: {
@@ -1558,8 +1642,8 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
          cur[vd] = CMAT_M_STD;
       else
          cur[vd] |= CMAT_M_STD;
-      if (std_uses)
-         _mesa_set_add(std_uses, intr);
+      if (std_uses && !_mesa_set_add(std_uses, intr))
+         return false;
       break;
    }
    case nir_intrinsic_cmat_convert:
@@ -1574,18 +1658,20 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
          else
             cur[vd] |= CMAT_M_STD;
       }
-      if (type_has_m_candidate(src_d->type) && std_uses)
-         _mesa_set_add(std_uses, intr);
+      if (type_has_m_candidate(src_d->type) && std_uses &&
+          !_mesa_set_add(std_uses, intr))
+         return false;
       break;
    }
    default: {
       struct m_mark_std m = {.var_ids = var_ids, .cur = cur};
       nir_foreach_src(instr, mark_m_src_std_fwd, &m);
-      if (m.touched && std_uses)
-         _mesa_set_add(std_uses, intr);
+      if (m.touched && std_uses && !_mesa_set_add(std_uses, intr))
+         return false;
       break;
    }
    }
+   return true;
 }
 
 /*
@@ -1607,13 +1693,19 @@ step_m_fwd_instr(nir_instr *instr, struct hash_table *var_ids,
  *     A variable such as KMat between K*Q^T and P*V in flash_attn_cm1) keep
  *     transpose_a + M-relabelling.
  */
-static void
+static bool
 collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
 {
    void *memctx = ralloc_context(NULL);
+   if (!memctx)
+      return false;
    struct hash_table *var_ids = _mesa_pointer_hash_table_create(memctx);
    struct hash_table *load_ids = _mesa_pointer_hash_table_create(memctx);
    struct hash_table *muladd_ids = _mesa_pointer_hash_table_create(memctx);
+   if (!var_ids || !load_ids || !muladd_ids) {
+      ralloc_free(memctx);
+      return false;
+   }
    struct util_dynarray cand_loads;
    struct util_dynarray cand_muladds;
    util_dynarray_init(&cand_loads, memctx);
@@ -1630,7 +1722,7 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
          if (vc.invalid ||
              (vc.touched && instr->type != nir_instr_type_intrinsic)) {
             ralloc_free(memctx);
-            return;
+            return true;
          }
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -1645,21 +1737,39 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
                cmat_cd_m_candidate(d) && lay == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
             if (is_col_a || is_row_cd) {
                has_col_a_load |= is_col_a;
-               util_dynarray_append(&cand_loads, intr);
-               _mesa_hash_table_insert(
-                  load_ids, intr,
-                  (void *)(uintptr_t)util_dynarray_num_elements(
-                     &cand_loads, nir_intrinsic_instr *));
+               nir_intrinsic_instr **slot =
+                  util_dynarray_grow(&cand_loads, nir_intrinsic_instr *, 1);
+               if (!slot) {
+                  ralloc_free(memctx);
+                  return false;
+               }
+               *slot = intr;
+               if (!_mesa_hash_table_insert(
+                      load_ids, intr,
+                      (void *)(uintptr_t)util_dynarray_num_elements(
+                         &cand_loads, nir_intrinsic_instr *))) {
+                  ralloc_free(memctx);
+                  return false;
+               }
             }
          } else if (intr->intrinsic == nir_intrinsic_cmat_muladd &&
                     cmat_a_ta_candidate(matrix_desc(intr->src[1])) &&
                     cmat_cd_m_candidate(matrix_desc(intr->src[0])) &&
                     cmat_cd_m_candidate(matrix_desc(intr->src[3]))) {
-            util_dynarray_append(&cand_muladds, intr);
-            _mesa_hash_table_insert(
-               muladd_ids, intr,
-               (void *)(uintptr_t)util_dynarray_num_elements(
-                  &cand_muladds, nir_intrinsic_instr *));
+            nir_intrinsic_instr **slot =
+               util_dynarray_grow(&cand_muladds, nir_intrinsic_instr *, 1);
+            if (!slot) {
+               ralloc_free(memctx);
+               return false;
+            }
+            *slot = intr;
+            if (!_mesa_hash_table_insert(
+                   muladd_ids, intr,
+                   (void *)(uintptr_t)util_dynarray_num_elements(
+                      &cand_muladds, nir_intrinsic_instr *))) {
+               ralloc_free(memctx);
+               return false;
+            }
          }
       }
    }
@@ -1671,32 +1781,45 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
       util_dynarray_num_elements(&cand_muladds, nir_intrinsic_instr *);
    if (!num_vars || !has_col_a_load || !num_muladds) {
       ralloc_free(memctx);
-      return;
+      return true;
    }
 
    nir_index_blocks(impl);
    const unsigned num_blocks = impl->num_blocks;
+   if (!num_blocks) {
+      ralloc_free(memctx);
+      return true;
+   }
+   if (num_vars && num_blocks > UINT_MAX / num_vars) {
+      ralloc_free(memctx);
+      return false;
+   }
+   const unsigned cells = num_blocks * num_vars;
    nir_intrinsic_instr **loads = util_dynarray_begin(&cand_loads);
    bool *use_m_load = rzalloc_array(memctx, bool, num_loads);
    bool *use_m_muladd = rzalloc_array(memctx, bool, num_muladds);
+   uint8_t *fwd_in = rzalloc_array(memctx, uint8_t, cells);
+   uint8_t *fwd_out = rzalloc_array(memctx, uint8_t, cells);
+   uint8_t *cur = rzalloc_array(memctx, uint8_t, num_vars);
+   bool *need_in = rzalloc_array(memctx, bool, cells);
+   bool *need_out = rzalloc_array(memctx, bool, cells);
+   bool *ncur = rzalloc_array(memctx, bool, num_vars);
+   struct set *std_uses = _mesa_pointer_set_create(memctx);
+   if (!use_m_load || !use_m_muladd || !fwd_in || !fwd_out || !cur ||
+       !need_in || !need_out || !ncur || !std_uses) {
+      ralloc_free(memctx);
+      return false;
+   }
    for (unsigned i = 0; i < num_loads; ++i)
       use_m_load[i] = true;
    for (unsigned i = 0; i < num_muladds; ++i)
       use_m_muladd[i] = true;
 
-   uint8_t *fwd_in = rzalloc_array(memctx, uint8_t, num_blocks * num_vars);
-   uint8_t *fwd_out = rzalloc_array(memctx, uint8_t, num_blocks * num_vars);
-   uint8_t *cur = rzalloc_array(memctx, uint8_t, num_vars);
-   bool *need_in = rzalloc_array(memctx, bool, num_blocks * num_vars);
-   bool *need_out = rzalloc_array(memctx, bool, num_blocks * num_vars);
-   bool *ncur = rzalloc_array(memctx, bool, num_vars);
-   struct set *std_uses = _mesa_pointer_set_create(memctx);
-
    bool demoted;
    do {
       demoted = false;
-      memset(fwd_in, 0, num_blocks * num_vars * sizeof(uint8_t));
-      memset(fwd_out, 0, num_blocks * num_vars * sizeof(uint8_t));
+      memset(fwd_in, 0, (size_t)cells * sizeof(uint8_t));
+      memset(fwd_out, 0, (size_t)cells * sizeof(uint8_t));
 
       bool changed = true;
       while (changed) {
@@ -1705,11 +1828,11 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
             memset(cur, 0, num_vars * sizeof(uint8_t));
             util_dynarray_foreach(&block->predecessors, nir_block *, pred_ptr) {
                const nir_block *pred = *pred_ptr;
-               const uint8_t *pout = &fwd_out[pred->index * num_vars];
+               const uint8_t *pout = &fwd_out[(size_t)pred->index * num_vars];
                for (unsigned v = 0; v < num_vars; ++v)
                   cur[v] |= pout[v];
             }
-            memcpy(&fwd_in[block->index * num_vars], cur,
+            memcpy(&fwd_in[(size_t)block->index * num_vars], cur,
                    num_vars * sizeof(uint8_t));
 
             nir_foreach_instr(instr, block) {
@@ -1718,7 +1841,7 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
                                 NULL);
             }
 
-            uint8_t *bout = &fwd_out[block->index * num_vars];
+            uint8_t *bout = &fwd_out[(size_t)block->index * num_vars];
             if (memcmp(bout, cur, num_vars * sizeof(uint8_t)) != 0) {
                memcpy(bout, cur, num_vars * sizeof(uint8_t));
                changed = true;
@@ -1728,16 +1851,20 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
 
       _mesa_set_clear(std_uses, NULL);
       nir_foreach_block(block, impl) {
-         memcpy(cur, &fwd_in[block->index * num_vars],
+         memcpy(cur, &fwd_in[(size_t)block->index * num_vars],
                 num_vars * sizeof(uint8_t));
          nir_foreach_instr(instr, block) {
-            step_m_fwd_instr(instr, var_ids, load_ids, use_m_load, muladd_ids,
-                             use_m_muladd, cur, std_uses, NULL, NULL);
+            if (!step_m_fwd_instr(instr, var_ids, load_ids, use_m_load,
+                                  muladd_ids, use_m_muladd, cur, std_uses, NULL,
+                                  NULL)) {
+               ralloc_free(memctx);
+               return false;
+            }
          }
       }
 
-      memset(need_in, 0, num_blocks * num_vars * sizeof(bool));
-      memset(need_out, 0, num_blocks * num_vars * sizeof(bool));
+      memset(need_in, 0, (size_t)cells * sizeof(bool));
+      memset(need_out, 0, (size_t)cells * sizeof(bool));
       changed = true;
       while (changed) {
          changed = false;
@@ -1747,11 +1874,11 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
                const nir_block *succ = block->successors[s];
                if (!succ || succ == impl->end_block)
                   continue;
-               const bool *sin = &need_in[succ->index * num_vars];
+               const bool *sin = &need_in[(size_t)succ->index * num_vars];
                for (unsigned v = 0; v < num_vars; ++v)
                   ncur[v] |= sin[v];
             }
-            memcpy(&need_out[block->index * num_vars], ncur,
+            memcpy(&need_out[(size_t)block->index * num_vars], ncur,
                    num_vars * sizeof(bool));
 
             nir_foreach_instr_reverse(instr, block) {
@@ -1916,7 +2043,7 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
                }
             }
 
-            bool *bin = &need_in[block->index * num_vars];
+            bool *bin = &need_in[(size_t)block->index * num_vars];
             if (memcmp(bin, ncur, num_vars * sizeof(bool)) != 0) {
                memcpy(bin, ncur, num_vars * sizeof(bool));
                changed = true;
@@ -1927,34 +2054,59 @@ collect_m_relabel_instrs_impl(nir_function_impl *impl, struct set *m_instrs)
 
    struct set *m_muladds = _mesa_pointer_set_create(memctx);
    struct set *m_stores = _mesa_pointer_set_create(memctx);
+   if (!m_muladds || !m_stores) {
+      ralloc_free(memctx);
+      return false;
+   }
    nir_foreach_block(block, impl) {
-      memcpy(cur, &fwd_in[block->index * num_vars], num_vars * sizeof(uint8_t));
+      memcpy(cur, &fwd_in[(size_t)block->index * num_vars],
+             num_vars * sizeof(uint8_t));
       nir_foreach_instr(instr, block) {
-         step_m_fwd_instr(instr, var_ids, load_ids, use_m_load, muladd_ids,
-                          use_m_muladd, cur, NULL, m_muladds, m_stores);
+         if (!step_m_fwd_instr(instr, var_ids, load_ids, use_m_load, muladd_ids,
+                               use_m_muladd, cur, NULL, m_muladds, m_stores)) {
+            ralloc_free(memctx);
+            return false;
+         }
       }
    }
 
    if (m_muladds->entries > 0) {
       for (unsigned i = 0; i < num_loads; ++i) {
-         if (use_m_load[i])
-            _mesa_set_add(m_instrs, loads[i]);
+         if (use_m_load[i] && !_mesa_set_add(m_instrs, loads[i])) {
+            ralloc_free(memctx);
+            return false;
+         }
       }
-      set_foreach(m_muladds, entry)
-         _mesa_set_add(m_instrs, entry->key);
-      set_foreach(m_stores, entry)
-         _mesa_set_add(m_instrs, entry->key);
+      set_foreach(m_muladds, entry) {
+         if (!_mesa_set_add(m_instrs, entry->key)) {
+            ralloc_free(memctx);
+            return false;
+         }
+      }
+      set_foreach(m_stores, entry) {
+         if (!_mesa_set_add(m_instrs, entry->key)) {
+            ralloc_free(memctx);
+            return false;
+         }
+      }
    }
 
    ralloc_free(memctx);
+   return true;
 }
 
 static struct set *
 collect_m_relabel_instrs(nir_shader *nir)
 {
    struct set *m_instrs = _mesa_pointer_set_create(NULL);
-   nir_foreach_function_impl(impl, nir)
-      collect_m_relabel_instrs_impl(impl, m_instrs);
+   if (!m_instrs)
+      return NULL;
+   nir_foreach_function_impl(impl, nir) {
+      if (!collect_m_relabel_instrs_impl(impl, m_instrs)) {
+         _mesa_set_destroy(m_instrs, NULL);
+         return NULL;
+      }
+   }
    if (m_instrs->entries == 0) {
       _mesa_set_destroy(m_instrs, NULL);
       return NULL;
@@ -2006,13 +2158,15 @@ tiled_muladd(nir_builder *b, nir_def *a, nir_def *bb, nir_def *c,
 static bool
 lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                    bool native_f16_accum8, bool widen_bf16_inputs,
-                   bool robust_ssbo)
+                   bool robust_ssbo, bool *remap_failed)
 {
    if (instr->type == nir_instr_type_deref) {
       nir_deref_instr *deref = nir_instr_as_deref(instr);
-      const glsl_type *type = remap_matrix_type(types, deref->type);
-      bool changed = type != deref->type;
-      deref->type = type;
+      const glsl_type *type =
+         remap_matrix_type(types, deref->type, remap_failed);
+      bool changed = !*remap_failed && type != deref->type;
+      if (!*remap_failed)
+         deref->type = type;
       return changed;
    }
    if (instr->type != nir_instr_type_intrinsic)
@@ -2376,13 +2530,51 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
    return true;
 }
 
+/* Only count instructions rewritten by lower_matrix_instr(). In particular,
+ * independent I/O intrinsics in a large compute shader need no matrix storage.
+ * Scalarized loads and stores may calculate an address for all eight elements
+ * of a lane. The robust path also computes the byte offsets in 64 bits. */
+static unsigned
+matrix_lowering_reserve(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_cmat_load:
+   case nir_intrinsic_cmat_store: {
+      unsigned mat = intr->intrinsic == nir_intrinsic_cmat_store;
+      struct glsl_cmat_description d = matrix_desc(intr->src[mat]);
+      return 16 + lane_elements(d) * 96;
+   }
+   case nir_intrinsic_cmat_convert:
+   case nir_intrinsic_cmat_transpose:
+      return 384;
+   case nir_intrinsic_cmat_muladd:
+      return 128;
+   case nir_intrinsic_cmat_unary_op:
+   case nir_intrinsic_cmat_binary_op:
+   case nir_intrinsic_cmat_scalar_op:
+   case nir_intrinsic_cmat_insert:
+   case nir_intrinsic_cmat_extract:
+      return 64;
+   case nir_intrinsic_cmat_construct:
+   case nir_intrinsic_cmat_length:
+   case nir_intrinsic_cmat_copy:
+   case nir_intrinsic_cmat_bitcast:
+      return 8;
+   default:
+      return 0;
+   }
+}
+
 /* gemm16: whether the hardware has the 16x16 GEMM; without it a 16x16 matrix
  * is four 8x8 tiles (tiled16).
  */
 bool
-agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
-                   bool widen_bf16_inputs, bool gemm16, bool robust_ssbo)
+agx_nir_lower_cmat_checked(nir_shader *nir, bool native_f16_accum8,
+                           bool widen_bf16_inputs, bool gemm16,
+                           bool robust_ssbo, bool *oom)
 {
+   if (oom)
+      *oom = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
    tiled16 = !gemm16;
@@ -2400,16 +2592,78 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    if (gemm16)
       cmatk.m_instrs = collect_m_relabel_instrs(nir);
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
+   bool remap_failed = (types == NULL);
+   if (!remap_failed) {
+      nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp) {
+         remap_matrix_type(types, var->type, &remap_failed);
+         if (remap_failed)
+            break;
+      }
+   }
+   uint64_t est_instrs = 0;
+   if (!remap_failed) {
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_function_temp_variable(var, impl) {
+            remap_matrix_type(types, var->type, &remap_failed);
+            if (remap_failed)
+               break;
+         }
+         if (remap_failed)
+            break;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_deref) {
+                  remap_matrix_type(types, nir_instr_as_deref(instr)->type,
+                                    &remap_failed);
+                  if (remap_failed)
+                     break;
+               } else if (instr->type == nir_instr_type_intrinsic) {
+                  est_instrs +=
+                     matrix_lowering_reserve(nir_instr_as_intrinsic(instr));
+               }
+            }
+            if (remap_failed)
+               break;
+         }
+         if (remap_failed)
+            break;
+      }
+   }
+   if (!remap_failed && est_instrs > 0 &&
+       (est_instrs > UINT32_MAX ||
+        !nir_shader_reserve_gc_instrs(nir, (unsigned)est_instrs))) {
+      remap_failed = true;
+   }
+   if (remap_failed) {
+      cmatk.sizes = 0;
+      if (cmatk.bt_instrs) {
+         _mesa_set_destroy(cmatk.bt_instrs, NULL);
+         cmatk.bt_instrs = NULL;
+      }
+      if (cmatk.m_instrs) {
+         _mesa_set_destroy(cmatk.m_instrs, NULL);
+         cmatk.m_instrs = NULL;
+      }
+      tiled16 = false;
+      if (types)
+         _mesa_hash_table_destroy(types, NULL);
+      nir_foreach_function_impl(impl, nir)
+         nir_no_progress(impl);
+      if (oom)
+         *oom = true;
+      return false;
+   }
+
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp)
-      var->type = remap_matrix_type(types, var->type);
+      var->type = remap_matrix_type(types, var->type, &remap_failed);
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_function_temp_variable(var, impl)
-         var->type = remap_matrix_type(types, var->type);
+         var->type = remap_matrix_type(types, var->type, &remap_failed);
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block_reverse_safe(block, impl) {
          nir_foreach_instr_reverse_safe(instr, block)
             lower_matrix_instr(&b, instr, types, native_f16_accum8,
-                               widen_bf16_inputs, robust_ssbo);
+                               widen_bf16_inputs, robust_ssbo, &remap_failed);
       }
       nir_progress(true, impl, nir_metadata_control_flow);
    }
@@ -2424,7 +2678,22 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    }
    tiled16 = false;
    _mesa_hash_table_destroy(types, NULL);
-   return true;
+   if (remap_failed && oom)
+      *oom = true;
+   return !remap_failed;
+}
+
+bool
+agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
+                   bool widen_bf16_inputs, bool gemm16, bool robust_ssbo)
+{
+   bool oom = false;
+   bool progress = agx_nir_lower_cmat_checked(nir, native_f16_accum8,
+                                              widen_bf16_inputs, gemm16,
+                                              robust_ssbo, &oom);
+   if (unlikely(oom))
+      abort();
+   return progress;
 }
 
 /* Replaces the length of every matrix agx_nir_lower_cmat() will take with the
@@ -2466,16 +2735,78 @@ agx_nir_fold_cmat_length(nir_shader *nir)
    return progress;
 }
 
+struct cmat_call_pool {
+   nir_variable **vars;
+   nir_call_instr **calls;
+   unsigned count;
+   unsigned used;
+};
+
+static void
+cmat_call_pool_fini(nir_shader *nir, struct cmat_call_pool *pool)
+{
+   if (pool->vars) {
+      for (unsigned i = pool->used; i < pool->count; ++i)
+         nir_variable_destroy_detached(nir, pool->vars[i]);
+      ralloc_free(pool->vars);
+   }
+   if (pool->calls) {
+      for (unsigned i = pool->used; i < pool->count; ++i) {
+         if (pool->calls[i])
+            nir_instr_destroy_detached(&pool->calls[i]->instr);
+      }
+      ralloc_free(pool->calls);
+   }
+   pool->vars = NULL;
+   pool->calls = NULL;
+   pool->count = 0;
+   pool->used = 0;
+}
+
+static bool
+cmat_call_pool_init(nir_shader *nir, nir_function *callee,
+                    const struct glsl_type *type, unsigned count,
+                    unsigned est_instrs, struct cmat_call_pool *pool)
+{
+   memset(pool, 0, sizeof(*pool));
+   if (count > 0) {
+      pool->vars = rzalloc_array(NULL, nir_variable *, count);
+      pool->calls = rzalloc_array(NULL, nir_call_instr *, count);
+      if (!pool->vars || !pool->calls) {
+         cmat_call_pool_fini(nir, pool);
+         return false;
+      }
+      pool->count = count;
+      for (unsigned i = 0; i < count; ++i) {
+         pool->vars[i] =
+            nir_local_variable_create_detached(nir, type, "cmat_call_ret");
+         pool->calls[i] = nir_call_instr_create(nir, callee);
+         if (!pool->vars[i] || !pool->calls[i]) {
+            cmat_call_pool_fini(nir, pool);
+            return false;
+         }
+      }
+   }
+   if (est_instrs > 0 && !nir_shader_reserve_gc_instrs(nir, est_instrs)) {
+      cmat_call_pool_fini(nir, pool);
+      return false;
+   }
+   return true;
+}
+
 /* Calls `callee`, whose first parameter is where it returns a value of type
- * `type`, with the rest of `args`.
+ * `type`, with the rest of `args`, consuming pre-created detached IR objects.
  */
 static nir_def *
 call_returning(nir_builder *b, nir_function *callee, const struct glsl_type *type,
-               nir_def **args, unsigned count)
+               nir_def **args, unsigned count, struct cmat_call_pool *pool)
 {
-   nir_variable *ret = nir_local_variable_create(b->impl, type, "cmat_call_ret");
+   assert(pool && pool->used < pool->count);
+   nir_variable *ret = pool->vars[pool->used];
+   nir_call_instr *call = pool->calls[pool->used++];
+   assert(ret->type == type && call->callee == callee);
+   nir_function_impl_add_variable(b->impl, ret);
    nir_deref_instr *deref = nir_build_deref_var(b, ret);
-   nir_call_instr *call = nir_call_instr_create(b->shader, callee);
    call->params[0] = nir_src_for_ssa(&deref->def);
    for (unsigned i = 0; i < count; ++i)
       call->params[i + 1] = nir_src_for_ssa(args[i]);
@@ -2495,7 +2826,7 @@ build_matrix(nir_builder *b, nir_deref_instr *dst, nir_def **values, unsigned co
 /* coopMatPerElementNV: the function of each element, its row, its column and
  * the same element of any matrix among the extra arguments.
  */
-static void
+static bool
 lower_per_element(nir_builder *b, nir_cmat_call_instr *call)
 {
    nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
@@ -2504,9 +2835,26 @@ lower_per_element(nir_builder *b, nir_cmat_call_instr *call)
    const struct cmat_layout *l = matrix_layout(desc);
    unsigned count = 1 << l->element_bits;
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
+   unsigned nargs = call->num_params - 1;
+   nir_def *stack_args[8];
+   nir_def **args =
+      nargs <= ARRAY_SIZE(stack_args)
+         ? stack_args
+         : malloc(sizeof(*args) * nargs);
+   if (!args)
+      return false;
+
+   struct cmat_call_pool pool;
+   if (!cmat_call_pool_init(b->shader, call->callee,
+                            glsl_scalar_type(desc.element_type), count,
+                            count * (call->num_params + 16) + 24, &pool)) {
+      if (args != stack_args)
+         free(args);
+      return false;
+   }
+
    nir_def *lane = nir_load_subgroup_invocation(b);
    nir_def *values[8];
-   STACK_ARRAY(nir_def *, args, call->num_params - 1);
 
    for (unsigned e = 0; e < count; ++e) {
       args[0] = nir_iadd(b, layout_coord(b, l, lane, e, false), call->params[1].ssa);
@@ -2523,10 +2871,13 @@ lower_per_element(nir_builder *b, nir_cmat_call_instr *call)
          }
       }
       values[e] = call_returning(b, call->callee, glsl_scalar_type(desc.element_type),
-                                 args, call->num_params - 1);
+                                 args, nargs, &pool);
    }
    build_matrix(b, dst, values, count);
-   STACK_ARRAY_FINISH(args);
+   cmat_call_pool_fini(b->shader, &pool);
+   if (args != stack_args)
+      free(args);
+   return true;
 }
 
 /* Combine with `callee` the elements of the matrix `src` (layout `sl`) whose
@@ -2538,7 +2889,8 @@ lower_per_element(nir_builder *b, nir_cmat_call_instr *call)
  */
 static unsigned
 reduce_elements(nir_builder *b, nir_function *callee, nir_deref_instr *src,
-                const struct cmat_layout *sl, uint32_t combined, nir_def **v)
+                const struct cmat_layout *sl, uint32_t combined, nir_def **v,
+                struct cmat_call_pool *pool)
 {
    struct glsl_cmat_description sd = *glsl_get_cmat_description(src->type);
    const struct glsl_type *type = glsl_scalar_type(sd.element_type);
@@ -2556,7 +2908,7 @@ reduce_elements(nir_builder *b, nir_function *callee, nir_deref_instr *src,
       for (unsigned e = 0; e < count; ++e) {
          if (!(e & (done | (1 << i)))) {
             nir_def *args[2] = {v[e], v[e | (1 << i)]};
-            v[e] = call_returning(b, callee, type, args, 2);
+            v[e] = call_returning(b, callee, type, args, 2, pool);
          }
       }
       done |= 1 << i;
@@ -2577,7 +2929,7 @@ reduce_elements(nir_builder *b, nir_function *callee, nir_deref_instr *src,
       for (unsigned e = 0; e < count; ++e) {
          if (!(e & done)) {
             nir_def *args[2] = {mine[n], other[n]};
-            v[e] = call_returning(b, callee, type, args, 2);
+            v[e] = call_returning(b, callee, type, args, 2, pool);
             n++;
          }
       }
@@ -2590,7 +2942,7 @@ reduce_elements(nir_builder *b, nir_function *callee, nir_deref_instr *src,
  * (the result of a 2x2 reduction is half the size, its row k and column k
  * bits where the source's k + 1 bits are).
  */
-static void
+static bool
 lower_reduce(nir_builder *b, nir_cmat_call_instr *call)
 {
    nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
@@ -2614,8 +2966,15 @@ lower_reduce(nir_builder *b, nir_cmat_call_instr *call)
    if (reduce & NIR_CMAT_REDUCE_COLUMN)
       combined |= BITFIELD_RANGE(ROW(0), util_logbase2(sd.rows));
 
+   unsigned max_calls = (1u << sl->element_bits) * 6u;
+   struct cmat_call_pool pool;
+   if (!cmat_call_pool_init(b->shader, call->callee,
+                            glsl_scalar_type(sd.element_type), max_calls,
+                            256, &pool))
+      return false;
+
    nir_def *v[8];
-   unsigned done = reduce_elements(b, call->callee, src, sl, combined, v);
+   unsigned done = reduce_elements(b, call->callee, src, sl, combined, v, &pool);
 
    if ((reduce & NIR_CMAT_REDUCE_2X2) && tiled16 && sd.rows == 16 &&
        dd.rows == 8) {
@@ -2642,7 +3001,8 @@ lower_reduce(nir_builder *b, nir_cmat_call_instr *call)
          nir_channel(b, value, 1),
       };
       build_matrix(b, dst, values, 2);
-      return;
+      cmat_call_pool_fini(b->shader, &pool);
+      return true;
    }
 
    unsigned dst_count = 1 << dl->element_bits;
@@ -2660,6 +3020,8 @@ lower_reduce(nir_builder *b, nir_cmat_call_instr *call)
       values[e] = v[from & ~done];
    }
    build_matrix(b, dst, values, dst_count);
+   cmat_call_pool_fini(b->shader, &pool);
+   return true;
 }
 
 /* What nir_lower_cooperative_matrix_flexible_dimensions() makes of a
@@ -2668,7 +3030,7 @@ lower_reduce(nir_builder *b, nir_cmat_call_instr *call)
  * element (same type: an element of each holds the reduction of its row or
  * column over its own piece).
  */
-static void
+static bool
 lower_reduce_finish(nir_builder *b, nir_cmat_call_instr *call)
 {
    nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
@@ -2677,6 +3039,13 @@ lower_reduce_finish(nir_builder *b, nir_cmat_call_instr *call)
    struct glsl_cmat_description desc = *glsl_get_cmat_description(x->type);
    unsigned count = 1 << matrix_layout(desc)->element_bits;
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
+
+   struct cmat_call_pool pool;
+   if (!cmat_call_pool_init(b->shader, call->callee,
+                            glsl_scalar_type(desc.element_type), count,
+                            count * 16 + 24, &pool))
+      return false;
+
    nir_def *values[8];
 
    for (unsigned e = 0; e < count; ++e) {
@@ -2685,9 +3054,11 @@ lower_reduce_finish(nir_builder *b, nir_cmat_call_instr *call)
          nir_cmat_extract(b, bits, &y->def, nir_imm_int(b, e)),
       };
       values[e] = call_returning(b, call->callee, glsl_scalar_type(desc.element_type),
-                                 args, 2);
+                                 args, 2, &pool);
    }
    build_matrix(b, dst, values, count);
+   cmat_call_pool_fini(b->shader, &pool);
+   return true;
 }
 
 /* The split's 2x2 reduction: four 16x16 pieces, top left, top right, bottom
@@ -2697,7 +3068,7 @@ lower_reduce_finish(nir_builder *b, nir_cmat_call_instr *call)
  * quarters' elements together are a matrix whose other two element bits are
  * the result's row 3 and column 3, moved to the result's layout.
  */
-static void
+static bool
 lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
 {
    nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
@@ -2708,13 +3079,20 @@ lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
       matrix_layout(*glsl_get_cmat_description(dst->type));
    uint32_t combined = BITFIELD_BIT(ROW(0)) | BITFIELD_BIT(COL(0));
 
+   unsigned max_calls = 4u * (1u << sl->element_bits) * 2u;
+   struct cmat_call_pool pool;
+   if (!cmat_call_pool_init(b->shader, call->callee,
+                            glsl_scalar_type(sd.element_type), max_calls,
+                            384, &pool))
+      return false;
+
    if (sd.rows == 8) {
       nir_def *w[4];
       for (unsigned q = 0; q < 4; ++q) {
          nir_def *v[8];
          reduce_elements(b, call->callee,
                          nir_src_as_deref(call->params[1 + q]),
-                         sl, combined, v);
+                         sl, combined, v, &pool);
          w[q] = v[0];
       }
       /* layout_8: element[0] = COL(0), lane = {COL(1), ROW(0), ROW(1), COL(2), ROW(2)}.
@@ -2738,7 +3116,8 @@ lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
          nir_channel(b, value, 1),
       };
       build_matrix(b, dst, values, 2);
-      return;
+      cmat_call_pool_fini(b->shader, &pool);
+      return true;
    }
 
    if (sd.rows == 16 && tiled16) {
@@ -2754,7 +3133,7 @@ lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
          nir_def *v[8];
          reduce_elements(b, call->callee,
                          nir_src_as_deref(call->params[1 + q]),
-                         sl, combined, v);
+                         sl, combined, v, &pool);
          w[2 * q] = nir_bcsel(b, row2, v[2], v[0]);
          w[2 * q + 1] = nir_bcsel(b, row2, v[6], v[4]);
       }
@@ -2768,7 +3147,8 @@ lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
       for (unsigned e = 0; e < 8; ++e)
          values[e] = nir_channel(b, value, e);
       build_matrix(b, dst, values, 8);
-      return;
+      cmat_call_pool_fini(b->shader, &pool);
+      return true;
    }
 
    struct cmat_layout quarters = {.element_bits = 3};
@@ -2778,7 +3158,7 @@ lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
       nir_def *v[8];
       unsigned done = reduce_elements(b, call->callee,
                                       nir_src_as_deref(call->params[1 + q]),
-                                      sl, combined, v);
+                                      sl, combined, v, &pool);
       unsigned k = ffs(~done & BITFIELD_MASK(sl->element_bits)) - 1;
       w[2 * q] = v[0];
       w[2 * q + 1] = v[1 << k];
@@ -2794,6 +3174,8 @@ lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
    for (unsigned e = 0; e < 8; ++e)
       values[e] = nir_channel(b, value, e);
    build_matrix(b, dst, values, 8);
+   cmat_call_pool_fini(b->shader, &pool);
+   return true;
 }
 
 static bool
@@ -2949,8 +3331,20 @@ reduce_2x2_layouts_match(nir_cmat_call_instr *call)
 static nir_function *
 ordered_sum(nir_shader *nir, nir_function *callee)
 {
-   nir_function *fn = nir_function_clone(nir, callee);
-   nir_function_set_impl(fn, nir_function_impl_clone(nir, callee->impl));
+   nir_function *fn = nir_function_clone_checked(nir, callee);
+   if (!fn)
+      return NULL;
+   nir_function_impl *impl = nir_function_impl_clone_checked(nir, callee->impl);
+   if (!impl) {
+      for (unsigned i = 0; i < fn->num_params; ++i)
+         ralloc_free((void *)fn->params[i].name);
+      ralloc_free(fn->params);
+      ralloc_free(fn->subroutine_types);
+      exec_node_remove(&fn->node);
+      ralloc_free(fn);
+      return NULL;
+   }
+   nir_function_set_impl(fn, impl);
    nir_foreach_block(block, fn->impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_alu)
@@ -2969,13 +3363,16 @@ ordered_sum(nir_shader *nir, nir_function *callee)
  * shader, while the functions are still separate.
  */
 bool
-agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
+agx_nir_lower_cmat_calls_checked(nir_shader *nir, bool use_tiled16, bool *oom)
 {
+   if (oom)
+      *oom = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
 
    tiled16 = use_tiled16;
    bool progress = false;
+   bool local_oom = false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_function *original = NULL, *ordered = NULL;
    nir_builder b = nir_builder_create(impl);
@@ -2989,7 +3386,10 @@ agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
             continue;
          } else if (call->op == nir_cmat_call_op_per_element_op &&
                     per_element_layouts_match(call)) {
-            lower_per_element(&b, call);
+            if (!lower_per_element(&b, call)) {
+               local_oom = true;
+               break;
+            }
          } else if (call->op == nir_cmat_call_op_reduce ||
                     call->op == nir_cmat_call_op_reduce_finish) {
             bool finish = call->op == nir_cmat_call_op_reduce_finish;
@@ -3002,52 +3402,116 @@ agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
                 glsl_get_cmat_description(type)->element_type == GLSL_TYPE_FLOAT16) {
                /* Reuse the specialized function across pieces of a split. */
                if (original != call->callee) {
+                  nir_function *new_ordered = ordered_sum(nir, call->callee);
+                  if (!new_ordered) {
+                     local_oom = true;
+                     break;
+                  }
                   original = call->callee;
-                  ordered = ordered_sum(nir, original);
+                  ordered = new_ordered;
                }
                call->callee = ordered;
             }
 
-            if (finish)
-               lower_reduce_finish(&b, call);
-            else
-               lower_reduce(&b, call);
+            bool lowered = finish ? lower_reduce_finish(&b, call)
+                                  : lower_reduce(&b, call);
+            if (!lowered) {
+               local_oom = true;
+               break;
+            }
          } else if (call->op == nir_cmat_call_op_reduce_2x2 &&
                     reduce_2x2_layouts_match(call)) {
-            lower_reduce_2x2(&b, call);
+            if (!lower_reduce_2x2(&b, call)) {
+               local_oom = true;
+               break;
+            }
          } else {
             continue;
          }
          nir_instr_remove(instr);
          progress = true;
       }
+      if (local_oom)
+         break;
    }
    tiled16 = false;
-   if (!progress)
-      return nir_no_progress(impl);
-
-   nir_progress(true, impl, nir_metadata_none);
-   nir_inline_functions(nir);
-
-   /* Keep only the functions other matrix calls still name */
-   struct set *live = _mesa_pointer_set_create(NULL);
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_cmat_call) {
-            nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
-            if (call->callee)
-               _mesa_set_add(live, call->callee);
-            if (call->decode_vec_fn)
-               _mesa_set_add(live, call->decode_vec_fn);
-         }
+   if (local_oom) {
+      if (oom)
+         *oom = true;
+      nir_foreach_function_impl(fnim, nir) {
+         if (fnim == impl)
+            nir_progress(progress, fnim, nir_metadata_none);
+         else
+            nir_progress(false, fnim, nir_metadata_all);
       }
+      return progress;
    }
-   nir_foreach_function_safe(func, nir) {
-      if (!func->is_entrypoint && !_mesa_set_search(live, func))
-         exec_node_remove(&func->node);
+   if (!progress) {
+      nir_shader_preserve_all_metadata(nir);
+      return false;
    }
-   _mesa_set_destroy(live, NULL);
+
+   nir_foreach_function_impl(fnim, nir) {
+      if (fnim == impl)
+         nir_progress(true, fnim, nir_metadata_none);
+      else
+         nir_progress(false, fnim, nir_metadata_all);
+   }
+   bool inline_oom = false;
+   nir_inline_functions_checked(nir, &inline_oom);
+   if (inline_oom) {
+      if (oom)
+         *oom = true;
+      return true;
+   }
+
+   /* Keep only the functions other matrix calls still name. Report OOM if the
+    * live callee set cannot be constructed completely so callers can abort
+    * compilation cleanly without pruning active callees. */
+   struct set *live = _mesa_pointer_set_create(NULL);
+   if (live) {
+      bool live_ok = true;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_cmat_call) {
+               nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+               if (call->callee && !_mesa_set_add(live, call->callee)) {
+                  live_ok = false;
+                  break;
+               }
+               if (call->decode_vec_fn &&
+                   !_mesa_set_add(live, call->decode_vec_fn)) {
+                  live_ok = false;
+                  break;
+               }
+            }
+         }
+         if (!live_ok)
+            break;
+      }
+      if (live_ok) {
+         nir_foreach_function_safe(func, nir) {
+            if (!func->is_entrypoint && !_mesa_set_search(live, func))
+               exec_node_remove(&func->node);
+         }
+      } else if (oom) {
+         *oom = true;
+      }
+      _mesa_set_destroy(live, NULL);
+   } else if (oom) {
+      *oom = true;
+   }
    return true;
+}
+
+bool
+agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
+{
+   bool oom = false;
+   bool progress = agx_nir_lower_cmat_calls_checked(nir, use_tiled16, &oom);
+   if (unlikely(oom))
+      abort();
+   return progress;
 }
 
 /*
@@ -3275,7 +3739,8 @@ clamp_skip_value(nir_builder *b, struct nir_calc_tensor_info *info,
  */
 static nir_def *
 load_unless(nir_builder *b, nir_deref_instr *d, nir_def *skip,
-            nir_def *skipped, enum gl_access_qualifier access)
+            nir_def *skipped, enum gl_access_qualifier access,
+            nir_cf_if_pool *if_pool)
 {
    if (!skip)
       return nir_load_deref_with_access(b, d, access);
@@ -3287,7 +3752,7 @@ load_unless(nir_builder *b, nir_deref_instr *d, nir_def *skip,
                                               d->type, 0, bytes, 0);
       return nir_bcsel(b, skip, skipped, nir_load_deref_with_access(b, d, access));
    }
-   nir_if *nif = nir_push_if(b, nir_inot(b, skip));
+   nir_if *nif = nir_push_if_from_pool(b, nir_inot(b, skip), if_pool);
    nir_def *v = nir_load_deref_with_access(b, d, access);
    nir_pop_if(b, nif);
    return nir_if_phi(b, v, skipped);
@@ -3719,7 +4184,7 @@ tensor_fast_load(nir_builder *b, struct nir_calc_tensor_info *info,
    }
 
    nir_def *fast_values[TENSOR_MAX_ELEMENTS], *other_values[TENSOR_MAX_ELEMENTS];
-   nir_if *nif = nir_push_if(b, fast_ok);
+   nir_if *nif = nir_push_if_from_pool(b, fast_ok, info->if_pool);
    if (wide)
       load_vectors(b, &read, stride, tensor, access, fast_values);
    else
@@ -3735,7 +4200,8 @@ tensor_fast_load(nir_builder *b, struct nir_calc_tensor_info *info,
    if (!checked && wide) {
       /* Rows not 4-byte aligned, or indices that wrap within a vector. */
       nir_def *run_values[TENSOR_MAX_ELEMENTS];
-      nir_if *runs = nir_push_if(b, rows_unwrapped(b, it, fast->stride, false));
+      nir_if *runs = nir_push_if_from_pool(
+         b, rows_unwrapped(b, it, fast->stride, false), info->if_pool);
       load_runs(b, it, fast->stride, ptr, desc, access, run_values);
       nir_push_else(b, runs);
       load_each(b, it, fast->stride, ptr, desc, access, other_values);
@@ -3756,7 +4222,7 @@ tensor_fast_load(nir_builder *b, struct nir_calc_tensor_info *info,
             b, ptr, desc, nir_iadd(b, nir_imul(b, cy, fast->stride), cx), 1);
          other_values[i] = load_unless(
             b, d, clamp_skip(b, info, in, fast->dim0, fast->dim1),
-            clamp_skip_value(b, info, bits), access);
+            clamp_skip_value(b, info, bits), access, info->if_pool);
       }
    }
    nir_pop_if(b, nif);
@@ -3784,7 +4250,7 @@ tensor_fast_store(nir_builder *b, struct nir_calc_tensor_info *info,
                   coords_inside(b, it->x0, it->min_dx, it->max_dx, fast->dim1));
       runs_ok = nir_iand(b, inside, runs_ok);
    }
-   nir_if *edge = nir_push_if(b, runs_ok);
+   nir_if *edge = nir_push_if_from_pool(b, runs_ok, info->if_pool);
 
    uint32_t done = 0;
    unsigned members[4], places[4], start, width;
@@ -3816,8 +4282,10 @@ tensor_fast_store(nir_builder *b, struct nir_calc_tensor_info *info,
       nir_def *x = nir_iadd_imm(b, it->x0, it->dx[i]);
       nir_if *in = NULL;
       if (checked) {
-         in = nir_push_if(b, nir_iand(b, coord_inside(b, y, fast->dim0),
-                                      coord_inside(b, x, fast->dim1)));
+         in = nir_push_if_from_pool(
+            b, nir_iand(b, coord_inside(b, y, fast->dim0),
+                        coord_inside(b, x, fast->dim1)),
+            info->if_pool);
       }
       nir_deref_instr *d = tensor_elements(
          b, ptr, desc, nir_iadd(b, nir_imul(b, y, fast->stride), x), 1);
@@ -3857,7 +4325,7 @@ decode_block_deref(nir_function_impl *impl)
 static nir_def *
 decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
                nir_deref_instr *ptr, nir_def *idx, nir_def **block,
-               nir_def **at)
+               nir_def **at, struct nir_tensor_decode_pool *decode_pool)
 {
    unsigned stride = fn->cmat_decode_stride;
    if (!stride && param)
@@ -3876,10 +4344,10 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
                             fn->params[1].bit_size);
    }
 
-   nir_variable *out = nir_local_variable_create(
-      b->impl, glsl_get_bare_type(fn->params[0].type), "decoded");
+   nir_variable *out = NULL;
+   nir_call_instr *call = NULL;
+   nir_tensor_decode_pool_take(b->impl, decode_pool, fn, &out, &call);
    nir_deref_instr *out_deref = nir_build_deref_var(b, out);
-   nir_call_instr *call = nir_call_instr_create(b->shader, fn);
    call->params[0] = nir_src_for_ssa(&out_deref->def);
    call->params[1] = nir_src_for_ssa(block_ptr);
    for (unsigned dim = 0; dim < 2; ++dim) {
@@ -3958,14 +4426,16 @@ decode_vec_group_emit(nir_builder *b, nir_function *vec_fn,
                       const struct tensor_items *it, unsigned vec_width,
                       const struct decode_vec_group *g, nir_def *idx,
                       nir_def *by, nir_def *bx, nir_def *ay, nir_def *ix,
-                      nir_def **out_vals)
+                      nir_def **out_vals,
+                      struct nir_tensor_decode_pool *decode_pool)
 {
    nir_def *block[2] = {by, bx};
    nir_def *ax = nir_iadd_imm(b, ix, g->start_dx - it->min_dx);
    if (it->parity)
       ax = nir_iadd(b, ax, nir_ishl_imm(b, it->parity, util_logbase2(vec_width)));
    nir_def *at[2] = {ay, ax};
-   nir_def *v = decode_element(b, vec_fn, vec_param, ptr, idx, block, at);
+   nir_def *v = decode_element(b, vec_fn, vec_param, ptr, idx, block, at,
+                               decode_pool);
 
    if (!it->parity) {
       for (unsigned k = 0; k < vec_width; ++k)
@@ -4335,7 +4805,7 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
                            coords_inside(b, x_base, lo_dx, hi_dx, fast->dim1));
       }
 
-      nif = nir_push_if(b, vec_ok);
+      nif = nir_push_if_from_pool(b, vec_ok, info->if_pool);
       uint32_t row_done = 0;
       for (unsigned gi = 0; gi < num_groups; ++gi) {
          if (row_done & BITFIELD_BIT(gi))
@@ -4356,13 +4826,15 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
          if (skip) {
             nir_def *skipped = clamp_skip_value(b, info, bits);
             nir_def *row_vals[TENSOR_MAX_ELEMENTS] = {NULL};
-            nir_if *call_if = nir_push_if(b, nir_inot(b, skip));
+            nir_if *call_if =
+               nir_push_if_from_pool(b, nir_inot(b, skip), info->if_pool);
             for (unsigned gj = gi; gj < num_groups; ++gj) {
                if (groups[gj].dy != dy)
                   continue;
                row_done |= BITFIELD_BIT(gj);
                decode_vec_group_emit(b, vec_fn, vec_param, ptr, it, vec_width,
-                                     &groups[gj], idx, by, bx, ay, ix, row_vals);
+                                     &groups[gj], idx, by, bx, ay, ix, row_vals,
+                                     info->decode_pool);
             }
             nir_pop_if(b, call_if);
             for (unsigned gj = gi; gj < num_groups; ++gj) {
@@ -4380,7 +4852,7 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
                row_done |= BITFIELD_BIT(gj);
                decode_vec_group_emit(b, vec_fn, vec_param, ptr, it, vec_width,
                                      &groups[gj], idx, by, bx, ay, ix,
-                                     shared_values);
+                                     shared_values, info->decode_pool);
             }
          }
       }
@@ -4396,7 +4868,7 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
                            coords_inside(b, it->x0, it->min_dx, it->max_dx, fast->dim1));
       }
 
-      nif = nir_push_if(b, shared);
+      nif = nir_push_if_from_pool(b, shared, info->if_pool);
       nir_def *ix = nir_umod(b, x_first, bs1);
       for (unsigned i = 0; i < it->count; ++i) {
          nir_def *y = nir_iadd_imm(b, it->y0, it->dy[i]);
@@ -4405,7 +4877,8 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
                            nir_iadd_imm(b, ix, it->dx[i] - it->min_dx)};
          nir_def *idx = nir_iadd(b, nir_imul(b, block[0], fast->stride),
                                  nir_imul(b, bx, stride1));
-         shared_values[i] = decode_element(b, fn, param, ptr, idx, block, at);
+         shared_values[i] = decode_element(b, fn, param, ptr, idx, block, at,
+                                           info->decode_pool);
       }
    }
    nir_push_else(b, nif);
@@ -4427,12 +4900,15 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
       if (skip) {
          /* No call: the decode function would read the block. */
          nir_def *skipped = clamp_skip_value(b, info, bits);
-         nir_if *call = nir_push_if(b, nir_inot(b, skip));
-         nir_def *v = decode_element(b, fn, param, ptr, idx, block, at);
+         nir_if *call =
+            nir_push_if_from_pool(b, nir_inot(b, skip), info->if_pool);
+         nir_def *v = decode_element(b, fn, param, ptr, idx, block, at,
+                                     info->decode_pool);
          nir_pop_if(b, call);
          own_values[i] = nir_if_phi(b, v, skipped);
       } else {
-         own_values[i] = decode_element(b, fn, param, ptr, idx, block, at);
+         own_values[i] = decode_element(b, fn, param, ptr, idx, block, at,
+                                        info->decode_pool);
       }
    }
    nir_pop_if(b, nif);
@@ -4486,12 +4962,13 @@ tensor_generic_access(nir_builder *b, struct nir_calc_tensor_info *info,
          if (!info->decode_fnptr) {
             v = load_unless(b, d, info->skip,
                             info->skip ? nir_u2uN(b, info->skip_value, bits) : NULL,
-                            access);
+                            access, info->if_pool);
          }
       } else {
-         nir_push_if(b, nir_inot(b, info->do_clamp));
+         nir_if *cl =
+            nir_push_if_from_pool(b, nir_inot(b, info->do_clamp), info->if_pool);
          nir_store_deref_with_access(b, d, values[e], 1, access);
-         nir_pop_if(b, NULL);
+         nir_pop_if(b, cl);
       }
 
       if (info->clipped_if) {
@@ -4512,7 +4989,8 @@ tensor_generic_access(nir_builder *b, struct nir_calc_tensor_info *info,
 static bool
 lower_tensor_calls(nir_builder *b, nir_cmat_call_instr **calls,
                    unsigned pieces, bool pairing, unsigned wg_sg_m,
-                   unsigned wg_sg_n)
+                   unsigned wg_sg_n, nir_cf_if_pool *if_pool,
+                   struct nir_tensor_decode_pool *decode_pool)
 {
    nir_cmat_call_instr *call = calls[pieces - 1];
    const bool load = call->op == nir_cmat_call_op_tensor_load;
@@ -4536,6 +5014,8 @@ lower_tensor_calls(nir_builder *b, nir_cmat_call_instr **calls,
    b->cursor = nir_before_instr(&call->instr);
 
    struct nir_calc_tensor_info info = {0};
+   info.if_pool = if_pool;
+   info.decode_pool = decode_pool;
    nir_calc_tensor_derefs_init(b, &info, calls[0]);
 
    /* A decode function takes a global pointer to its block. */
@@ -4569,9 +5049,11 @@ lower_tensor_calls(nir_builder *b, nir_cmat_call_instr **calls,
          wg_col_off = nir_imul_imm(b, sg_n_idx, whole.cols / wg_sg_n);
       if (!load) {
          if (whole.use == GLSL_CMAT_USE_A && wg_sg_n > 1)
-            store_guard = nir_push_if(b, nir_ieq_imm(b, sg_n_idx, 0));
+            store_guard = nir_push_if_from_pool(b, nir_ieq_imm(b, sg_n_idx, 0),
+                                                if_pool);
          else if (whole.use == GLSL_CMAT_USE_B && wg_sg_m > 1)
-            store_guard = nir_push_if(b, nir_ieq_imm(b, sg_m_idx, 0));
+            store_guard = nir_push_if_from_pool(b, nir_ieq_imm(b, sg_m_idx, 0),
+                                                if_pool);
       }
    }
    struct tensor_fast fast = {0};
@@ -4583,7 +5065,7 @@ lower_tensor_calls(nir_builder *b, nir_cmat_call_instr **calls,
       nir_def *fast_values[TENSOR_MAX_ELEMENTS], *slow_values[TENSOR_MAX_ELEMENTS];
       memcpy(fast_values, values, sizeof(values));
       memcpy(slow_values, values, sizeof(values));
-      nir_if *nif = nir_push_if(b, cond);
+      nir_if *nif = nir_push_if_from_pool(b, cond, if_pool);
       if (!load)
          tensor_fast_store(b, &info, &fast, ptr, desc, &it, access, fast_values);
       else if (info.decode_fnptr)
@@ -4705,9 +5187,23 @@ paired_piece(nir_cmat_call_instr *call, bool pairing, unsigned *g, unsigned *s,
    return true;
 }
 
+/* Pairs taken during lowering belong to the implementation. The remaining
+ * entries may be only partially initialized when preparation fails. */
+static void
+finish_tensor_decodes(nir_shader *shader, struct nir_tensor_decode_pool *pool)
+{
+   for (unsigned i = 0; i < pool->count; i++) {
+      nir_variable_destroy_detached(shader, pool->vars[i]);
+      if (pool->calls[i])
+         nir_instr_destroy_detached(&pool->calls[i]->instr);
+   }
+   ralloc_free(pool->vars);
+   ralloc_free(pool->calls);
+}
+
 static bool
 lower_tensor_block(nir_builder *b, nir_block *block, bool pairing,
-                   unsigned wg_sg_m, unsigned wg_sg_n)
+                   unsigned wg_sg_m, unsigned wg_sg_n, bool *oom)
 {
    struct util_dynarray calls;
    util_dynarray_init(&calls, NULL);
@@ -4720,11 +5216,107 @@ lower_tensor_block(nir_builder *b, nir_block *block, bool pairing,
        */
       if ((call->op == nir_cmat_call_op_tensor_load ||
            call->op == nir_cmat_call_op_tensor_store) &&
-          matrices_supported(call))
-         util_dynarray_append(&calls, call);
+          matrices_supported(call)) {
+         nir_cmat_call_instr **slot =
+            util_dynarray_grow(&calls, nir_cmat_call_instr *, 1);
+         if (!slot) {
+            util_dynarray_fini(&calls);
+            *oom = true;
+            return false;
+         }
+         *slot = call;
+      }
    }
    unsigned n = util_dynarray_num_elements(&calls, nir_cmat_call_instr *);
    nir_cmat_call_instr **list = util_dynarray_begin(&calls);
+
+   nir_cf_if_pool if_pool = {0};
+   struct nir_tensor_decode_pool decode_pool = {0};
+   if (n > 0) {
+      uint64_t max_ifs = 0;
+      uint64_t max_decodes = 0;
+      uint64_t est_instrs = 0;
+      for (unsigned i = 0; i < n; i++) {
+         nir_cmat_call_instr *c = list[i];
+         bool is_store = c->op == nir_cmat_call_op_tensor_store;
+         nir_deref_instr *mat = nir_src_as_deref(c->params[is_store ? 1 : 0]);
+         struct glsl_cmat_description d = *glsl_get_cmat_description(mat->type);
+         uint64_t cnt = ((uint64_t)d.rows * d.cols) / 32;
+         max_ifs += 4 + (c->callee ? 5 : 3) * cnt;
+         if (c->callee)
+            max_decodes += 3 * cnt;
+         if (c->decode_vec_fn)
+            max_decodes += cnt;
+         est_instrs += 128 + cnt * 96;
+      }
+
+      bool prep_ok = max_ifs <= UINT32_MAX && max_decodes <= UINT32_MAX &&
+                     est_instrs <= UINT32_MAX;
+      if (prep_ok && max_ifs > 0 &&
+          !nir_cf_if_pool_init(&if_pool, b->impl, (unsigned)max_ifs,
+                               nir_impl_max_block_preds(b->impl))) {
+         prep_ok = false;
+      }
+      if (prep_ok && max_decodes > 0) {
+         decode_pool.vars = rzalloc_array(NULL, nir_variable *, (unsigned)max_decodes);
+         decode_pool.calls = rzalloc_array(NULL, nir_call_instr *, (unsigned)max_decodes);
+         if (!decode_pool.vars || !decode_pool.calls)
+            prep_ok = false;
+         else
+            decode_pool.count = (unsigned)max_decodes;
+      }
+      if (prep_ok && max_decodes > 0) {
+         unsigned idx = 0;
+         for (unsigned i = 0; i < n && prep_ok; i++) {
+            nir_cmat_call_instr *c = list[i];
+            bool is_store = c->op == nir_cmat_call_op_tensor_store;
+            nir_deref_instr *mat = nir_src_as_deref(c->params[is_store ? 1 : 0]);
+            struct glsl_cmat_description d = *glsl_get_cmat_description(mat->type);
+            unsigned cnt = (d.rows * d.cols) / 32;
+            if (c->callee) {
+               const struct glsl_type *ot =
+                  glsl_get_bare_type(c->callee->params[0].type);
+               for (unsigned k = 0; k < 3 * cnt; k++) {
+                  decode_pool.vars[idx] =
+                     nir_local_variable_create_detached(b->shader, ot, "decoded");
+                  decode_pool.calls[idx] =
+                     nir_call_instr_create(b->shader, c->callee);
+                  if (!decode_pool.vars[idx] || !decode_pool.calls[idx]) {
+                     prep_ok = false;
+                     break;
+                  }
+                  idx++;
+               }
+            }
+            if (prep_ok && c->decode_vec_fn) {
+               const struct glsl_type *ot =
+                  glsl_get_bare_type(c->decode_vec_fn->params[0].type);
+               for (unsigned k = 0; k < cnt; k++) {
+                  decode_pool.vars[idx] =
+                     nir_local_variable_create_detached(b->shader, ot,
+                                                        "decode_vec_tmp");
+                  decode_pool.calls[idx] =
+                     nir_call_instr_create(b->shader, c->decode_vec_fn);
+                  if (!decode_pool.vars[idx] || !decode_pool.calls[idx]) {
+                     prep_ok = false;
+                     break;
+                  }
+                  idx++;
+               }
+            }
+         }
+      }
+      if (prep_ok && !nir_shader_reserve_gc_instrs(b->shader, (unsigned)est_instrs))
+         prep_ok = false;
+
+      if (!prep_ok) {
+         finish_tensor_decodes(b->shader, &decode_pool);
+         nir_cf_if_pool_fini(&if_pool);
+         util_dynarray_fini(&calls);
+         *oom = true;
+         return false;
+      }
+   }
 
    for (unsigned i = 0; i < n;) {
       /* The run of pieces of one load from list[i]. */
@@ -4752,41 +5344,70 @@ lower_tensor_block(nir_builder *b, nir_block *block, bool pairing,
             }
          }
          if (found == 4) {
-            lower_tensor_calls(b, group, 4, pairing, wg_sg_m, wg_sg_n);
+            lower_tensor_calls(b, group, 4, pairing, wg_sg_m, wg_sg_n,
+                               &if_pool, &decode_pool);
             for (unsigned p = 0; p < 4; ++p)
                done[at[p] - i] = true;
          }
       }
       for (unsigned j = i; j < end; ++j) {
          if (!done[j - i])
-            lower_tensor_calls(b, &list[j], 1, pairing, wg_sg_m, wg_sg_n);
+            lower_tensor_calls(b, &list[j], 1, pairing, wg_sg_m, wg_sg_n,
+                               &if_pool, &decode_pool);
       }
       i = end;
    }
 
+   finish_tensor_decodes(b->shader, &decode_pool);
+   nir_cf_if_pool_fini(&if_pool);
    util_dynarray_fini(&calls);
    return n > 0;
 }
 
 bool
-agx_nir_lower_cmat_tensor(nir_shader *nir, bool pairing, unsigned wg_sg_m,
-                          unsigned wg_sg_n, bool use_tiled16)
+agx_nir_lower_cmat_tensor_checked(nir_shader *nir, bool pairing,
+                                  unsigned wg_sg_m, unsigned wg_sg_n,
+                                  bool use_tiled16, bool *oom)
 {
+   if (oom)
+      *oom = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
 
    tiled16 = use_tiled16;
    bool progress = false;
+   bool local_oom = false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
-   nir_foreach_block_safe(block, impl)
-      progress |= lower_tensor_block(&b, block, pairing && !use_tiled16, wg_sg_m,
-                                     wg_sg_n);
+   nir_foreach_block_safe(block, impl) {
+      progress |= lower_tensor_block(&b, block, pairing && !use_tiled16,
+                                     wg_sg_m, wg_sg_n, &local_oom);
+      if (local_oom)
+         break;
+   }
    tiled16 = false;
-   if (!progress)
-      return nir_no_progress(impl);
+   if (local_oom) {
+      if (oom)
+         *oom = true;
+      nir_foreach_function_impl(fnim, nir) {
+         if (fnim == impl)
+            nir_progress(progress, fnim, nir_metadata_none);
+         else
+            nir_progress(false, fnim, nir_metadata_all);
+      }
+      return progress;
+   }
+   if (!progress) {
+      nir_shader_preserve_all_metadata(nir);
+      return false;
+   }
 
-   nir_progress(true, impl, nir_metadata_none);
+   nir_foreach_function_impl(fnim, nir) {
+      if (fnim == impl)
+         nir_progress(true, fnim, nir_metadata_none);
+      else
+         nir_progress(false, fnim, nir_metadata_all);
+   }
 
    /* Lower tensor layout/view temporaries to SSA and fold statically-known
     * layout/block-alignment guards so dead scalar decode fallbacks and
@@ -4804,12 +5425,33 @@ agx_nir_lower_cmat_tensor(nir_shader *nir, bool pairing, unsigned wg_sg_m,
     * cooperative matrix call refers to any more.
     */
    NIR_PASS(_, nir, nir_lower_returns);
-   NIR_PASS(_, nir, nir_inline_functions);
+   bool inline_oom = false;
+   NIR_PASS(_, nir, nir_inline_functions_checked, &inline_oom);
+   if (inline_oom) {
+      if (oom)
+         *oom = true;
+      nir_shader_preserve_all_metadata(nir);
+      return true;
+   }
    nir_foreach_function_safe(func, nir) {
       if (!func->is_entrypoint && !function_is_called(nir, func))
          exec_node_remove(&func->node);
    }
+   nir_shader_preserve_all_metadata(nir);
    return true;
+}
+
+bool
+agx_nir_lower_cmat_tensor(nir_shader *nir, bool pairing, unsigned wg_sg_m,
+                          unsigned wg_sg_n, bool use_tiled16)
+{
+   bool oom = false;
+   bool progress = agx_nir_lower_cmat_tensor_checked(nir, pairing, wg_sg_m,
+                                                     wg_sg_n, use_tiled16,
+                                                     &oom);
+   if (unlikely(oom))
+      abort();
+   return progress;
 }
 
 /* Whether a type holds a matrix larger than 16x16, and whether its matrices
@@ -4971,10 +5613,13 @@ needs_16x16_pieces(nir_shader *nir)
  * 64 take K paired 64 deep (the tensor loads' comment).
  */
 bool
-agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing,
-                            bool robust_ssbo)
+agx_nir_lower_cmat_flexible_checked(nir_shader *nir, bool *pairing,
+                                    bool allow_pairing, bool robust_ssbo,
+                                    bool *oom)
 {
    *pairing = false;
+   if (oom)
+      *oom = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
 
@@ -5003,7 +5648,21 @@ agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing,
       .k_gran = gran,
       .robust_ssbo = robust_ssbo,
    };
-   return nir_lower_cooperative_matrix_flexible_dimensions(nir, &args);
+   return nir_lower_cooperative_matrix_flexible_dimensions_checked(nir, &args,
+                                                                   oom);
+}
+
+bool
+agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing,
+                            bool robust_ssbo)
+{
+   bool oom = false;
+   bool progress = agx_nir_lower_cmat_flexible_checked(nir, pairing,
+                                                       allow_pairing,
+                                                       robust_ssbo, &oom);
+   if (unlikely(oom))
+      abort();
+   return progress;
 }
 
 /*
@@ -5067,13 +5726,19 @@ wg_desc_fits(struct glsl_cmat_description desc, unsigned sg_m, unsigned sg_n,
 }
 
 static bool
-wg_type_collect(const struct glsl_type *type, struct util_dynarray *descs)
+wg_type_collect(const struct glsl_type *type, struct util_dynarray *descs,
+                bool *oom)
 {
+   if (*oom)
+      return false;
    type = glsl_without_array(type);
    if (glsl_type_is_struct(type)) {
       bool found = false;
-      for (unsigned i = 0; i < glsl_get_length(type); ++i)
-         found |= wg_type_collect(glsl_get_struct_field(type, i), descs);
+      for (unsigned i = 0; i < glsl_get_length(type); ++i) {
+         found |= wg_type_collect(glsl_get_struct_field(type, i), descs, oom);
+         if (*oom)
+            return false;
+      }
       return found;
    }
    if (!glsl_type_is_cmat(type))
@@ -5081,48 +5746,118 @@ wg_type_collect(const struct glsl_type *type, struct util_dynarray *descs)
    struct glsl_cmat_description desc = *glsl_get_cmat_description(type);
    if (desc.scope != SCOPE_WORKGROUP)
       return false;
-   util_dynarray_append(descs, desc);
+   struct glsl_cmat_description *slot =
+      util_dynarray_grow(descs, struct glsl_cmat_description, 1);
+   if (!slot) {
+      *oom = true;
+      return false;
+   }
+   *slot = desc;
    return true;
 }
 
 static const struct glsl_type *
-wg_remap_type(const struct glsl_type *type, unsigned sg_m, unsigned sg_n)
+wg_remap_type(struct hash_table *mapping, const struct glsl_type *type,
+              unsigned sg_m, unsigned sg_n, bool *oom)
 {
+   if (*oom)
+      return type;
+
+   struct hash_entry *entry = _mesa_hash_table_search(mapping, type);
+   if (entry)
+      return entry->data;
+
+   const struct glsl_type *res = type;
    if (glsl_type_is_cmat(type)) {
       struct glsl_cmat_description desc = *glsl_get_cmat_description(type);
-      if (desc.scope != SCOPE_WORKGROUP)
-         return type;
-      return glsl_cmat_type(&((struct glsl_cmat_description){
-         .element_type = desc.element_type,
-         .scope = SCOPE_SUBGROUP,
-         .rows = desc.use != GLSL_CMAT_USE_B ? desc.rows / sg_m : desc.rows,
-         .cols = desc.use != GLSL_CMAT_USE_A ? desc.cols / sg_n : desc.cols,
-         .use = desc.use,
-      }));
+      if (desc.scope == SCOPE_WORKGROUP) {
+         res = glsl_cmat_type(&((struct glsl_cmat_description){
+            .element_type = desc.element_type,
+            .scope = SCOPE_SUBGROUP,
+            .rows = desc.use != GLSL_CMAT_USE_B ? desc.rows / sg_m : desc.rows,
+            .cols = desc.use != GLSL_CMAT_USE_A ? desc.cols / sg_n : desc.cols,
+            .use = desc.use,
+         }));
+         if (!res) {
+            *oom = true;
+            return type;
+         }
+      }
    } else if (glsl_type_is_array(type)) {
       const struct glsl_type *elem = glsl_get_array_element(type);
-      const struct glsl_type *mapped = wg_remap_type(elem, sg_m, sg_n);
-      if (mapped == elem)
+      const struct glsl_type *mapped =
+         wg_remap_type(mapping, elem, sg_m, sg_n, oom);
+      if (*oom)
          return type;
-      return glsl_array_type(mapped, glsl_get_length(type),
-                             glsl_get_explicit_stride(type));
+      if (mapped != elem) {
+         res = glsl_array_type(mapped, glsl_get_length(type),
+                               glsl_get_explicit_stride(type));
+         if (!res) {
+            *oom = true;
+            return type;
+         }
+      }
    } else if (glsl_type_is_struct(type)) {
       unsigned n = glsl_get_length(type);
-      bool changed = false;
-      STACK_ARRAY(struct glsl_struct_field, fields, n);
-      for (unsigned i = 0; i < n; ++i) {
-         fields[i] = *glsl_get_struct_field_data(type, i);
-         fields[i].type = wg_remap_type(fields[i].type, sg_m, sg_n);
-         changed |= fields[i].type != glsl_get_struct_field_data(type, i)->type;
+      unsigned i;
+      for (i = 0; i < n; ++i) {
+         const struct glsl_type *ft = glsl_get_struct_field(type, i);
+         const struct glsl_type *mapped =
+            wg_remap_type(mapping, ft, sg_m, sg_n, oom);
+         if (*oom)
+            return type;
+         if (mapped != ft)
+            break;
       }
-      const struct glsl_type *res = changed
-         ? glsl_struct_type(fields, n, glsl_get_type_name(type),
-                            glsl_struct_type_is_packed(type))
-         : type;
-      STACK_ARRAY_FINISH(fields);
-      return res;
+      if (i < n) {
+         struct glsl_struct_field stack_fields[8];
+         struct glsl_struct_field *fields =
+            n <= ARRAY_SIZE(stack_fields)
+               ? stack_fields
+               : malloc(sizeof(*fields) * n);
+         if (!fields) {
+            *oom = true;
+            return type;
+         }
+         memcpy(fields, type->fields.structure, sizeof(*fields) * i);
+         for (; i < n; ++i) {
+            fields[i] = *glsl_get_struct_field_data(type, i);
+            fields[i].type =
+               wg_remap_type(mapping, fields[i].type, sg_m, sg_n, oom);
+            if (*oom) {
+               if (fields != stack_fields)
+                  free(fields);
+               return type;
+            }
+         }
+         res = glsl_struct_type(fields, n, glsl_get_type_name(type),
+                                glsl_struct_type_is_packed(type));
+         if (fields != stack_fields)
+            free(fields);
+         if (!res) {
+            *oom = true;
+            return type;
+         }
+      }
    }
-   return type;
+
+   if (!_mesa_hash_table_insert(mapping, type, (void *)res)) {
+      *oom = true;
+      return type;
+   }
+   return res;
+}
+
+static const struct glsl_type *
+wg_lookup_remapped_type(struct hash_table *mapping,
+                        const struct glsl_type *type, bool *oom)
+{
+   struct hash_entry *entry = _mesa_hash_table_search(mapping, type);
+   if (!entry) {
+      *oom = true;
+      return type;
+   }
+   return entry->data;
 }
 
 static void
@@ -5152,17 +5887,17 @@ wg_slice_offset(nir_builder *b, struct glsl_cmat_description orig,
 
 static nir_if *
 wg_push_store_guard(nir_builder *b, struct glsl_cmat_description orig,
-                    unsigned sg_m, unsigned sg_n)
+                    unsigned sg_m, unsigned sg_n, nir_cf_if_pool *if_pool)
 {
    if (orig.use == GLSL_CMAT_USE_A && sg_n > 1) {
       nir_def *sg_m_idx, *sg_n_idx;
       wg_sg_coords(b, sg_m, sg_n, &sg_m_idx, &sg_n_idx);
-      return nir_push_if(b, nir_ieq_imm(b, sg_n_idx, 0));
+      return nir_push_if_from_pool(b, nir_ieq_imm(b, sg_n_idx, 0), if_pool);
    }
    if (orig.use == GLSL_CMAT_USE_B && sg_m > 1) {
       nir_def *sg_m_idx, *sg_n_idx;
       wg_sg_coords(b, sg_m, sg_n, &sg_m_idx, &sg_n_idx);
-      return nir_push_if(b, nir_ieq_imm(b, sg_m_idx, 0));
+      return nir_push_if_from_pool(b, nir_ieq_imm(b, sg_m_idx, 0), if_pool);
    }
    return NULL;
 }
@@ -5336,9 +6071,33 @@ struct wg_exchange {
 };
 
 static void
+wg_exchange_strip_plan(const struct wg_exchange *ex, bool load, unsigned gran,
+                       unsigned first, unsigned height,
+                       unsigned *num_guards, uint64_t *est_instrs)
+{
+   const bool transpose = load && ex->transpose;
+   struct glsl_cmat_description sub = load ? ex->dst : ex->src;
+   unsigned rows = transpose ? sub.cols : sub.rows;
+   unsigned cols = transpose ? sub.rows : sub.cols;
+
+   *est_instrs += 2; /* stride const */
+   for (unsigned r = 0; r < rows; r += gran) {
+      unsigned start = (first / rows) * rows + r;
+      if (start < first)
+         start += rows;
+      if (start >= first + height)
+         continue;
+
+      if (rows < ex->rows)
+         (*num_guards)++;
+      *est_instrs += 8 + (uint64_t)(cols / gran) * 8;
+   }
+}
+
+static void
 wg_exchange_strip(nir_builder *b, const struct wg_exchange *ex,
                   nir_def **tiles, bool load, unsigned gran,
-                  unsigned first, unsigned height)
+                  unsigned first, unsigned height, nir_cf_if_pool *if_pool)
 {
    const bool transpose = load && ex->transpose;
    struct glsl_cmat_description sub = load ? ex->dst : ex->src;
@@ -5361,7 +6120,7 @@ wg_exchange_strip(nir_builder *b, const struct wg_exchange *ex,
       nir_def *row = nir_iadd_imm(b, r0, (int)r - (int)first);
       nir_if *guard = NULL;
       if (rows < ex->rows)
-         guard = nir_push_if(b, nir_ult_imm(b, row, height));
+         guard = nir_push_if_from_pool(b, nir_ult_imm(b, row, height), if_pool);
       nir_def *offset = nir_iadd(b, nir_imul_imm(b, row, ex->cols), c0);
       for (unsigned c = 0; c < cols; c += gran) {
          unsigned i = transpose ? (c / gran) * (rows / gran) + r / gran
@@ -5384,7 +6143,7 @@ wg_exchange_strip(nir_builder *b, const struct wg_exchange *ex,
 /* Flexible lowering emits the tiles of each load or store in row-major
  * order. Keep their derefs, but exchange only whole tile rows at a time.
  */
-static void
+static bool
 wg_split_exchange(struct wg_exchange *ex)
 {
    nir_builder b = nir_builder_at(nir_before_instr(ex->end));
@@ -5393,22 +6152,31 @@ wg_split_exchange(struct wg_exchange *ex)
    util_dynarray_init(&loads, NULL);
    unsigned gran = 0;
    assert(ex->begin->block == ex->end->block);
-   for (nir_instr *instr = nir_instr_next(ex->begin), *next;
-        instr != ex->end; instr = next) {
-      next = nir_instr_next(instr);
+   for (nir_instr *instr = nir_instr_next(ex->begin); instr != ex->end;
+        instr = nir_instr_next(instr)) {
       if (instr->type != nir_instr_type_intrinsic)
          continue;
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_cmat_store) {
          gran = matrix_desc(intr->src[1]).rows;
-         util_dynarray_append(&stores, intr->src[1].ssa);
+         nir_def **slot = util_dynarray_grow(&stores, nir_def *, 1);
+         if (!slot) {
+            util_dynarray_fini(&stores);
+            util_dynarray_fini(&loads);
+            return false;
+         }
+         *slot = intr->src[1].ssa;
       } else if (intr->intrinsic == nir_intrinsic_cmat_load) {
-         util_dynarray_append(&loads, intr->src[0].ssa);
-      } else if (intr->intrinsic != nir_intrinsic_barrier) {
-         continue;
+         nir_def **slot = util_dynarray_grow(&loads, nir_def *, 1);
+         if (!slot) {
+            util_dynarray_fini(&stores);
+            util_dynarray_fini(&loads);
+            return false;
+         }
+         *slot = intr->src[0].ssa;
       }
-      nir_instr_remove(instr);
    }
+
    assert(gran == 8 || gran == 16);
    assert(util_dynarray_num_elements(&stores, nir_def *) ==
           ex->src.rows * ex->src.cols / (gran * gran));
@@ -5417,26 +6185,132 @@ wg_split_exchange(struct wg_exchange *ex)
    unsigned bytes = glsl_base_type_bit_size(ex->src.element_type) / 8;
    unsigned step = AGX_CMAT_WG_SHARED_BYTES / (gran * ex->cols * bytes) * gran;
    assert(step > 0);
+
+   /* Pre-allocate every guard nir_if, split block, and GC instruction slab
+    * BEFORE removing the original stores, loads, and barriers so OOM leaves
+    * the exchange intact.
+    */
+   unsigned num_guards = 0;
+   uint64_t est_instrs = 0;
    for (unsigned r = 0; r < ex->rows; r += step) {
       unsigned height = MIN2(step, ex->rows - r);
-      wg_exchange_strip(&b, ex, stores.data, false, gran, r, height);
+      wg_exchange_strip_plan(ex, false, gran, r, height, &num_guards,
+                             &est_instrs);
+      est_instrs += 2; /* wg_barrier */
+      wg_exchange_strip_plan(ex, true, gran, r, height, &num_guards,
+                             &est_instrs);
+      if (r + height < ex->rows)
+         est_instrs += 2;
+   }
+
+   nir_cf_if_pool if_pool = {0};
+   if (num_guards > 0 &&
+       !nir_cf_if_pool_init(&if_pool, b.impl, num_guards,
+                            (unsigned)nir_block_num_preds(ex->end->block))) {
+      util_dynarray_fini(&stores);
+      util_dynarray_fini(&loads);
+      return false;
+   }
+   if (est_instrs > UINT32_MAX ||
+       !nir_shader_reserve_gc_instrs(b.shader, (unsigned)est_instrs)) {
+      nir_cf_if_pool_fini(&if_pool);
+      util_dynarray_fini(&stores);
+      util_dynarray_fini(&loads);
+      return false;
+   }
+
+   for (nir_instr *instr = nir_instr_next(ex->begin), *next;
+        instr != ex->end; instr = next) {
+      next = nir_instr_next(instr);
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_cmat_store ||
+          intr->intrinsic == nir_intrinsic_cmat_load ||
+          intr->intrinsic == nir_intrinsic_barrier)
+         nir_instr_remove(instr);
+   }
+   for (unsigned r = 0; r < ex->rows; r += step) {
+      unsigned height = MIN2(step, ex->rows - r);
+      wg_exchange_strip(&b, ex, stores.data, false, gran, r, height, &if_pool);
       wg_barrier(&b);
-      wg_exchange_strip(&b, ex, loads.data, true, gran, r, height);
+      wg_exchange_strip(&b, ex, loads.data, true, gran, r, height, &if_pool);
       /* The original trailing barrier protects the last strip. */
       if (r + height < ex->rows)
          wg_barrier(&b);
    }
+   assert(if_pool.used == if_pool.count);
+   nir_cf_if_pool_fini(&if_pool);
    util_dynarray_fini(&stores);
    util_dynarray_fini(&loads);
    nir_progress(true, b.impl, nir_metadata_none);
+   return true;
+}
+
+struct wg_impl_prep {
+   struct util_dynarray pre_vars;
+   unsigned pre_var_idx;
+   nir_cf_if_pool if_pool;
+};
+
+static bool
+wg_prep_push_var(nir_shader *nir, struct wg_impl_prep *prep,
+                 const struct glsl_type *type, const char *name)
+{
+   nir_variable *var = nir_local_variable_create_detached(nir, type, name);
+   if (!var)
+      return false;
+   nir_variable **slot = util_dynarray_grow(&prep->pre_vars, nir_variable *, 1);
+   if (!slot) {
+      nir_variable_destroy_detached(nir, var);
+      return false;
+   }
+   *slot = var;
+   return true;
+}
+
+static nir_variable *
+wg_take_pre_var(nir_function_impl *impl, struct wg_impl_prep *prep,
+                const struct glsl_type *expected_type)
+{
+   assert(prep->pre_var_idx <
+          util_dynarray_num_elements(&prep->pre_vars, nir_variable *));
+   nir_variable *var =
+      *util_dynarray_element(&prep->pre_vars, nir_variable *,
+                             prep->pre_var_idx++);
+   assert(var->type == expected_type);
+   nir_function_impl_add_variable(impl, var);
+   return var;
+}
+
+static void
+wg_preps_cleanup(nir_shader *nir, struct wg_impl_prep *preps,
+                 unsigned num_impls, bool free_unused_vars)
+{
+   if (!preps)
+      return;
+   for (unsigned i = 0; i < num_impls; ++i) {
+      if (free_unused_vars) {
+         unsigned n =
+            util_dynarray_num_elements(&preps[i].pre_vars, nir_variable *);
+         for (unsigned j = preps[i].pre_var_idx; j < n; ++j) {
+            nir_variable *v =
+               *util_dynarray_element(&preps[i].pre_vars, nir_variable *, j);
+            nir_variable_destroy_detached(nir, v);
+         }
+      }
+      util_dynarray_fini(&preps[i].pre_vars);
+      nir_cf_if_pool_fini(&preps[i].if_pool);
+   }
 }
 
 static bool
 lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
-                struct util_dynarray *exchanges, bool robust_ssbo)
+                struct util_dynarray *exchanges, bool robust_ssbo, bool *oom)
 {
    *sg_m_out = 1;
    *sg_n_out = 1;
+   *oom = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE ||
        !nir->info.cs.has_cooperative_matrix ||
        nir->info.workgroup_size_variable)
@@ -5445,25 +6319,53 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
    struct util_dynarray descs;
    util_dynarray_init(&descs, NULL);
    bool has_wg = false;
+   bool descs_oom = false;
    nir_foreach_variable_in_shader(var, nir)
-      has_wg |= wg_type_collect(var->type, &descs);
+      has_wg |= wg_type_collect(var->type, &descs, &descs_oom);
+   if (descs_oom) {
+      util_dynarray_fini(&descs);
+      *oom = true;
+      return false;
+   }
 
    /* An unused private matrix can rule out a finer partition of the
     * matrices actually loaded. Only revisit the shader variables when
     * there are workgroup matrices among them and we removed something.
+    * Propagate OOM from dead-variable collection rather than silently
+    * retaining an unused conflicting matrix during grid selection.
     */
    bool progress = false;
-   if (has_wg && nir_remove_dead_variables(nir, nir_var_shader_temp, NULL)) {
-      progress = true;
-      util_dynarray_clear(&descs);
-      has_wg = false;
-      nir_foreach_variable_in_shader(var, nir)
-         has_wg |= wg_type_collect(var->type, &descs);
+   if (has_wg) {
+      bool dead_oom = false;
+      bool removed = nir_remove_dead_variables_checked(
+         nir, nir_var_shader_temp, NULL, &dead_oom);
+      if (dead_oom) {
+         util_dynarray_fini(&descs);
+         *oom = true;
+         return false;
+      }
+      if (removed) {
+         progress = true;
+         util_dynarray_clear(&descs);
+         has_wg = false;
+         nir_foreach_variable_in_shader(var, nir)
+            has_wg |= wg_type_collect(var->type, &descs, &descs_oom);
+         if (descs_oom) {
+            util_dynarray_fini(&descs);
+            *oom = true;
+            return progress;
+         }
+      }
    }
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_function_temp_variable(var, impl)
-         has_wg |= wg_type_collect(var->type, &descs);
+         has_wg |= wg_type_collect(var->type, &descs, &descs_oom);
+      if (descs_oom) {
+         util_dynarray_fini(&descs);
+         *oom = true;
+         return progress;
+      }
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_intrinsic) {
@@ -5472,7 +6374,14 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                    intr->intrinsic == nir_intrinsic_cmat_get_coordinate) {
                   struct glsl_cmat_description d = nir_intrinsic_cmat_desc(intr);
                   if (d.scope == SCOPE_WORKGROUP) {
-                     util_dynarray_append(&descs, d);
+                     struct glsl_cmat_description *slot = util_dynarray_grow(
+                        &descs, struct glsl_cmat_description, 1);
+                     if (!slot) {
+                        util_dynarray_fini(&descs);
+                        *oom = true;
+                        return progress;
+                     }
+                     *slot = d;
                      has_wg = true;
                   }
                }
@@ -5562,41 +6471,135 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
       return progress;
 
    unsigned sg_m = best_sg_m, sg_n = best_sg_n;
-   *sg_m_out = sg_m;
-   *sg_n_out = sg_n;
 
    /* Record original SCOPE_WORKGROUP descriptions for every cmat deref and
-    * compute the maximum shared scratch size needed across the shader.
+    * compute the maximum shared scratch size needed across the shader BEFORE
+    * mutating *sg_m_out / *sg_n_out or the shader IR.
     */
    void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx) {
+      *oom = true;
+      return progress;
+   }
    struct hash_table *orig_descs = _mesa_pointer_hash_table_create(mem_ctx);
+   struct hash_table *wg_types = _mesa_pointer_hash_table_create(mem_ctx);
+   if (!orig_descs || !wg_types) {
+      ralloc_free(mem_ctx);
+      *oom = true;
+      return progress;
+   }
    unsigned max_scratch_bytes = 0;
+   unsigned num_split_exchanges = 0;
+
+   bool remap_oom = false;
+   nir_foreach_variable_in_shader(var, nir) {
+      wg_remap_type(wg_types, var->type, sg_m, sg_n, &remap_oom);
+      if (remap_oom) {
+         ralloc_free(mem_ctx);
+         *oom = true;
+         return progress;
+      }
+   }
 
    nir_foreach_function_impl(impl, nir) {
+      nir_foreach_function_temp_variable(var, impl) {
+         wg_remap_type(wg_types, var->type, sg_m, sg_n, &remap_oom);
+         if (remap_oom) {
+            ralloc_free(mem_ctx);
+            *oom = true;
+            return progress;
+         }
+      }
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_deref)
                continue;
             nir_deref_instr *deref = nir_instr_as_deref(instr);
+            wg_remap_type(wg_types, deref->type, sg_m, sg_n, &remap_oom);
+            if (remap_oom) {
+               ralloc_free(mem_ctx);
+               *oom = true;
+               return progress;
+            }
             if (glsl_type_is_cmat(deref->type)) {
                const struct glsl_cmat_description *d =
                   glsl_get_cmat_description(deref->type);
                if (d->scope == SCOPE_WORKGROUP) {
                   struct glsl_cmat_description *copy =
                      ralloc(mem_ctx, struct glsl_cmat_description);
+                  if (!copy) {
+                     ralloc_free(mem_ctx);
+                     *oom = true;
+                     return progress;
+                  }
                   *copy = *d;
-                  _mesa_hash_table_insert(orig_descs, deref, copy);
+                  if (!_mesa_hash_table_insert(orig_descs, deref, copy)) {
+                     ralloc_free(mem_ctx);
+                     *oom = true;
+                     return progress;
+                  }
                }
             }
          }
       }
    }
 
+   unsigned num_impls = 0;
+   nir_foreach_function_impl(impl, nir)
+      num_impls++;
+
+   struct wg_impl_prep *preps =
+      num_impls ? rzalloc_array(mem_ctx, struct wg_impl_prep, num_impls) : NULL;
+   if (num_impls && !preps) {
+      ralloc_free(mem_ctx);
+      *oom = true;
+      return progress;
+   }
+   for (unsigned i = 0; i < num_impls; ++i)
+      util_dynarray_init(&preps[i].pre_vars, NULL);
+
+   uint64_t est_instrs = 0;
+   nir_variable *scratch = NULL;
+   unsigned prep_idx = 0;
+
    nir_foreach_function_impl(impl, nir) {
+      struct wg_impl_prep *prep = &preps[prep_idx];
+      uint64_t num_ifs = 0;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_cmat_get_coordinate) {
+                  struct glsl_cmat_description d = nir_intrinsic_cmat_desc(intr);
+                  if (d.scope == SCOPE_WORKGROUP && (sg_m > 1 || sg_n > 1))
+                     est_instrs += 12;
+                  continue;
+               }
+               if (intr->intrinsic == nir_intrinsic_cmat_load ||
+                   intr->intrinsic == nir_intrinsic_cmat_store) {
+                  const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
+                  struct glsl_cmat_description orig;
+                  if (wg_lookup_orig_desc(orig_descs, intr->src[!is_load], &orig) &&
+                      (sg_m > 1 || sg_n > 1)) {
+                     nir_deref_instr *addr_deref =
+                        nir_src_as_deref(intr->src[is_load]);
+                     bool has_in_bounds =
+                        robust_ssbo && addr_deref->def.bit_size == 32 &&
+                        nir_deref_mode_is(addr_deref, nir_var_mem_ssbo);
+                     if (is_load) {
+                        if (has_in_bounds)
+                           num_ifs++;
+                     } else {
+                        if ((orig.use == GLSL_CMAT_USE_A && sg_n > 1) ||
+                            (orig.use == GLSL_CMAT_USE_B && sg_m > 1))
+                           num_ifs++;
+                        if (has_in_bounds)
+                           num_ifs++;
+                     }
+                     est_instrs += 40;
+                  }
+                  continue;
+               }
                bool transpose = intr->intrinsic == nir_intrinsic_cmat_transpose;
                if (transpose || intr->intrinsic == nir_intrinsic_cmat_convert) {
                   struct glsl_cmat_description dst_d, src_d;
@@ -5613,19 +6616,52 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                       * Flexible lowering only splits the entry point.
                       */
                      unsigned bytes = src_d.rows * src_d.cols * elem_bytes;
-                     if (bytes > AGX_CMAT_WG_SHARED_BYTES &&
-                         (!impl->function->is_entrypoint ||
-                          src_d.use != GLSL_CMAT_USE_ACCUMULATOR ||
-                          tile_gran * src_d.cols * elem_bytes > AGX_CMAT_WG_SHARED_BYTES)) {
-                        ralloc_free(mem_ctx);
-                        return progress;
+                     if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                        if (!impl->function->is_entrypoint ||
+                            src_d.use != GLSL_CMAT_USE_ACCUMULATOR ||
+                            tile_gran * src_d.cols * elem_bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                           wg_preps_cleanup(nir, preps, num_impls, true);
+                           ralloc_free(mem_ctx);
+                           return progress;
+                        }
+                        num_split_exchanges++;
                      }
                      max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
+                     if ((src_d.use == GLSL_CMAT_USE_A && sg_n > 1) ||
+                         (src_d.use == GLSL_CMAT_USE_B && sg_m > 1))
+                        num_ifs++;
+                     est_instrs += 44;
+                     /* Pre-create any intermediate cmat type and detached temp
+                      * variable before IR mutation.
+                      */
+                     if (dst_d.element_type != src_d.element_type) {
+                        unsigned dst_bits =
+                           glsl_base_type_bit_size(dst_d.element_type);
+                        unsigned src_bits =
+                           glsl_base_type_bit_size(src_d.element_type);
+                        bool conv_before = dst_bits < src_bits;
+                        struct glsl_cmat_description tmp_d =
+                           wg_sub_desc(conv_before ? src_d : dst_d, sg_m, sg_n);
+                        tmp_d.element_type =
+                           conv_before ? dst_d.element_type : src_d.element_type;
+                        const struct glsl_type *tmp_t = glsl_cmat_type(&tmp_d);
+                        if (!tmp_t ||
+                            !wg_prep_push_var(
+                               nir, prep, tmp_t,
+                               conv_before ? "cmat_wg_conv_pre"
+                                           : "cmat_wg_conv_post"))
+                           goto wg_oom;
+                     }
                   }
                }
             } else if (instr->type == nir_instr_type_cmat_call) {
                nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
-               if (call->op == nir_cmat_call_op_reduce) {
+               if (call->op == nir_cmat_call_op_per_element_op) {
+                  struct glsl_cmat_description src_orig;
+                  if (wg_lookup_orig_desc(orig_descs, call->params[3], &src_orig) &&
+                      (sg_m > 1 || sg_n > 1))
+                     est_instrs += 12;
+               } else if (call->op == nir_cmat_call_op_reduce) {
                   struct glsl_cmat_description dst_d, src_d;
                   if (wg_lookup_orig_desc(orig_descs, call->params[0], &dst_d) &&
                       wg_lookup_orig_desc(orig_descs, call->params[1], &src_d)) {
@@ -5634,9 +6670,28 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                         glsl_base_type_bit_size(dst_d.element_type) / 8;
                      if ((flags & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
                          (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) {
-                        if (num_sg > 1)
+                        if (num_sg > 1) {
+                           struct glsl_cmat_description tile_d = {
+                              .element_type = dst_d.element_type,
+                              .scope = SCOPE_SUBGROUP,
+                              .rows = tile_gran,
+                              .cols = tile_gran,
+                              .use = dst_d.use,
+                           };
+                           const struct glsl_type *tile_t = glsl_cmat_type(&tile_d);
+                           if (!tile_t ||
+                               !wg_prep_push_var(nir, prep, tile_t, "cmat_wg_red_all") ||
+                               !wg_prep_push_var(nir, prep, tile_t, "cmat_wg_red_acc"))
+                              goto wg_oom;
+                           for (unsigned k = 1; k < num_sg; ++k) {
+                              if (!wg_prep_push_var(nir, prep, tile_t, "cmat_wg_red_pk"))
+                                 goto wg_oom;
+                           }
+                           num_ifs++;
+                           est_instrs += 32 + (uint64_t)num_sg * 16;
                            max_scratch_bytes = MAX2(max_scratch_bytes,
                                                     num_sg * elem_bytes);
+                        }
                      } else if ((flags & NIR_CMAT_REDUCE_ROW) && sg_n > 1) {
                         unsigned full = dst_d.rows * sg_n * tile_gran * elem_bytes;
                         unsigned bytes = full <= AGX_CMAT_WG_SHARED_BYTES
@@ -5647,18 +6702,60 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                          * than run past the bounded scratch.
                          */
                         if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                           wg_preps_cleanup(nir, preps, num_impls, true);
                            ralloc_free(mem_ctx);
                            return progress;
                         }
+                        struct glsl_cmat_description local_d_desc = {
+                           .element_type = dst_d.element_type,
+                           .scope = SCOPE_SUBGROUP,
+                           .rows = dst_d.rows / sg_m,
+                           .cols = tile_gran,
+                           .use = dst_d.use,
+                        };
+                        struct glsl_cmat_description dst_sub_d =
+                           wg_sub_desc(dst_d, sg_m, sg_n);
+                        const struct glsl_type *local_t = glsl_cmat_type(&local_d_desc);
+                        const struct glsl_type *dst_sub_t = glsl_cmat_type(&dst_sub_d);
+                        if (!local_t || !dst_sub_t ||
+                            !wg_prep_push_var(nir, prep, local_t, "cmat_wg_red_row") ||
+                            !wg_prep_push_var(nir, prep, dst_sub_t, "cmat_wg_row_acc"))
+                           goto wg_oom;
+                        for (unsigned k = 1; k < sg_n; ++k) {
+                           if (!wg_prep_push_var(nir, prep, dst_sub_t, "cmat_wg_row_pk"))
+                              goto wg_oom;
+                        }
+                        est_instrs += 32 + (uint64_t)sg_n * 16;
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      } else if ((flags & NIR_CMAT_REDUCE_COLUMN) && sg_m > 1) {
                         unsigned full = dst_d.cols * sg_m * tile_gran * elem_bytes;
                         unsigned bytes = full <= AGX_CMAT_WG_SHARED_BYTES
                                             ? full : dst_d.cols * sg_m * elem_bytes;
                         if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                           wg_preps_cleanup(nir, preps, num_impls, true);
                            ralloc_free(mem_ctx);
                            return progress;
                         }
+                        struct glsl_cmat_description local_d_desc = {
+                           .element_type = dst_d.element_type,
+                           .scope = SCOPE_SUBGROUP,
+                           .rows = tile_gran,
+                           .cols = dst_d.cols / sg_n,
+                           .use = dst_d.use,
+                        };
+                        struct glsl_cmat_description dst_sub_d =
+                           wg_sub_desc(dst_d, sg_m, sg_n);
+                        const struct glsl_type *local_t = glsl_cmat_type(&local_d_desc);
+                        const struct glsl_type *dst_sub_t = glsl_cmat_type(&dst_sub_d);
+                        if (!local_t || !dst_sub_t ||
+                            !wg_prep_push_var(nir, prep, local_t, "cmat_wg_red_col") ||
+                            !wg_prep_push_var(nir, prep, dst_sub_t, "cmat_wg_col_acc"))
+                           goto wg_oom;
+                        for (unsigned k = 1; k < sg_m; ++k) {
+                           if (!wg_prep_push_var(nir, prep, dst_sub_t, "cmat_wg_col_pk"))
+                              goto wg_oom;
+                        }
+                        est_instrs += 32 + (uint64_t)sg_m * 16;
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      }
                   }
@@ -5666,36 +6763,89 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
             }
          }
       }
+      if (num_ifs > UINT32_MAX ||
+          (num_ifs > 0 &&
+           !nir_cf_if_pool_init(&prep->if_pool, impl, (unsigned)num_ifs,
+                                nir_impl_max_block_preds(impl))))
+         goto wg_oom;
+      prep_idx++;
    }
 
-   nir_variable *scratch = NULL;
+   if (num_split_exchanges > 0) {
+      if (num_split_exchanges > UINT_MAX / sizeof(struct wg_exchange) ||
+          exchanges->size >
+             UINT_MAX -
+                num_split_exchanges * (unsigned)sizeof(struct wg_exchange) ||
+          !util_dynarray_ensure_cap(
+             exchanges,
+             exchanges->size +
+                num_split_exchanges * (unsigned)sizeof(struct wg_exchange)))
+         goto wg_oom;
+   }
+
    if (max_scratch_bytes > 0) {
       unsigned bytes = MIN2(max_scratch_bytes, AGX_CMAT_WG_SHARED_BYTES);
       unsigned dwords = DIV_ROUND_UP(bytes, 4);
-      scratch = nir_variable_create(
-         nir, nir_var_mem_shared,
-         glsl_array_type(glsl_uint_type(), dwords, 4), "cmat_wg_scratch");
+      const struct glsl_type *scratch_type =
+         glsl_array_type(glsl_uint_type(), dwords, 4);
+      if (!scratch_type)
+         goto wg_oom;
+      scratch = nir_variable_create_detached(nir, nir_var_mem_shared,
+                                             scratch_type, "cmat_wg_scratch");
+      if (!scratch)
+         goto wg_oom;
       scratch->data.how_declared = nir_var_hidden;
    }
 
-   /* Rewrite all SCOPE_WORKGROUP variable and deref types to SCOPE_SUBGROUP. */
+   if (est_instrs > UINT32_MAX ||
+       (est_instrs > 0 &&
+        !nir_shader_reserve_gc_instrs(nir, (unsigned)est_instrs)))
+      goto wg_oom;
+
+   /* Commit point: all types, variables, guard ifs, split blocks, exchange
+    * slots, and GC instruction slabs are prepared. Mutate with zero fallible
+    * allocations.
+    */
+   *sg_m_out = sg_m;
+   *sg_n_out = sg_n;
+
+   /* Rewrite all existing SCOPE_WORKGROUP variable and deref types to
+    * SCOPE_SUBGROUP using strictly lookup-only queries on the pre-populated
+    * wg_types table (zero allocations during IR mutation), BEFORE attaching
+    * the non-matrix cmat_wg_scratch variable.
+    */
    nir_foreach_variable_in_shader(var, nir)
-      var->type = wg_remap_type(var->type, sg_m, sg_n);
+      var->type = wg_lookup_remapped_type(wg_types, var->type, &remap_oom);
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_function_temp_variable(var, impl)
-         var->type = wg_remap_type(var->type, sg_m, sg_n);
+         var->type = wg_lookup_remapped_type(wg_types, var->type, &remap_oom);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_deref) {
                nir_deref_instr *deref = nir_instr_as_deref(instr);
-               deref->type = wg_remap_type(deref->type, sg_m, sg_n);
+               deref->type =
+                  wg_lookup_remapped_type(wg_types, deref->type, &remap_oom);
             }
          }
       }
    }
+   if (remap_oom) {
+      nir_variable_destroy_detached(nir, scratch);
+      wg_preps_cleanup(nir, preps, num_impls, true);
+      ralloc_free(mem_ctx);
+      nir_foreach_function_impl(impl, nir)
+         nir_progress(true, impl, nir_metadata_none);
+      *oom = true;
+      return true;
+   }
+
+   if (scratch)
+      nir_shader_add_variable(nir, scratch);
 
    /* Lower instructions operating on SCOPE_WORKGROUP matrices. */
+   unsigned impl_idx = 0;
    nir_foreach_function_impl(impl, nir) {
+      struct wg_impl_prep *prep = &preps[impl_idx++];
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block_safe(block, impl) {
          nir_foreach_instr_safe(instr, block) {
@@ -5745,7 +6895,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                      &delta32);
                   if (is_load) {
                      if (in_bounds) {
-                        nir_if *bounds_guard = nir_push_if(&b, in_bounds);
+                        nir_if *bounds_guard =
+                           nir_push_if_from_pool(&b, in_bounds, &prep->if_pool);
                         ptr = wg_build_ssbo_byte_ptr(&b, addr_deref,
                                                      orig.element_type,
                                                      delta32);
@@ -5767,9 +6918,12 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                         nir_src_rewrite(&intr->src[2], stride_elems);
                      }
                   } else {
-                     nir_if *guard = wg_push_store_guard(&b, orig, sg_m, sg_n);
+                     nir_if *guard = wg_push_store_guard(
+                        &b, orig, sg_m, sg_n, &prep->if_pool);
                      nir_if *bounds_guard =
-                        in_bounds ? nir_push_if(&b, in_bounds) : NULL;
+                        in_bounds
+                           ? nir_push_if_from_pool(&b, in_bounds, &prep->if_pool)
+                           : NULL;
                      if (in_bounds) {
                         ptr = wg_build_ssbo_byte_ptr(&b, addr_deref,
                                                      orig.element_type,
@@ -5812,8 +6966,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                      struct glsl_cmat_description tmp_d =
                         wg_sub_desc(src_orig, sg_m, sg_n);
                      tmp_d.element_type = xfer_type;
-                     nir_variable *tmp = nir_local_variable_create(
-                        impl, glsl_cmat_type(&tmp_d), "cmat_wg_conv_pre");
+                     nir_variable *tmp =
+                        wg_take_pre_var(impl, prep, glsl_cmat_type(&tmp_d));
                      store_deref = nir_build_deref_var(&b, tmp);
                      nir_cmat_convert(
                         &b, &store_deref->def, &src_deref->def,
@@ -5831,7 +6985,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                   nir_def *s_off = nir_iadd(&b, nir_imul(&b, s_row, stride), s_col);
                   nir_def *d_off = nir_iadd(&b, nir_imul(&b, d_row, stride), d_col);
 
-                  nir_if *guard = wg_push_store_guard(&b, src_orig, sg_m, sg_n);
+                  nir_if *guard = wg_push_store_guard(
+                     &b, src_orig, sg_m, sg_n, &prep->if_pool);
                   nir_deref_instr *s_ptr =
                      wg_scratch_ptr(&b, scratch, xfer_type, s_off);
                   nir_cmat_store(&b, &s_ptr->def, &store_deref->def, stride,
@@ -5845,8 +7000,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                      struct glsl_cmat_description tmp_d =
                         wg_sub_desc(dst_orig, sg_m, sg_n);
                      tmp_d.element_type = xfer_type;
-                     nir_variable *tmp = nir_local_variable_create(
-                        impl, glsl_cmat_type(&tmp_d), "cmat_wg_conv_post");
+                     nir_variable *tmp =
+                        wg_take_pre_var(impl, prep, glsl_cmat_type(&tmp_d));
                      load_deref = nir_build_deref_var(&b, tmp);
                   }
                   nir_deref_instr *d_ptr =
@@ -5866,7 +7021,10 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                         .rows = src_orig.rows, .cols = src_orig.cols,
                         .transpose = transpose,
                      };
-                     util_dynarray_append(exchanges, ex);
+                     struct wg_exchange *slot =
+                        util_dynarray_grow(exchanges, struct wg_exchange, 1);
+                     assert(slot != NULL);
+                     *slot = ex;
                   }
                   if (conv_after) {
                      nir_cmat_convert(
@@ -5915,8 +7073,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                         .cols = tile_gran,
                         .use = dst_orig.use,
                      };
-                     nir_variable *local_v = nir_local_variable_create(
-                        impl, glsl_cmat_type(&tile_d), "cmat_wg_red_all");
+                     const struct glsl_type *tile_t = glsl_cmat_type(&tile_d);
+                     nir_variable *local_v = wg_take_pre_var(impl, prep, tile_t);
                      nir_deref_instr *local_d = nir_build_deref_var(&b, local_v);
                      nir_cmat_call_instr *lred = nir_cmat_call_instr_create(
                         nir, nir_cmat_call_op_reduce, call->callee, NULL);
@@ -5928,8 +7086,9 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                      unsigned bits = glsl_base_type_bit_size(dst_orig.element_type);
                      nir_def *val = nir_cmat_extract(&b, bits, &local_d->def,
                                                      nir_imm_int(&b, 0));
-                     nir_if *lane0 = nir_push_if(
-                        &b, nir_ieq_imm(&b, nir_load_subgroup_invocation(&b), 0));
+                     nir_if *lane0 = nir_push_if_from_pool(
+                        &b, nir_ieq_imm(&b, nir_load_subgroup_invocation(&b), 0),
+                        &prep->if_pool);
                      nir_deref_instr *wptr = wg_scratch_ptr(
                         &b, scratch, dst_orig.element_type,
                         nir_load_subgroup_id(&b));
@@ -5937,15 +7096,13 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                      nir_pop_if(&b, lane0);
                      wg_barrier(&b);
 
-                     nir_variable *acc_v = nir_local_variable_create(
-                        impl, glsl_cmat_type(&tile_d), "cmat_wg_red_acc");
+                     nir_variable *acc_v = wg_take_pre_var(impl, prep, tile_t);
                      nir_deref_instr *acc_d = nir_build_deref_var(&b, acc_v);
                      nir_deref_instr *r0 = wg_scratch_ptr(
                         &b, scratch, dst_orig.element_type, nir_imm_int(&b, 0));
                      nir_cmat_construct(&b, &acc_d->def, nir_load_deref(&b, r0));
                      for (unsigned k = 1; k < num_sg; ++k) {
-                        nir_variable *pk_v = nir_local_variable_create(
-                           impl, glsl_cmat_type(&tile_d), "cmat_wg_red_pk");
+                        nir_variable *pk_v = wg_take_pre_var(impl, prep, tile_t);
                         nir_deref_instr *pk_d = nir_build_deref_var(&b, pk_v);
                         nir_deref_instr *rk = wg_scratch_ptr(
                            &b, scratch, dst_orig.element_type, nir_imm_int(&b, k));
@@ -5978,8 +7135,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                         .cols = tile_gran,
                         .use = dst_orig.use,
                      };
-                     nir_variable *local_v = nir_local_variable_create(
-                        impl, glsl_cmat_type(&local_d_desc), "cmat_wg_red_row");
+                     nir_variable *local_v =
+                        wg_take_pre_var(impl, prep, glsl_cmat_type(&local_d_desc));
                      nir_deref_instr *local_d = nir_build_deref_var(&b, local_v);
                      nir_cmat_call_instr *lred = nir_cmat_call_instr_create(
                         nir, nir_cmat_call_op_reduce, call->callee, NULL);
@@ -6002,9 +7159,9 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
 
                      struct glsl_cmat_description dst_sub_d =
                         wg_sub_desc(dst_orig, sg_m, sg_n);
+                     const struct glsl_type *dst_sub_t = glsl_cmat_type(&dst_sub_d);
                      nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
-                     nir_variable *acc_v = nir_local_variable_create(
-                        impl, glsl_cmat_type(&dst_sub_d), "cmat_wg_row_acc");
+                     nir_variable *acc_v = wg_take_pre_var(impl, prep, dst_sub_t);
                      nir_deref_instr *acc_d = nir_build_deref_var(&b, acc_v);
                      for (unsigned k = 0; k < sg_n; ++k) {
                         nir_def *k_slot = nir_imul_imm(
@@ -6017,8 +7174,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                                          nir_imm_int(&b, 0),
                                          .matrix_layout = GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
                         } else {
-                           nir_variable *pk_v = nir_local_variable_create(
-                              impl, glsl_cmat_type(&dst_sub_d), "cmat_wg_row_pk");
+                           nir_variable *pk_v =
+                              wg_take_pre_var(impl, prep, dst_sub_t);
                            nir_deref_instr *pk_d = nir_build_deref_var(&b, pk_v);
                            nir_cmat_load(&b, &pk_d->def, &rptr->def,
                                          nir_imm_int(&b, 0),
@@ -6051,8 +7208,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                         .cols = n_sub,
                         .use = dst_orig.use,
                      };
-                     nir_variable *local_v = nir_local_variable_create(
-                        impl, glsl_cmat_type(&local_d_desc), "cmat_wg_red_col");
+                     nir_variable *local_v =
+                        wg_take_pre_var(impl, prep, glsl_cmat_type(&local_d_desc));
                      nir_deref_instr *local_d = nir_build_deref_var(&b, local_v);
                      nir_cmat_call_instr *lred = nir_cmat_call_instr_create(
                         nir, nir_cmat_call_op_reduce, call->callee, NULL);
@@ -6075,9 +7232,9 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
 
                      struct glsl_cmat_description dst_sub_d =
                         wg_sub_desc(dst_orig, sg_m, sg_n);
+                     const struct glsl_type *dst_sub_t = glsl_cmat_type(&dst_sub_d);
                      nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
-                     nir_variable *acc_v = nir_local_variable_create(
-                        impl, glsl_cmat_type(&dst_sub_d), "cmat_wg_col_acc");
+                     nir_variable *acc_v = wg_take_pre_var(impl, prep, dst_sub_t);
                      nir_deref_instr *acc_d = nir_build_deref_var(&b, acc_v);
                      for (unsigned k = 0; k < sg_m; ++k) {
                         nir_def *k_slot = nir_imul_imm(
@@ -6089,8 +7246,8 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                                          nir_imm_int(&b, 0),
                                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                         } else {
-                           nir_variable *pk_v = nir_local_variable_create(
-                              impl, glsl_cmat_type(&dst_sub_d), "cmat_wg_col_pk");
+                           nir_variable *pk_v =
+                              wg_take_pre_var(impl, prep, dst_sub_t);
                            nir_deref_instr *pk_d = nir_build_deref_var(&b, pk_v);
                            nir_cmat_load(&b, &pk_d->def, &rptr->def,
                                          nir_imm_int(&b, 0),
@@ -6113,11 +7270,72 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
             }
          }
       }
+      assert(prep->pre_var_idx ==
+             util_dynarray_num_elements(&prep->pre_vars, nir_variable *));
+      assert(prep->if_pool.used == prep->if_pool.count);
       nir_progress(true, impl, nir_metadata_none);
    }
 
+   wg_preps_cleanup(nir, preps, num_impls, false);
    ralloc_free(mem_ctx);
    return true;
+
+wg_oom:
+   nir_variable_destroy_detached(nir, scratch);
+   wg_preps_cleanup(nir, preps, num_impls, true);
+   ralloc_free(mem_ctx);
+   *oom = true;
+   if (!progress)
+      nir_shader_preserve_all_metadata(nir);
+   return progress;
+}
+
+bool
+agx_nir_lower_cmat_dimensions_checked(nir_shader *nir, unsigned *sg_m,
+                                      unsigned *sg_n, bool *pairing,
+                                      bool allow_pairing, bool robust_ssbo,
+                                      bool *oom)
+{
+   if (oom)
+      *oom = false;
+   if (pairing)
+      *pairing = false;
+   struct util_dynarray exchanges;
+   util_dynarray_init(&exchanges, NULL);
+   bool local_oom = false;
+   bool wg = lower_workgroup(nir, sg_m, sg_n, &exchanges, robust_ssbo,
+                             &local_oom);
+   if (local_oom) {
+      util_dynarray_fini(&exchanges);
+      if (oom)
+         *oom = true;
+      if (!wg)
+         nir_shader_preserve_all_metadata(nir);
+      return wg;
+   }
+   bool split = agx_nir_lower_cmat_flexible_checked(
+      nir, pairing, allow_pairing, robust_ssbo, &local_oom);
+   if (local_oom) {
+      util_dynarray_fini(&exchanges);
+      if (oom)
+         *oom = true;
+      return wg || split;
+   }
+   /* An unsplittable matrix is rejected by agx_nir_cmat_supported.
+    * Only visit the per-tile accesses if splitting actually ran.
+    */
+   if (split) {
+      util_dynarray_foreach(&exchanges, struct wg_exchange, ex) {
+         if (!wg_split_exchange(ex)) {
+            local_oom = true;
+            break;
+         }
+      }
+   }
+   util_dynarray_fini(&exchanges);
+   if (local_oom && oom)
+      *oom = true;
+   return wg || split;
 }
 
 bool
@@ -6125,20 +7343,13 @@ agx_nir_lower_cmat_dimensions(nir_shader *nir, unsigned *sg_m, unsigned *sg_n,
                               bool *pairing, bool allow_pairing,
                               bool robust_ssbo)
 {
-   struct util_dynarray exchanges;
-   util_dynarray_init(&exchanges, NULL);
-   bool wg = lower_workgroup(nir, sg_m, sg_n, &exchanges, robust_ssbo);
-   bool split =
-      agx_nir_lower_cmat_flexible(nir, pairing, allow_pairing, robust_ssbo);
-   /* An unsplittable matrix is rejected by agx_nir_cmat_supported.
-    * Only visit the per-tile accesses if splitting actually ran.
-    */
-   if (split) {
-      util_dynarray_foreach(&exchanges, struct wg_exchange, ex)
-         wg_split_exchange(ex);
-   }
-   util_dynarray_fini(&exchanges);
-   return wg || split;
+   bool oom = false;
+   bool progress = agx_nir_lower_cmat_dimensions_checked(nir, sg_m, sg_n,
+                                                         pairing, allow_pairing,
+                                                         robust_ssbo, &oom);
+   if (unlikely(oom))
+      abort();
+   return progress;
 }
 
 static bool

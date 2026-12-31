@@ -21423,6 +21423,27 @@ hk_g17p_mono_log(struct hk_device *dev, const struct hk_shader *shader,
                   ekey->link.write_s, ekey->nr_samples);
 }
 
+/* Only edit the private monolithic candidate. Allocation failures are
+ * transient and must not populate the disk cache with a refusal.
+ */
+bool
+hk_nir_inline_epilog(nir_function_impl *impl, const nir_function_impl *epilog)
+{
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   if (!remap)
+      return false;
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   bool ok = nir_inline_function_impl_checked(&b, epilog, NULL, remap, NULL);
+   _mesa_hash_table_destroy(remap, NULL);
+   if (!ok)
+      return false;
+
+   nir_index_ssa_defs(impl);
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
 static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
@@ -21757,14 +21778,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       }
    }
 
-   {
-      struct hash_table *remap = _mesa_pointer_hash_table_create(mem);
-      nir_builder b = nir_builder_at(nir_after_impl(impl));
-      nir_inline_function_impl(&b, eb.impl, NULL, remap);
-      /* The inlined definitions keep the epilog's SSA indices. */
-      nir_index_ssa_defs(impl);
-      nir_progress(true, impl, nir_metadata_none);
-   }
+   if (!hk_nir_inline_epilog(impl, eb.impl))
+      HK_MONO_FAIL("epilog inlining allocation");
    nir->info.outputs_read |= eb.shader->info.outputs_read;
    nir->info.outputs_written |= eb.shader->info.outputs_written;
    nir->info.fs.uses_fbfetch_output |= eb.shader->info.fs.uses_fbfetch_output;
@@ -22260,13 +22275,8 @@ hk_g17p_local_read_inline_epilog_part(
       }
    }
 
-   {
-      struct hash_table *remap = _mesa_pointer_hash_table_create(mem);
-      nir_builder b = nir_builder_at(nir_after_impl(impl));
-      nir_inline_function_impl(&b, eb.impl, NULL, remap);
-      nir_index_ssa_defs(impl);
-      nir_progress(true, impl, nir_metadata_none);
-   }
+   if (!hk_nir_inline_epilog(impl, eb.impl))
+      HK_LR_FAIL("epilog inlining allocation");
    nir->info.outputs_read |= eb.shader->info.outputs_read;
    nir->info.outputs_written |= eb.shader->info.outputs_written;
    nir->info.fs.uses_fbfetch_output |= eb.shader->info.fs.uses_fbfetch_output;

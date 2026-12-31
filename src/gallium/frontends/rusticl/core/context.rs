@@ -514,7 +514,7 @@ impl Context {
             match dev.optimize_buffer_fill(&pattern, svm_ptr, size) {
                 DeviceFillBuffer::Meta(pattern) => {
                     Platform::get()
-                        .meta
+                        .meta()?
                         .clear_svm(dev, svm_ptr, pattern.to_vec(), size)
                 }
                 DeviceFillBuffer::Clear(pattern) => Ok(Box::new(move |cl_ctx, ctx| {

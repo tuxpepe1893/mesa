@@ -3117,13 +3117,18 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
          if (dev->host_qcopy_enabled &&
-             p_atomic_read(&mem->has_qcopy_dst_binding))
+             p_atomic_read(&mem->has_qcopy_dst_binding)) {
+            p_atomic_inc(&mem->qcopy_alias_gen);
             p_atomic_inc(&dev->qcopy_alias_gen);
+         }
       }
       if (dev->host_qcopy_enabled &&
           (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
-          unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-         hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+          unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+         hk_device_wait_host_qcopy_dst_range(
+            dev, mem->bo, hk_device_memory_addr(mem) + bo_offset_B,
+            plane->layout.size_B);
+      }
    }
 
    return true;

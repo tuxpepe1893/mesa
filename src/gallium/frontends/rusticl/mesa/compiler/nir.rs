@@ -301,10 +301,12 @@ impl NirShader {
         nir_pass!(self, nir_opt_dead_cf);
     }
 
-    pub fn inline(&mut self, libclc: &NirShader) {
+    pub fn inline(&mut self, libclc: &NirShader) -> bool {
         nir_pass!(self, nir_lower_returns);
         nir_pass!(self, nir_link_shader_functions, libclc.nir.as_ptr());
-        nir_pass!(self, nir_inline_functions);
+        let mut oom = false;
+        nir_pass!(self, nir_inline_functions_checked, &mut oom as *mut bool);
+        !oom
     }
 
     pub fn fully_linked(&self) -> bool {

@@ -332,6 +332,111 @@ test_variants(struct fixture *f)
    vk_shader_destroy(&f->dev->vk, &vs->vk, &f->dev->vk.alloc);
 }
 
+/* The coverage probe clones the front-end shader before the XFB stride
+ * reaches shader_info. The mandatory hardware variant clones it after
+ * nir_io_add_intrinsic_xfb_info has converted the byte stride to dwords.
+ * Match the exact original layout and phase, independent of how many
+ * successful coverage probes the compiler needs.
+ */
+static const nir_xfb_info *fail_xfb_copy;
+static unsigned fail_stride;
+
+__typeof__(ralloc_memdup) __real_ralloc_memdup, __wrap_ralloc_memdup;
+
+void *
+__wrap_ralloc_memdup(const void *ctx, const void *mem, size_t n)
+{
+   if (fail_xfb_copy && mem == fail_xfb_copy) {
+      const nir_shader *copy = ctx;
+      CHECK(n == nir_xfb_info_size(2));
+      CHECK(copy->info.stage == MESA_SHADER_VERTEX);
+      if (copy->info.xfb_stride[0] == fail_stride) {
+         fail_xfb_copy = NULL;
+         return NULL;
+      }
+   }
+   return __real_ralloc_memdup(ctx, mem, n);
+}
+
+static nir_shader *
+build_xfb_triangle(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fullscreen XFB triangle");
+   b.shader->info.internal = false;
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_def *lo = nir_imm_float(&b, -1), *hi = nir_imm_float(&b, 3);
+   nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, id, 1), hi, lo);
+   nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), hi, lo);
+   nir_def *pos = nir_vec4(&b, x, y, nir_imm_float(&b, 0), nir_imm_float(&b, 1));
+   nir_xfb_info *xfb = rzalloc_size(b.shader, nir_xfb_info_size(2));
+   CHECK(xfb);
+   xfb->buffers_written = xfb->streams_written = 1;
+   xfb->buffers[0].stride = 32;
+   xfb->buffers[0].varying_count = xfb->output_count = 2;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_vec4_type(), i ? "color" : "gl_Position");
+      var->data.location = i ? VARYING_SLOT_VAR0 : VARYING_SLOT_POS;
+      nir_store_var(&b, var, i ? nir_replicate(&b, x, 4) : pos, 0xf);
+      xfb->outputs[i] = (nir_xfb_output_info){
+         .location = var->data.location,
+         .offset = i * 16,
+         .component_mask = 0xf,
+      };
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+   b.shader->xfb_info = xfb;
+   b.shader->info.has_transform_feedback_varyings = true;
+   return b.shader;
+}
+
+static void
+test_xfb_clone_oom(struct fixture *f)
+{
+   enum { COVERAGE, HARDWARE, RETRY };
+   for (unsigned phase = COVERAGE; phase <= RETRY; ++phase) {
+      nir_shader *nir = build_xfb_triangle();
+      hk_device_shader_ops.preprocess_nir(&f->pdev->vk, nir,
+                                          &vk_robustness_disabled);
+      CHECK(nir->xfb_info && nir->info.xfb_stride[0] == 0);
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_VERTEX,
+         .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .nir = nir,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct vk_shader *shader = NULL;
+      fail_xfb_copy = phase == RETRY ? NULL : nir->xfb_info;
+      fail_stride = phase == HARDWARE ? 8 : 0;
+      VkResult result = hk_device_shader_ops.compile(
+         &f->dev->vk, 1, &info, NULL, NULL, &f->dev->vk.alloc, &shader);
+      CHECK(!fail_xfb_copy);
+      if (phase == HARDWARE) {
+         CHECK(result == VK_ERROR_OUT_OF_HOST_MEMORY && !shader);
+         continue;
+      }
+
+      CHECK(result == VK_SUCCESS && shader);
+      struct hk_api_shader *vs = container_of(shader, struct hk_api_shader, vk);
+      const struct hk_shader_info *hw = &vs->variants[HK_VS_VARIANT_HW].info;
+      CHECK(!!(hw->vs.covers_clip_mask & HK_VS_COVER_TRI3_BIT) == (phase == RETRY));
+      for (unsigned v = 0; v < HK_VS_VARIANTS; ++v) {
+         const struct hk_shader_info *meta = &vs->variants[v].info;
+         CHECK(vs->variants[v].compiled && meta->xfb_stride[0] == 8);
+         CHECK(meta->xfb_info.output_count == 2);
+         CHECK(meta->xfb_info.buffers[0].stride == 32);
+         CHECK(meta->xfb_outputs[0].location == VARYING_SLOT_POS);
+         CHECK(meta->xfb_outputs[1].location == VARYING_SLOT_VAR0);
+         for (unsigned i = 0; i < 2; ++i) {
+            CHECK(meta->xfb_outputs[i].offset == 16 * i);
+            CHECK(meta->xfb_outputs[i].component_mask == 0xf);
+         }
+      }
+      vk_shader_destroy(&f->dev->vk, shader, &f->dev->vk.alloc);
+   }
+}
+
 static nir_shader *
 build_cs_rq(bool candidates)
 {
@@ -432,6 +537,8 @@ main(void)
       fprintf(stderr, "%s\n", agx_chip_name(chips[i]));
       struct fixture f;
       fixture_init(&f, chips[i]);
+      if (chips[i] == AGX_CHIP_G16G)
+         test_xfb_clone_oom(&f);
       test_variants(&f);
       test_compute_rq_compact_detection(&f);
       fixture_fini(&f);

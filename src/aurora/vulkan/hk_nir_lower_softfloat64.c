@@ -11,6 +11,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
+#include "compiler/nir/nir_softfloat.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "util/bitset.h"
 #include "util/macros.h"
@@ -367,7 +368,12 @@ hk_create_softfloat64_shader(void)
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
-   NIR_PASS(_, nir, nir_inline_functions);
+   bool inline_oom = false;
+   NIR_PASS(_, nir, nir_inline_functions_checked, &inline_oom);
+   if (inline_oom) {
+      ralloc_free(nir);
+      return NULL;
+   }
    nir_remove_non_exported(nir);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_deref);
@@ -2764,8 +2770,11 @@ lower_softfloat64_impl(nir_shader *nir, const nir_shader *softfp64)
    /* Inline float64.glsl implementations for all remaining FP64 primitives. */
    do {
       progress = false;
-      NIR_PASS(progress, nir, nir_lower_doubles, softfp64,
-               nir_lower_fp64_full_software);
+      bool oom = false;
+      NIR_PASS(progress, nir, nir_lower_doubles_checked, softfp64,
+               nir_lower_fp64_full_software, &oom);
+      if (oom)
+         return false;
    } while (progress);
 
    /* Clean up the inlined softfp64 helper temporaries and dead branches. */
@@ -2803,14 +2812,16 @@ hk_ensure_softfloat64(struct hk_physical_device *pdev)
 }
 
 bool
-hk_nir_lower_softfloat64(struct hk_device *dev, nir_shader *nir)
+hk_nir_lower_softfloat64(struct hk_device *dev, nir_shader *nir, bool *progress)
 {
    if (!hk_nir_uses_float64(nir))
-      return false;
+      return true;
 
    const nir_shader *lib = hk_ensure_softfloat64(hk_device_physical(dev));
-   if (!lib)
+   if (!lib || !lower_softfloat64_impl(nir, lib))
       return false;
 
-   return lower_softfloat64_impl(nir, lib);
+   if (progress)
+      *progress = true;
+   return true;
 }

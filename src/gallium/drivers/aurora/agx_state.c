@@ -14,6 +14,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx3_graphics_program.h"
+#include "aurora/compiler/agx3_pixel_core.h"
 #include "aurora/vulkan/hk_ioto_patch.h"
 #include "aurora/compiler/agx3_reencode_cache.h"
 #include "aurora/compiler/agx3_transcode.h"
@@ -3423,21 +3424,29 @@ agx_epilog_tile_partitions(const struct agx_fs_epilog_key *epilog,
       BITSET_ZERO(key->g17p_tile_partitions);
 }
 
-static bool
-agx_nir_has_local_pixel_load(const nir_shader *nir)
+static uint8_t
+agx_nir_local_read_classes(const nir_shader *nir)
 {
+   uint8_t classes = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_load_local_pixel_agx)
-               return true;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_local_pixel_agx)
+               continue;
+
+            /* Match agx3_g17p_mrt_class_pair(): only RT1 and RT2 have
+             * dedicated pairs. The remaining targets share pair zero.
+             */
+            unsigned rt = nir_intrinsic_target(intr);
+            classes |= BITFIELD_BIT(rt < AGX3_G17P_MAX_COLOUR_PARTITIONS ? rt : 0);
          }
       }
    }
 
-   return false;
+   return classes;
 }
 
 /* Keep a fragment main's NIR and backend key as its backend compile takes
@@ -3706,7 +3715,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       !nir->info.fs.uses_sample_shading &&
       nir->info.fs.uses_fbfetch_output &&
       (!agx_chip_is_agx3d(dev->chip) || MAX2(nr_samples, 1) == 1) &&
-      agx_nir_has_local_pixel_load(nir);
+      agx_nir_local_read_classes(nir);
    if (local_read_inline ||
        (((agx_chip_native_agx3(dev->chip) &&
           agx_dev_native_graphics_preamble(dev)) ||
@@ -7167,17 +7176,20 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
  * the split link would build appended (agx_nir_inline_fs_epilog()), under the
  * main's own backend key. The program launches with its own uniform layout
  * and constant program (agx_fs_launch_shader()) and with *blend_constant_base
- * placed after them. Return NULL, which keeps the split link, for any shape
- * this does not admit or that does not compile.
+ * placed after them. Return NULL to keep the split link, except when
+ * *retry_local_read requests a fresh monolithic candidate. On that retry,
+ * report which classes the split link must cover if inlining is declined.
  */
 static struct agx_compiled_shader *
 agx_compile_inline_blend_fs(struct agx_context *ctx,
                             const struct agx_fast_link_key *key,
-                            uint16_t *blend_constant_base)
+                            uint16_t *blend_constant_base,
+                            bool *retry_local_read, uint8_t *read_classes)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    const struct agx_compiled_shader *main = key->main;
    const struct agx_fs_epilog_key *ekey = &key->epilog.fs;
+   *retry_local_read = false;
 
    /* Borealis's admission: no sample shading, spilled render targets or
     * external sample loop, and a main compiled for the epilog's sample count.
@@ -7240,9 +7252,17 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    NIR_PASS(_, eb.shader, agx_nir_lower_interpolation,
             agx_chip_uses_indexed_sampler_path(dev->chip));
 
-   if (!agx_inline_blend_epilog_admitted(eb.shader) ||
-       !agx_nir_inline_fs_epilog(nir, eb.shader))
+   if (!agx_inline_blend_epilog_admitted(eb.shader))
       goto out;
+
+   if (read_classes)
+      *read_classes = agx_nir_local_read_classes(nir);
+
+   bool oom;
+   if (!agx_nir_inline_fs_epilog(nir, eb.shader, &oom)) {
+      *retry_local_read = local_read && oom;
+      goto out;
+   }
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -7355,6 +7375,7 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
 
    struct agx_compiled_shader *prolog = NULL, *epilog = NULL;
    struct agx_compiled_shader *inline_fs = NULL;
+   uint8_t retry_read_classes = 0;
    uint16_t blend_constant_base = key->epilog.fs.blend_constant_base;
 
    /* Build the prolog/epilog now */
@@ -7368,7 +7389,19 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
 
       /* Blend inline where the main and the epilog admit it, else link the
        * split epilog. */
-      inline_fs = agx_compile_inline_blend_fs(ctx, key, &blend_constant_base);
+      bool retry_local_read;
+      inline_fs = agx_compile_inline_blend_fs(ctx, key, &blend_constant_base,
+                                              &retry_local_read, NULL);
+      if (retry_local_read) {
+         /* A split epilog can miss a partition read by the main. Retry
+          * from retained NIR once. A normal layout rejection on retry
+          * can still use a split link if it covers every read below.
+          */
+         inline_fs = agx_compile_inline_blend_fs(
+            ctx, key, &blend_constant_base, &retry_local_read, &retry_read_classes);
+         if (!inline_fs && (retry_local_read || !retry_read_classes))
+            return NULL;
+      }
 
       /* A multisampled G17G epilog stores through the coverage register as
        * G17P's does: Apple's 4x fragment reads SR39 and names it in LSTCOL
@@ -7443,6 +7476,17 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    }
 
    if (so->type == MESA_SHADER_FRAGMENT) {
+      /* The loader holds pair zero for an empty class mask. Refuse a
+       * split program that would release any fetched partition early.
+       */
+      if (!inline_fs && retry_read_classes &&
+          (retry_read_classes & ~(linked->g17p_colour_classes ?: 1))) {
+         agx_bo_unreference(dev, linked->bo);
+         simple_mtx_destroy(&linked->template_lock);
+         ralloc_free(linked);
+         return NULL;
+      }
+
       linked->g17p_emrt_heap_base = key->epilog.fs.emrt_heap_base;
       linked->g17p_blend_constant_base = blend_constant_base;
       linked->inline_blend_fs = inline_fs;

@@ -45,6 +45,9 @@ typedef struct glsl_struct_field glsl_struct_field;
 extern void
 glsl_type_singleton_init_or_ref(void);
 
+extern bool
+glsl_type_singleton_init_or_ref_checked(void);
+
 extern void
 glsl_type_singleton_decref(void);
 

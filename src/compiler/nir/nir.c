@@ -37,6 +37,7 @@
 #include "util/u_qsort.h"
 #include "nir_builder.h"
 #include "nir_control_flow_private.h"
+#include "nir_phi_builder.h"
 #include "nir_worklist.h"
 
 #ifndef NDEBUG
@@ -202,8 +203,14 @@ nir_shader_create(void *mem_ctx,
                   const nir_shader_compiler_options *options)
 {
    nir_shader *shader = rzalloc(mem_ctx, nir_shader);
+   if (!shader)
+      return NULL;
 
    shader->gctx = gc_context(shader);
+   if (!shader->gctx) {
+      ralloc_free(shader);
+      return NULL;
+   }
 
 #ifndef NDEBUG
    nir_process_debug_variable();
@@ -277,23 +284,49 @@ nir_variable_create_zeroed(nir_shader *nir)
    return gc_zalloc_size(nir->gctx, sizeof(nir_variable), 8);
 }
 
-void
-nir_variable_set_name(nir_shader *nir, nir_variable *var, const char *name)
+bool
+nir_variable_set_name_checked(nir_shader *nir, nir_variable *var,
+                              const char *name)
 {
-   if (var->name && var->name != var->_name_storage)
-      ralloc_free(var->name);
+   if (!var)
+      return false;
 
    if (!name) {
+      if (var->name && var->name != var->_name_storage)
+         ralloc_free(var->name);
       var->name = NULL;
-      return;
+      return true;
    }
 
    /* Use _name_storage if the name fits in it. */
    if (strlen(name) < ARRAY_SIZE(var->_name_storage)) {
+      if (var->name && var->name != var->_name_storage)
+         ralloc_free(var->name);
       var->name = var->_name_storage;
       strcpy(var->name, name);
-   } else {
-      var->name = ralloc_strdup(nir, name);
+      return true;
+   }
+
+   char *dup = ralloc_strdup(nir, name);
+   if (!dup)
+      return false;
+
+   if (var->name && var->name != var->_name_storage)
+      ralloc_free(var->name);
+   var->name = dup;
+   return true;
+}
+
+void
+nir_variable_set_name(nir_shader *nir, nir_variable *var, const char *name)
+{
+   if (!var)
+      return;
+
+   if (!nir_variable_set_name_checked(nir, var, name)) {
+      if (var->name && var->name != var->_name_storage)
+         ralloc_free(var->name);
+      var->name = NULL;
    }
 }
 
@@ -388,12 +421,35 @@ nir_variable_steal_name(nir_shader *nir, nir_variable *dst, nir_variable *src)
    src->name = NULL;
 }
 
+void
+nir_variable_destroy_detached(nir_shader *shader, nir_variable *var)
+{
+   (void)shader;
+   if (!var)
+      return;
+
+   if (var->name && var->name != var->_name_storage)
+      ralloc_free(var->name);
+   ralloc_free(var->state_slots);
+   ralloc_free(var->constant_initializer);
+   ralloc_free(var->max_ifc_array_access);
+   ralloc_free(var->members);
+   gc_free(var);
+}
+
 nir_variable *
-nir_variable_create(nir_shader *shader, nir_variable_mode mode,
-                    const struct glsl_type *type, const char *name)
+nir_variable_create_detached(nir_shader *shader, nir_variable_mode mode,
+                             const struct glsl_type *type, const char *name)
 {
    nir_variable *var = nir_variable_create_zeroed(shader);
-   nir_variable_set_name(shader, var, name);
+   if (!var)
+      return NULL;
+
+   if (!nir_variable_set_name_checked(shader, var, name)) {
+      gc_free(var);
+      return NULL;
+   }
+
    var->type = type;
    var->data.mode = mode;
    var->data.how_declared = nir_var_declared_normally;
@@ -408,6 +464,36 @@ nir_variable_create(nir_shader *shader, nir_variable_mode mode,
    if (mode == nir_var_shader_in || mode == nir_var_uniform)
       var->data.read_only = true;
 
+   return var;
+}
+
+nir_variable *
+nir_local_variable_create_detached(nir_shader *shader,
+                                   const struct glsl_type *type,
+                                   const char *name)
+{
+   nir_variable *var = nir_variable_create_zeroed(shader);
+   if (!var)
+      return NULL;
+
+   if (!nir_variable_set_name_checked(shader, var, name)) {
+      gc_free(var);
+      return NULL;
+   }
+
+   var->type = type;
+   var->data.mode = nir_var_function_temp;
+   return var;
+}
+
+nir_variable *
+nir_variable_create(nir_shader *shader, nir_variable_mode mode,
+                    const struct glsl_type *type, const char *name)
+{
+   nir_variable *var = nir_variable_create_detached(shader, mode, type, name);
+   if (!var)
+      return NULL;
+
    nir_shader_add_variable(shader, var);
 
    return var;
@@ -417,10 +503,10 @@ nir_variable *
 nir_local_variable_create(nir_function_impl *impl,
                           const struct glsl_type *type, const char *name)
 {
-   nir_variable *var = nir_variable_create_zeroed(impl->function->shader);
-   nir_variable_set_name(impl->function->shader, var, name);
-   var->type = type;
-   var->data.mode = nir_var_function_temp;
+   nir_variable *var =
+      nir_local_variable_create_detached(impl->function->shader, type, name);
+   if (!var)
+      return NULL;
 
    nir_function_impl_add_variable(impl, var);
 
@@ -610,10 +696,21 @@ nir_function *
 nir_function_create(nir_shader *shader, const char *name)
 {
    nir_function *func = ralloc(shader, nir_function);
+   if (!func)
+      return NULL;
+
+   if (name) {
+      func->name = ralloc_strdup(func, name);
+      if (!func->name) {
+         ralloc_free(func);
+         return NULL;
+      }
+   } else {
+      func->name = NULL;
+   }
 
    exec_list_push_tail(&shader->functions, &func->node);
 
-   func->name = ralloc_strdup(func, name);
    func->shader = shader;
    func->num_params = 0;
    func->params = NULL;
@@ -679,6 +776,8 @@ nir_function_impl *
 nir_function_impl_create_bare(nir_shader *shader)
 {
    nir_function_impl *impl = ralloc(shader, nir_function_impl);
+   if (!impl)
+      return NULL;
 
    impl->function = NULL;
    impl->preamble = NULL;
@@ -697,7 +796,11 @@ nir_function_impl_create_bare(nir_shader *shader)
 
    /* create start & end blocks */
    nir_block *start_block = nir_block_create(impl);
-   nir_block *end_block = nir_block_create(impl);
+   nir_block *end_block = start_block ? nir_block_create(impl) : NULL;
+   if (!start_block || !end_block) {
+      ralloc_free(impl);
+      return NULL;
+   }
    start_block->cf_node.parent = &impl->cf_node;
    end_block->cf_node.parent = &impl->cf_node;
    impl->end_block = end_block;
@@ -715,6 +818,8 @@ nir_function_impl_create(nir_function *function)
    assert(function->impl == NULL);
 
    nir_function_impl *impl = nir_function_impl_create_bare(function->shader);
+   if (!impl)
+      return NULL;
    nir_function_set_impl(function, impl);
    return impl;
 }
@@ -730,6 +835,8 @@ nir_block *
 nir_block_create(nir_function_impl *impl)
 {
    nir_block *block = rzalloc(impl, nir_block);
+   if (!block)
+      return NULL;
 
    cf_init(&block->cf_node, nir_cf_node_block);
 
@@ -757,6 +864,8 @@ nir_if *
 nir_if_create(nir_function_impl *impl)
 {
    nir_if *if_stmt = ralloc(impl, nir_if);
+   if (!if_stmt)
+      return NULL;
 
    if_stmt->control = nir_selection_control_none;
 
@@ -764,11 +873,20 @@ nir_if_create(nir_function_impl *impl)
    src_init(&if_stmt->condition);
 
    nir_block *then = nir_block_create(impl);
+   if (!then) {
+      ralloc_free(if_stmt);
+      return NULL;
+   }
    exec_list_make_empty(&if_stmt->then_list);
    exec_list_push_tail(&if_stmt->then_list, &then->cf_node.node);
    then->cf_node.parent = &if_stmt->cf_node;
 
    nir_block *else_stmt = nir_block_create(impl);
+   if (!else_stmt) {
+      ralloc_free(then);
+      ralloc_free(if_stmt);
+      return NULL;
+   }
    exec_list_make_empty(&if_stmt->else_list);
    exec_list_push_tail(&if_stmt->else_list, &else_stmt->cf_node.node);
    else_stmt->cf_node.parent = &if_stmt->cf_node;
@@ -776,10 +894,29 @@ nir_if_create(nir_function_impl *impl)
    return if_stmt;
 }
 
+void
+nir_if_destroy_detached(nir_if *if_stmt)
+{
+   if (!if_stmt)
+      return;
+
+   foreach_list_typed_safe(nir_cf_node, child, node, &if_stmt->then_list) {
+      exec_node_remove(&child->node);
+      ralloc_free(child);
+   }
+   foreach_list_typed_safe(nir_cf_node, child, node, &if_stmt->else_list) {
+      exec_node_remove(&child->node);
+      ralloc_free(child);
+   }
+   ralloc_free(if_stmt);
+}
+
 nir_loop *
 nir_loop_create(nir_function_impl *impl)
 {
    nir_loop *loop = rzalloc(impl, nir_loop);
+   if (!loop)
+      return NULL;
 
    cf_init(&loop->cf_node, nir_cf_node_loop);
    /* Assume that loops are divergent until proven otherwise */
@@ -787,6 +924,10 @@ nir_loop_create(nir_function_impl *impl)
    loop->divergent_continue = true;
 
    nir_block *body = nir_block_create(impl);
+   if (!body) {
+      ralloc_free(loop);
+      return NULL;
+   }
    exec_list_make_empty(&loop->body);
    exec_list_push_tail(&loop->body, &body->cf_node.node);
    body->cf_node.parent = &loop->cf_node;
@@ -799,6 +940,73 @@ nir_loop_create(nir_function_impl *impl)
    return loop;
 }
 
+void
+nir_loop_destroy_detached(nir_loop *loop)
+{
+   if (!loop)
+      return;
+
+   foreach_list_typed_safe(nir_cf_node, child, node, &loop->body) {
+      exec_node_remove(&child->node);
+      ralloc_free(child);
+   }
+   foreach_list_typed_safe(nir_cf_node, child, node, &loop->continue_list) {
+      exec_node_remove(&child->node);
+      ralloc_free(child);
+   }
+   ralloc_free(loop);
+}
+
+void
+nir_instr_destroy_detached(nir_instr *instr)
+{
+   if (!instr)
+      return;
+   assert(instr->block == NULL);
+
+   if (instr->type == nir_instr_type_tex) {
+      gc_free(nir_instr_as_tex(instr)->src);
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      ralloc_free((void *)nir_instr_as_intrinsic(instr)->name);
+   } else if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src_safe(src, phi) {
+         exec_node_remove(&src->node);
+         gc_free(src);
+      }
+   }
+   gc_free(nir_instr_get_gc_pointer(instr));
+}
+
+void
+nir_function_impl_destroy_detached(nir_shader *shader, nir_function_impl *impl)
+{
+   if (!impl)
+      return;
+
+   nir_foreach_block_unstructured(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         exec_node_remove(&instr->node);
+         instr->block = NULL;
+         nir_instr_destroy_detached(instr);
+      }
+   }
+
+   nir_foreach_function_temp_variable_safe(var, impl) {
+      exec_node_remove(&var->node);
+      nir_variable_destroy_detached(shader, var);
+   }
+
+   ralloc_free(impl);
+}
+
+bool
+nir_shader_reserve_gc_instrs(nir_shader *shader, unsigned count)
+{
+   /* Variable-sized calls are prepared separately by their lowering pass. */
+   return gc_reserve_slab_objects(shader->gctx, count);
+}
+
 static void *
 nir_instr_create(nir_shader *shader, nir_instr_type type, uint32_t size)
 {
@@ -806,10 +1014,14 @@ nir_instr_create(nir_shader *shader, nir_instr_type type, uint32_t size)
    if (shader->has_debug_info) {
       nir_instr_debug_info *debug_info =
          gc_zalloc_size(shader->gctx, offsetof(nir_instr_debug_info, instr) + size, 8);
+      if (!debug_info)
+         return NULL;
       instr = &debug_info->instr;
       instr->has_debug_info = true;
    } else {
       instr = gc_zalloc_size(shader->gctx, size, 8);
+      if (!instr)
+         return NULL;
    }
 
    instr->type = type;
@@ -834,6 +1046,8 @@ nir_alu_instr_create(nir_shader *shader, nir_op op)
    nir_alu_instr *instr =
       nir_instr_create(shader, nir_instr_type_alu,
                        sizeof(nir_alu_instr) + sizeof(nir_alu_src) * num_srcs);
+   if (!instr)
+      return NULL;
 
    instr->op = op;
    for (unsigned i = 0; i < num_srcs; i++)
@@ -847,6 +1061,8 @@ nir_deref_instr_create(nir_shader *shader, nir_deref_type deref_type)
 {
    nir_deref_instr *instr =
       nir_instr_create(shader, nir_instr_type_deref, sizeof(nir_deref_instr));
+   if (!instr)
+      return NULL;
 
    instr->deref_type = deref_type;
    if (deref_type != nir_deref_type_var)
@@ -864,6 +1080,8 @@ nir_jump_instr_create(nir_shader *shader, nir_jump_type type)
 {
    nir_jump_instr *instr =
       nir_instr_create(shader, nir_instr_type_jump, sizeof(nir_jump_instr));
+   if (!instr)
+      return NULL;
 
    src_init(&instr->condition);
    instr->type = type;
@@ -880,6 +1098,8 @@ nir_load_const_instr_create(nir_shader *shader, unsigned num_components,
    nir_load_const_instr *instr =
       nir_instr_create(shader, nir_instr_type_load_const,
                        sizeof(nir_load_const_instr) + sizeof(nir_const_value) * num_components);
+   if (!instr)
+      return NULL;
 
    nir_def_init(&instr->instr, &instr->def, num_components, bit_size);
 
@@ -893,6 +1113,8 @@ nir_intrinsic_instr_create(nir_shader *shader, nir_intrinsic_op op)
    nir_intrinsic_instr *instr =
       nir_instr_create(shader, nir_instr_type_intrinsic,
                        sizeof(nir_intrinsic_instr) + sizeof(nir_src) * num_srcs);
+   if (!instr)
+      return NULL;
 
    instr->intrinsic = op;
 
@@ -909,6 +1131,8 @@ nir_call_instr_create(nir_shader *shader, nir_function *callee)
    nir_call_instr *instr =
       nir_instr_create(shader, nir_instr_type_call,
                        sizeof(nir_call_instr) + sizeof(nir_src) * num_params);
+   if (!instr)
+      return NULL;
 
    instr->callee = callee;
    instr->num_params = num_params;
@@ -946,6 +1170,8 @@ nir_cmat_call_instr_create(nir_shader *shader, nir_cmat_call_op op, nir_function
    nir_cmat_call_instr *instr =
       nir_instr_create(shader, nir_instr_type_cmat_call,
                        sizeof(nir_cmat_call_instr) + sizeof(nir_src) * num_params);
+   if (!instr)
+      return NULL;
 
    instr->callee = callee;
    instr->decode_vec_fn = decode_vec_fn;
@@ -969,11 +1195,21 @@ nir_tex_instr_create(nir_shader *shader, unsigned num_srcs)
 {
    nir_tex_instr *instr =
       nir_instr_create(shader, nir_instr_type_tex, sizeof(nir_tex_instr));
+   if (!instr)
+      return NULL;
 
    instr->num_srcs = num_srcs;
-   instr->src = gc_alloc(shader->gctx, nir_tex_src, num_srcs);
-   for (unsigned i = 0; i < num_srcs; i++)
-      src_init(&instr->src[i].src);
+   if (num_srcs > 0) {
+      instr->src = gc_alloc(shader->gctx, nir_tex_src, num_srcs);
+      if (!instr->src) {
+         gc_free(nir_instr_get_gc_pointer(&instr->instr));
+         return NULL;
+      }
+      for (unsigned i = 0; i < num_srcs; i++)
+         src_init(&instr->src[i].src);
+   } else {
+      instr->src = NULL;
+   }
 
    instr->texture_index = 0;
    instr->sampler_index = 0;
@@ -1041,6 +1277,8 @@ nir_phi_instr_create(nir_shader *shader)
 {
    nir_phi_instr *instr =
       nir_instr_create(shader, nir_instr_type_phi, sizeof(nir_phi_instr));
+   if (!instr)
+      return NULL;
 
    exec_list_make_empty(&instr->srcs);
 
@@ -1056,18 +1294,36 @@ nir_phi_instr_create(nir_shader *shader)
  * list_addtail(&phi_src->src.use_link, &src.ssa->uses);
  */
 nir_phi_src *
-nir_phi_instr_add_src(nir_phi_instr *instr, nir_block *pred, nir_def *src)
+nir_phi_instr_add_src_checked(nir_phi_instr *instr, nir_block *pred, nir_def *src)
 {
    nir_phi_src *phi_src;
 
    phi_src = gc_zalloc(nir_instr_get_gc_context(&instr->instr),
                        nir_phi_src, 1);
+   if (!phi_src)
+      return NULL;
+
    phi_src->pred = pred;
    phi_src->src = nir_src_for_ssa(src);
    nir_src_set_use_instr(&phi_src->src, &instr->instr);
    exec_list_push_tail(&instr->srcs, &phi_src->node);
 
    return phi_src;
+}
+
+/* Legacy callers rely on the source having been added, including callers
+ * which ignore the return value. Never let them continue with a missing edge.
+ */
+nir_phi_src *
+nir_phi_instr_add_src(nir_phi_instr *instr, nir_block *pred, nir_def *src)
+{
+   nir_phi_src *added = nir_phi_instr_add_src_checked(instr, pred, src);
+   if (unlikely(!added)) {
+      added = nir_phi_instr_add_src_checked(instr, pred, src);
+      if (!added)
+         abort();
+   }
+   return added;
 }
 
 nir_undef_instr *
@@ -1077,6 +1333,8 @@ nir_undef_instr_create(nir_shader *shader,
 {
    nir_undef_instr *instr =
       nir_instr_create(shader, nir_instr_type_undef, sizeof(nir_undef_instr));
+   if (!instr)
+      return NULL;
 
    nir_def_init(&instr->instr, &instr->def, num_components, bit_size);
 

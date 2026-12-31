@@ -44,6 +44,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_softfloat.h"
 #include "compiler/glsl_types.h"
 #include "compiler/glsl/glsl_to_nir.h"
 #include "compiler/glsl/gl_nir.h"
@@ -265,7 +266,7 @@ st_nir_add_builtin_state_references(struct st_context *st,
    }
 }
 
-static void
+static bool
 st_nir_lower_linked_program(struct st_context *st, struct gl_program *prog,
                             struct gl_shader_program *shader_program,
                             nir_shader *nir)
@@ -330,8 +331,14 @@ st_nir_lower_linked_program(struct st_context *st, struct gl_program *prog,
           */
          NIR_PASS(lowered_64bit_ops, nir, nir_lower_frexp);
 
-         NIR_PASS(lowered_64bit_ops, nir, nir_lower_doubles,
-                  st->ctx->SoftFP64, nir->options->lower_doubles_options);
+         bool oom = false;
+         NIR_PASS(lowered_64bit_ops, nir, nir_lower_doubles_checked,
+                  st->ctx->SoftFP64, nir->options->lower_doubles_options, &oom);
+         if (oom) {
+            linker_error(shader_program,
+                         "out of memory inlining software FP64 operation\n");
+            return false;
+         }
       }
       if (nir->options->lower_int64_options)
          NIR_PASS(lowered_64bit_ops, nir, nir_lower_int64);
@@ -360,12 +367,13 @@ st_nir_lower_linked_program(struct st_context *st, struct gl_program *prog,
    }
 
    NIR_PASS(_, nir, nir_opt_intrinsics);
+   return true;
 }
 
 /* Second third of converting glsl_to_nir. This creates uniforms, gathers
  * info on varyings, etc after NIR link time opts have been applied.
  */
-static void
+static bool
 st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
                          struct gl_shader_program *shader_program)
 {
@@ -382,7 +390,8 @@ st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
     */
    _mesa_ensure_and_associate_uniform_storage(st->ctx, shader_program, prog, 28);
 
-   st_nir_lower_linked_program(st, prog, shader_program, nir);
+   if (!st_nir_lower_linked_program(st, prog, shader_program, nir))
+      return false;
 
    st_set_prog_affected_state_flags(st, prog);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -395,7 +404,8 @@ st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
       nir_shader *raster_pos_nir = prog->raster_pos_nir;
       struct gl_vertex_program *vp = (struct gl_vertex_program *)prog;
 
-      st_nir_lower_linked_program(st, prog, shader_program, raster_pos_nir);
+      if (!st_nir_lower_linked_program(st, prog, shader_program, raster_pos_nir))
+         return false;
       nir_shader_gather_info(raster_pos_nir,
                              nir_shader_get_entrypoint(raster_pos_nir));
       st_update_state_param_locations(st->ctx, prog, raster_pos_nir);
@@ -425,6 +435,7 @@ st_glsl_to_nir_post_opts(struct st_context *st, struct gl_program *prog,
       nir_print_shader(nir, mesa_log_get_file());
       _mesa_log("\n\n");
    }
+   return true;
 }
 
 extern "C" {
@@ -621,6 +632,10 @@ st_link_glsl_to_nir(struct gl_context *ctx,
 
          assert(!prog->nir);
          prog->nir = _mesa_spirv_to_nir(ctx, shader_program, shader->Stage, options);
+         if (!prog->nir) {
+            linker_error(shader_program, "out of memory inlining SPIR-V functions\n");
+            return GL_FALSE;
+         }
       } else {
          assert(prog->nir);
          prog->nir->info.name =
@@ -650,10 +665,15 @@ st_link_glsl_to_nir(struct gl_context *ctx,
           * build the support code.  The support code depends on higher versions of
           * desktop GLSL, so it will fail to compile (below) anyway.
           */
-         if (_mesa_is_desktop_gl(st->ctx) && st->ctx->Const.GLSLVersion >= 400)
+         if (_mesa_is_desktop_gl(st->ctx) && st->ctx->Const.GLSLVersion >= 400) {
             st->ctx->SoftFP64 = glsl_float64_funcs_to_nir(st->ctx, options);
-         else
+            if (!st->ctx->SoftFP64) {
+               linker_error(shader_program, "failed to prepare software FP64 library\n");
+               return GL_FALSE;
+            }
+         } else {
             _mesa_warning(NULL, "Mesa full software implementation of FP64 requires OpenGL >= 4.0\n");
+         }
       }
    }
 
@@ -691,7 +711,8 @@ st_link_glsl_to_nir(struct gl_context *ctx,
       struct gl_linked_shader *shader = linked_shader[i];
       struct shader_info *info = &shader->Program->nir->info;
 
-      st_glsl_to_nir_post_opts(st, shader->Program, shader_program);
+      if (!st_glsl_to_nir_post_opts(st, shader->Program, shader_program))
+         return GL_FALSE;
 
       if (prev_info &&
           ctx->screen->nir_options[shader->Stage]->unify_interfaces) {

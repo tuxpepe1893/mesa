@@ -1453,7 +1453,7 @@ impl Buffer {
     ) -> CLResult<EventSig> {
         match dev.optimize_buffer_fill(&pattern, self.offset() + offset, size) {
             DeviceFillBuffer::Meta(pattern) => Platform::get()
-                .meta
+                .meta()?
                 .clear_buffer(dev, self, pattern, offset, size),
             DeviceFillBuffer::Clear(pattern) => {
                 let b = Arc::clone(self);

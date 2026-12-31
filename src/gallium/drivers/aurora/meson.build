@@ -2587,6 +2587,10 @@ if with_tests and with_tools.contains('drm-shim')
   asahi_mrt_fbfetch_test = executable(
     'asahi-mrt-fbfetch',
     files('tests/test-agx-mrt-fbfetch.c'),
+    link_args : [cc.get_supported_link_arguments('-fno-lto'),
+                 '-Wl,--wrap=agx_nir_inline_fs_epilog',
+                 '-Wl,--wrap=nir_cf_block_pool_init',
+                 '-Wl,--wrap=ralloc_array_size'],
     include_directories : [
       inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm,

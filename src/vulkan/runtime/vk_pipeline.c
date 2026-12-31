@@ -174,6 +174,7 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
                                 const struct nir_shader_compiler_options *nir_options,
                                 void *mem_ctx, nir_shader **nir_out)
 {
+   *nir_out = NULL;
    VK_FROM_HANDLE(vk_shader_module, module, info->module);
    const struct vk_properties *properties = &device->physical->properties;
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->stage);
@@ -218,14 +219,13 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
       spirv_size = minfo->codeSize;
    }
 
-   nir_shader *nir = vk_spirv_to_nir(device, spirv_data, spirv_size, stage,
-                                     info->pName,
-                                     info->pSpecializationInfo,
-                                     spirv_options, nir_options,
-                                     internal,
-                                     mem_ctx);
-   if (nir == NULL)
-      return vk_errorf(device, VK_ERROR_UNKNOWN, "spirv_to_nir failed");
+   nir_shader *nir;
+   VkResult translate_result = vk_spirv_to_nir(
+      device, spirv_data, spirv_size, stage, info->pName,
+      info->pSpecializationInfo, spirv_options, nir_options, internal, mem_ctx,
+      &nir);
+   if (translate_result != VK_SUCCESS)
+      return translate_result;
 
    vk_set_subgroup_size(
       nir, properties->subgroupSize, properties->minSubgroupSize,
@@ -1155,8 +1155,15 @@ vk_pipeline_shader_stage_to_precomp_nir(struct vk_device *device,
    if (result != VK_SUCCESS)
       return result;
 
-   if (ops->preprocess_nir != NULL)
+   if (ops->preprocess_nir_result != NULL) {
+      result = ops->preprocess_nir_result(device->physical, nir, rs_out);
+      if (result != VK_SUCCESS) {
+         ralloc_free(nir);
+         return result;
+      }
+   } else if (ops->preprocess_nir != NULL) {
       ops->preprocess_nir(device->physical, nir, rs_out);
+   }
 
    const VkShaderDescriptorSetAndBindingMappingInfoEXT *desc_map =
       vk_find_struct_const(info->pNext,

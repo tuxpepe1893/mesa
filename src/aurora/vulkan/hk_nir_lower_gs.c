@@ -8,26 +8,27 @@
 #include "poly/geometry.h"
 #include "poly/nir/poly_nir.h"
 
-bool
-hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
-                   nir_shader **rast_sw, nir_shader **pre_gs,
-                   struct poly_gs_info *info,
-                   const struct agx_gen1_ray_query_layout *rq_layout,
-                   enum hk_gs_ray_query_mode sw_ray_queries,
-                   enum poly_gs_side_effects side_effects,
-                   poly_nir_remove_dead_fn remove_dead, bool per_vertex)
+VkResult
+hk_nir_lower_gs_checked(nir_shader *gs, nir_shader **count, nir_shader **rast,
+                        nir_shader **rast_sw, nir_shader **pre_gs,
+                        struct poly_gs_info *info,
+                        const struct agx_gen1_ray_query_layout *rq_layout,
+                        enum hk_gs_ray_query_mode sw_ray_queries,
+                        enum poly_gs_side_effects side_effects,
+                        poly_nir_remove_dead_fn remove_dead, bool per_vertex)
 {
    /* rq_layout is supplied only by the G17P native ray-query profile. */
    assert(!(rq_layout && sw_ray_queries != HK_GS_RAY_QUERY_NONE));
-   poly_nir_lower_gs_with_options(
-      gs, count, rast, pre_gs, info,
-      rq_layout != NULL || sw_ray_queries != HK_GS_RAY_QUERY_NONE,
-      side_effects, remove_dead, per_vertex);
+   if (!poly_nir_lower_gs_with_options(
+          gs, count, rast, pre_gs, info,
+          rq_layout != NULL || sw_ray_queries != HK_GS_RAY_QUERY_NONE,
+          side_effects, remove_dead, per_vertex))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    if (rast_sw && *rast) {
       *rast_sw = nir_shader_clone(NULL, *rast);
       if (!*rast_sw)
-         return false;
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
    /* Software traversals (AGX2/generic and M5) work in every stage, so each
@@ -65,11 +66,11 @@ hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
          nir->info.ray_queries = 0;
       }
 
-      return true;
+      return VK_SUCCESS;
    }
 
    if (!rq_layout)
-      return true;
+      return VK_SUCCESS;
 
    /* Poly clones the GS for rasterization and changes its stage to VERTEX.
     * Native queries must be lowered after that split: the pre-raster/count
@@ -99,10 +100,24 @@ hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
       const struct agx_gen1_ray_query_layout *use_layout =
          (i == 3) ? &cdm_layout : rq_layout;
       if (!agx_nir_lower_gen1_ray_query_late(nir, use_layout))
-         return false;
+         return VK_ERROR_UNKNOWN;
    }
 
-   return true;
+   return VK_SUCCESS;
+}
+
+bool
+hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
+                   nir_shader **rast_sw, nir_shader **pre_gs,
+                   struct poly_gs_info *info,
+                   const struct agx_gen1_ray_query_layout *rq_layout,
+                   enum hk_gs_ray_query_mode sw_ray_queries,
+                   enum poly_gs_side_effects side_effects,
+                   poly_nir_remove_dead_fn remove_dead, bool per_vertex)
+{
+   return hk_nir_lower_gs_checked(gs, count, rast, rast_sw, pre_gs, info,
+                                  rq_layout, sw_ray_queries, side_effects,
+                                  remove_dead, per_vertex) == VK_SUCCESS;
 }
 
 bool

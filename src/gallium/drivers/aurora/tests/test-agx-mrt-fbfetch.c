@@ -20,6 +20,7 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_control_flow.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -37,6 +38,75 @@
          exit(1);                                                              \
       }                                                                        \
    } while (0)
+
+/* Only interrupt the selected pointer allocation while this draw thread
+ * prepares its fragment epilog. Other inliners also allocate block pools.
+ */
+static _Thread_local struct {
+   unsigned target, remaining, attempts, pool, fail_count;
+   bool in_epilog;
+} fault;
+
+bool __real_agx_nir_inline_fs_epilog(nir_shader *, nir_shader *, bool *);
+bool __wrap_agx_nir_inline_fs_epilog(nir_shader *, nir_shader *, bool *);
+bool __real_nir_cf_block_pool_init(nir_cf_block_pool *, nir_function_impl *,
+                                   unsigned, unsigned);
+bool __wrap_nir_cf_block_pool_init(nir_cf_block_pool *, nir_function_impl *,
+                                   unsigned, unsigned);
+void *__real_ralloc_array_size(const void *, size_t, unsigned);
+void *__wrap_ralloc_array_size(const void *, size_t, unsigned);
+
+bool
+__wrap_agx_nir_inline_fs_epilog(nir_shader *main_fs, nir_shader *epilog,
+                               bool *oom)
+{
+   if (!fault.target)
+      return __real_agx_nir_inline_fs_epilog(main_fs, epilog, oom);
+
+   const unsigned before = fault.remaining;
+   fault.attempts++;
+   fault.pool = 0;
+   fault.in_epilog = true;
+   bool ok = __real_agx_nir_inline_fs_epilog(main_fs, epilog, oom);
+   fault.in_epilog = false;
+   if (before)
+      CHECK(!ok && *oom && fault.remaining == before - 1);
+   else
+      CHECK(ok && !*oom);
+   return ok;
+}
+
+bool
+__wrap_nir_cf_block_pool_init(nir_cf_block_pool *pool, nir_function_impl *impl,
+                              unsigned count, unsigned pred_cap)
+{
+   if (fault.in_epilog && fault.remaining && ++fault.pool == fault.target) {
+      CHECK(count == (fault.target == 1 ? 2 : 1));
+      fault.fail_count = count;
+   }
+
+   bool ok = __real_nir_cf_block_pool_init(pool, impl, count, pred_cap);
+   CHECK(!fault.fail_count);
+   return ok;
+}
+
+void *
+__wrap_ralloc_array_size(const void *ctx, size_t size, unsigned count)
+{
+   if (fault.fail_count) {
+      CHECK(!ctx && size == sizeof(nir_block *) && count == fault.fail_count);
+      fault.fail_count = 0;
+      fault.remaining--;
+      return NULL;
+   }
+   return __real_ralloc_array_size(ctx, size, count);
+}
+
+enum fs_shape {
+   FETCH,
+   BLEND_ONLY,
+   FETCH_MASKED_Z,
+};
 
 static struct pipe_resource *
 create_target(struct pipe_screen *screen, enum pipe_format format,
@@ -59,8 +129,9 @@ create_target(struct pipe_screen *screen, enum pipe_format format,
 }
 
 static void *
-create_fbfetch_fs(struct pipe_context *pipe, unsigned fetch_rt,
-                  unsigned write_rt, bool textured, bool branching)
+create_fbfetch_fs(struct pipe_context *pipe, enum fs_shape shape,
+                  unsigned fetch_rt, unsigned write_rt, bool textured,
+                  bool branching)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "MRT fbfetch FS");
@@ -68,10 +139,15 @@ create_fbfetch_fs(struct pipe_context *pipe, unsigned fetch_rt,
    b.shader->info.io_lowered = true;
 
    nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *fetched = nir_load_output(
-      &b, 4, 32, zero, .dest_type = nir_type_float32,
-      .io_semantics.location = FRAG_RESULT_DATA0 + fetch_rt,
-      .io_semantics.fb_fetch_output = 1);
+   nir_def *fetched;
+   if (shape == BLEND_ONLY) {
+      fetched = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 0.5f);
+   } else {
+      fetched = nir_load_output(
+         &b, 4, 32, zero, .dest_type = nir_type_float32,
+         .io_semantics.location = FRAG_RESULT_DATA0 + fetch_rt,
+         .io_semantics.fb_fetch_output = 1);
+   }
 
    if (textured) {
       nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
@@ -102,12 +178,23 @@ create_fbfetch_fs(struct pipe_context *pipe, unsigned fetch_rt,
       fetched = nir_if_phi(&b, then_val, else_val);
    }
 
+   if (shape == FETCH_MASKED_Z) {
+      /* The split main must retain the depth coefficient. The combined
+       * shader can eliminate it because the blend mask disables RT1.
+       */
+      nir_def *z = nir_channel(&b, nir_load_frag_coord(&b), 2);
+      nir_store_output(&b, nir_vec4(&b, z, z, z, z), zero, .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics.location = FRAG_RESULT_DATA1);
+      fetched = nir_fmul_imm(&b, fetched, 0.5f);
+   }
+
    nir_store_output(&b, fetched, zero, .write_mask = 0xf,
                     .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0 + write_rt);
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-   CHECK(b.shader->info.fs.uses_fbfetch_output);
+   CHECK(b.shader->info.fs.uses_fbfetch_output == (shape != BLEND_ONLY));
 
    struct pipe_shader_state state = {
       .type = PIPE_SHADER_IR_NIR,
@@ -130,11 +217,12 @@ draw_one(struct pipe_context *pipe)
 }
 
 static void
-check_fbfetch_case(struct pipe_screen *screen, struct pipe_context *pipe,
-                   const enum pipe_format *formats, unsigned nr_cbufs,
-                   unsigned samples, unsigned fetch_rt, unsigned write_rt,
-                   bool textured, bool blended, bool branching,
-                   uint8_t expected_classes)
+check_case(struct pipe_screen *screen, struct pipe_context *pipe,
+           const enum pipe_format *formats, unsigned nr_cbufs,
+           unsigned samples, unsigned fetch_rt, unsigned write_rt,
+           bool textured, bool blended, bool branching,
+           uint8_t expected_classes, enum fs_shape shape, unsigned pool,
+           unsigned failures)
 {
    struct agx_context *ctx = agx_context(pipe);
    struct pipe_resource *targets[PIPE_MAX_COLOR_BUFS] = {0};
@@ -198,28 +286,76 @@ check_fbfetch_case(struct pipe_screen *screen, struct pipe_context *pipe,
    CHECK(blend_state);
    pipe->bind_blend_state(pipe, blend_state);
 
-   void *fs = create_fbfetch_fs(pipe, fetch_rt, write_rt, textured, branching);
+   struct agx_uncompiled_shader *fs =
+      create_fbfetch_fs(pipe, shape, fetch_rt, write_rt, textured, branching);
    pipe->bind_fs_state(pipe, fs);
 
-   const unsigned refused = ctx->skipped_no_program;
+   unsigned refused = ctx->skipped_no_program;
+   fault.target = pool;
+   fault.remaining = failures;
+   fault.attempts = 0;
    draw_one(pipe);
+   CHECK(!fault.remaining);
+   const bool unsafe_split = shape == FETCH_MASKED_Z && fetch_rt == 1;
+   if (failures == 2 || unsafe_split) {
+      /* Refuse both a second allocation failure and a deterministic
+       * layout rejection that would leave RT1 reads unprotected.
+       */
+      CHECK(fault.attempts == 2);
+      CHECK(ctx->skipped_no_program == refused + 1);
+      CHECK(!ctx->linked.fs);
+      CHECK(!_mesa_hash_table_num_entries(fs->linked_shaders));
+      if (unsafe_split)
+         goto cleanup;
+
+      /* Once memory is available an unchanged draw retries the same key. */
+      refused++;
+      draw_one(pipe);
+   }
 
    CHECK(ctx->skipped_no_program == refused);
    CHECK(ctx->batch);
    CHECK(!ctx->batch->draws_refused && !ctx->batch->native_rejected);
    CHECK(ctx->linked.fs);
-   CHECK(ctx->linked.fs->inline_blend_fs != NULL);
-   CHECK(ctx->linked.fs->inline_blend_fs->b.info.agx3_colour_link.entry_emitted);
-   CHECK(ctx->linked.fs->inline_blend_fs->b.info.reads_tib);
    if (ctx->linked.fs->g17p_colour_classes != expected_classes) {
       fprintf(stderr,
               "MRT fbfetch mismatch (samples=%u cbufs=%u fetch=%u write=%u "
-              "tex=%u blend=%u cf=%u): got colour_classes=0x%x expected=0x%x\n",
+              "tex=%u blend=%u cf=%u pool=%u failures=%u): "
+              "got colour_classes=0x%x expected=0x%x\n",
               samples, nr_cbufs, fetch_rt, write_rt, textured, blended,
-              branching, ctx->linked.fs->g17p_colour_classes, expected_classes);
+              branching, pool, failures, ctx->linked.fs->g17p_colour_classes,
+              expected_classes);
       exit(1);
    }
 
+   if (shape == BLEND_ONLY) {
+      /* Ordinary blending can safely use the split epilog. */
+      CHECK(!ctx->linked.fs->inline_blend_fs && fault.attempts == 1);
+   } else if (shape == FETCH_MASKED_Z) {
+      CHECK(ctx->fs->b.info.varyings.fs.reads_z);
+      CHECK(!ctx->linked.fs->inline_blend_fs);
+      if (pool)
+         CHECK(fault.attempts == failures + 1);
+   } else {
+      CHECK(ctx->linked.fs->inline_blend_fs != NULL);
+      CHECK(ctx->linked.fs->inline_blend_fs->b.info.agx3_colour_link.entry_emitted);
+      CHECK(ctx->linked.fs->inline_blend_fs->b.info.reads_tib);
+      if (pool)
+         CHECK(fault.attempts == failures + 1);
+   }
+   if (pool || shape == FETCH_MASKED_Z) {
+      /* Force an identical-key lookup, bypassing repeated-draw state reuse. */
+      const struct agx_linked_shader *linked = ctx->linked.fs;
+      const unsigned attempts = fault.attempts;
+      ctx->dirty |= AGX_DIRTY_FS_PROG;
+      draw_one(pipe);
+      CHECK(ctx->skipped_no_program == refused);
+      CHECK(ctx->linked.fs == linked && fault.attempts == attempts);
+      CHECK(_mesa_hash_table_num_entries(fs->linked_shaders) == 1);
+   }
+
+cleanup:
+   fault.target = 0;
    pipe->flush(pipe, NULL, 0);
 
    pipe->bind_fs_state(pipe, NULL);
@@ -239,6 +375,17 @@ check_fbfetch_case(struct pipe_screen *screen, struct pipe_context *pipe,
    pipe->set_framebuffer_state(pipe, &none);
    for (unsigned i = 0; i < nr_cbufs; ++i)
       pipe_resource_reference(&targets[i], NULL);
+}
+
+static void
+check_fbfetch_case(struct pipe_screen *screen, struct pipe_context *pipe,
+                   const enum pipe_format *formats, unsigned nr_cbufs,
+                   unsigned samples, unsigned fetch_rt, unsigned write_rt,
+                   bool textured, bool blended, bool branching,
+                   uint8_t expected_classes)
+{
+   check_case(screen, pipe, formats, nr_cbufs, samples, fetch_rt, write_rt,
+              textured, blended, branching, expected_classes, FETCH, 0, 0);
 }
 
 int
@@ -320,6 +467,22 @@ main(void)
       PIPE_FORMAT_R8G8B8A8_UNORM,
       PIPE_FORMAT_R8G8B8A8_UNORM,
    };
+   if (dev->chip == AGX_CHIP_G16G) {
+      check_case(screen, pipe, two_rgba8, 2, 1, 0, 0, false, false, false,
+                 0x1, FETCH_MASKED_Z, 0, 0);
+      for (unsigned pool = 1; pool <= 2; pool++) {
+         check_case(screen, pipe, two_rgba8, 2, 1, 1, 0, false, false, false,
+                    0x3, FETCH, pool, 1);
+         check_case(screen, pipe, two_rgba8, 2, 1, 1, 0, false, false, false,
+                    0x3, FETCH, pool, 2);
+         check_case(screen, pipe, one_rgba8, 1, 1, 0, 0, false, true, false,
+                    0x1, BLEND_ONLY, pool, 1);
+         check_case(screen, pipe, two_rgba8, 2, 1, 0, 0, false, false, false,
+                    0x1, FETCH_MASKED_Z, pool, 1);
+         check_case(screen, pipe, two_rgba8, 2, 1, 1, 0, false, false, false,
+                    0x3, FETCH_MASKED_Z, pool, 1);
+      }
+   }
    check_fbfetch_case(screen, pipe, two_rgba8, 2, 1, 1, 0, false, false, false,
                       0x3);
    /* Textured 1x 2-RT: exercises cprog/resource-prefix paths with local-read. */

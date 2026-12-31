@@ -108,14 +108,25 @@ make_struct_type(linear_ctx *lin_ctx, const glsl_struct_field *fields, unsigned 
    assert(name != NULL);
 
    glsl_type *t = linear_zalloc(lin_ctx, glsl_type);
+   if (!t)
+      return NULL;
    const char *copied_name = linear_strdup(lin_ctx, name);
+   if (!copied_name)
+      return NULL;
 
    glsl_struct_field *copied_fields =
-      linear_zalloc_array(lin_ctx, glsl_struct_field, num_fields);
+      num_fields ? linear_zalloc_array(lin_ctx, glsl_struct_field, num_fields)
+                 : NULL;
+   if (num_fields && !copied_fields)
+      return NULL;
 
    for (unsigned i = 0; i < num_fields; i++) {
       copied_fields[i] = fields[i];
-      copied_fields[i].name = linear_strdup(lin_ctx, fields[i].name);
+      if (fields[i].name) {
+         copied_fields[i].name = linear_strdup(lin_ctx, fields[i].name);
+         if (!copied_fields[i].name)
+            return NULL;
+      }
    }
 
    fill_struct_type(t, copied_fields, num_fields, copied_name, packed, explicit_alignment);
@@ -484,8 +495,8 @@ glsl_uint16_type(const glsl_type *t)
                                     t->interface_row_major, 0);
 }
 
-void
-glsl_type_singleton_init_or_ref()
+bool
+glsl_type_singleton_init_or_ref_checked(void)
 {
    /* Values of these types must fit in the two bits of
     * glsl_type::sampled_type.
@@ -501,11 +512,26 @@ glsl_type_singleton_init_or_ref()
 
    simple_mtx_lock(&glsl_type_cache_mutex);
    if (glsl_type_cache.users == 0) {
-      glsl_type_cache.mem_ctx = ralloc_context(NULL);
-      glsl_type_cache.lin_ctx = linear_context(glsl_type_cache.mem_ctx);
+      void *mem_ctx = ralloc_context(NULL);
+      linear_ctx *lin_ctx = mem_ctx ? linear_context(mem_ctx) : NULL;
+      if (!mem_ctx || !lin_ctx) {
+         ralloc_free(mem_ctx);
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return false;
+      }
+      glsl_type_cache.mem_ctx = mem_ctx;
+      glsl_type_cache.lin_ctx = lin_ctx;
    }
    glsl_type_cache.users++;
    simple_mtx_unlock(&glsl_type_cache_mutex);
+   return true;
+}
+
+void
+glsl_type_singleton_init_or_ref(void)
+{
+   if (unlikely(!glsl_type_singleton_init_or_ref_checked()))
+      abort();
 }
 
 void
@@ -530,9 +556,12 @@ static const glsl_type *
 make_array_type(linear_ctx *lin_ctx, const glsl_type *element_type, unsigned length,
                 unsigned explicit_stride)
 {
-   assert(lin_ctx != NULL);
+   if (!lin_ctx)
+      return NULL;
 
    glsl_type *t = linear_zalloc(lin_ctx, glsl_type);
+   if (!t)
+      return NULL;
    t->base_type = GLSL_TYPE_ARRAY;
    t->sampled_type = GLSL_TYPE_VOID;
    t->length = length;
@@ -552,6 +581,8 @@ make_array_type(linear_ctx *lin_ctx, const glsl_type *element_type, unsigned len
       n = linear_asprintf(lin_ctx, "%s[]", element_name);
    else
       n = linear_asprintf(lin_ctx, "%s[%u]", element_name, length);
+   if (!n)
+      return NULL;
 
    /* Flip the dimensions for a multidimensional array.  The type of
     * an array of 4 elements of type int[...] is written as int[4][...].
@@ -1369,6 +1400,9 @@ glsl_array_type(const glsl_type *element,
    /* Ensure there's no internal padding, to avoid multiple hashes for same key. */
    STATIC_ASSERT(sizeof(struct array_key) == (3 * sizeof(uintptr_t)));
 
+   if (!element)
+      return NULL;
+
    struct array_key key = { 0 };
    key.element = (uintptr_t)element;
    key.array_size = array_size;
@@ -1377,11 +1411,19 @@ glsl_array_type(const glsl_type *element,
    const uint32_t key_hash = array_key_hash(&key);
 
    simple_mtx_lock(&glsl_type_cache_mutex);
+   if (!glsl_type_cache.mem_ctx || !glsl_type_cache.lin_ctx) {
+      simple_mtx_unlock(&glsl_type_cache_mutex);
+      return NULL;
+   }
    assert(glsl_type_cache.users > 0);
    void *mem_ctx = glsl_type_cache.mem_ctx;
 
    if (glsl_type_cache.array_types == NULL) {
       glsl_type_cache.array_types = array_key_table_create(mem_ctx);
+      if (glsl_type_cache.array_types == NULL) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
    }
    struct hash_table *array_types = glsl_type_cache.array_types;
 
@@ -1389,12 +1431,24 @@ glsl_array_type(const glsl_type *element,
    if (entry == NULL) {
       linear_ctx *lin_ctx = glsl_type_cache.lin_ctx;
       const glsl_type *t = make_array_type(lin_ctx, element, array_size, explicit_stride);
+      if (!t) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
       struct array_key *stored_key = linear_zalloc(lin_ctx, struct array_key);
+      if (!stored_key) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
       memcpy(stored_key, &key, sizeof(key));
 
       entry = _mesa_hash_table_insert_pre_hashed(array_types, key_hash,
                                                  stored_key,
                                                  (void *) t);
+      if (!entry) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
    }
 
    const glsl_type *t = (const glsl_type *) entry->data;
@@ -1410,9 +1464,12 @@ glsl_array_type(const glsl_type *element,
 static const glsl_type *
 make_cmat_type(linear_ctx *lin_ctx, const struct glsl_cmat_description desc)
 {
-   assert(lin_ctx != NULL);
+   if (!lin_ctx)
+      return NULL;
 
    glsl_type *t = linear_zalloc(lin_ctx, glsl_type);
+   if (!t)
+      return NULL;
    t->base_type = GLSL_TYPE_COOPERATIVE_MATRIX;
    t->sampled_type = GLSL_TYPE_VOID;
    t->vector_elements = 1;
@@ -1424,6 +1481,8 @@ make_cmat_type(linear_ctx *lin_ctx, const struct glsl_cmat_description desc)
                                              mesa_scope_name((mesa_scope)desc.scope),
                                              desc.rows, desc.cols,
                                              glsl_cmat_use_to_string((enum glsl_cmat_use)desc.use));
+   if (!t->name_ptr)
+      return NULL;
 
    return t;
 }
@@ -1438,19 +1497,35 @@ glsl_cmat_type(const struct glsl_cmat_description *desc)
                         (uint64_t)desc->use << 56;
 
    simple_mtx_lock(&glsl_type_cache_mutex);
+   if (!glsl_type_cache.mem_ctx || !glsl_type_cache.lin_ctx) {
+      simple_mtx_unlock(&glsl_type_cache_mutex);
+      return NULL;
+   }
    assert(glsl_type_cache.users > 0);
    void *mem_ctx = glsl_type_cache.mem_ctx;
 
    if (glsl_type_cache.cmat_types == NULL) {
       glsl_type_cache.cmat_types =
          _mesa_hash_table_u64_create(mem_ctx);
+      if (glsl_type_cache.cmat_types == NULL) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
    }
    struct hash_table_u64 *cmat_types = glsl_type_cache.cmat_types;
 
    const glsl_type *t = _mesa_hash_table_u64_search(cmat_types, key);
    if (t == NULL) {
       t = make_cmat_type(glsl_type_cache.lin_ctx, *desc);
+      if (!t) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
       _mesa_hash_table_u64_insert(cmat_types, key, (void *) t);
+      if (_mesa_hash_table_u64_search(cmat_types, key) == NULL) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
    }
 
    simple_mtx_unlock(&glsl_type_cache_mutex);
@@ -1654,12 +1729,20 @@ glsl_struct_type_with_explicit_alignment(const glsl_struct_field *fields,
    const uint32_t key_hash = record_key_hash(&key);
 
    simple_mtx_lock(&glsl_type_cache_mutex);
+   if (!glsl_type_cache.mem_ctx || !glsl_type_cache.lin_ctx) {
+      simple_mtx_unlock(&glsl_type_cache_mutex);
+      return NULL;
+   }
    assert(glsl_type_cache.users > 0);
    void *mem_ctx = glsl_type_cache.mem_ctx;
 
    if (glsl_type_cache.struct_types == NULL) {
       glsl_type_cache.struct_types =
          _mesa_hash_table_create(mem_ctx, record_key_hash, record_key_compare);
+      if (glsl_type_cache.struct_types == NULL) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
    }
    struct hash_table *struct_types = glsl_type_cache.struct_types;
 
@@ -1668,8 +1751,16 @@ glsl_struct_type_with_explicit_alignment(const glsl_struct_field *fields,
    if (entry == NULL) {
       const glsl_type *t = make_struct_type(glsl_type_cache.lin_ctx, fields, num_fields,
                                             name, packed, explicit_alignment);
+      if (!t) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
 
       entry = _mesa_hash_table_insert_pre_hashed(struct_types, key_hash, t, (void *) t);
+      if (!entry) {
+         simple_mtx_unlock(&glsl_type_cache_mutex);
+         return NULL;
+      }
    }
 
    const glsl_type *t = (const glsl_type *) entry->data;
@@ -3626,11 +3717,13 @@ const glsl_type *
 glsl_type_wrap_in_arrays(const glsl_type *t,
                          const glsl_type *arrays)
 {
-   if (!glsl_type_is_array(arrays))
+   if (!t || !glsl_type_is_array(arrays))
       return t;
 
    const glsl_type *elem_type =
       glsl_type_wrap_in_arrays(t, glsl_get_array_element(arrays));
+   if (!elem_type)
+      return NULL;
    return glsl_array_type(elem_type, glsl_get_length(arrays),
                           glsl_get_explicit_stride(arrays));
 }

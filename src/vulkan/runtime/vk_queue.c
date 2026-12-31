@@ -94,6 +94,8 @@ vk_queue_init_impl(struct vk_queue *queue, struct vk_device *device,
       goto fail_pop;
    }
 
+   queue->submit.initialized = true;
+
    if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
       result = vk_queue_start_submit_thread(queue);
       if (result != VK_SUCCESS)
@@ -109,6 +111,7 @@ vk_queue_init_impl(struct vk_queue *queue, struct vk_device *device,
    return VK_SUCCESS;
 
 fail_thread:
+   queue->submit.initialized = false;
    cnd_destroy(&queue->submit.pop);
 fail_pop:
    cnd_destroy(&queue->submit.push);
@@ -773,6 +776,9 @@ static VkResult
 vk_queue_push_submit(struct vk_queue *queue,
                      struct vk_queue_submit *submit)
 {
+   if (queue->capture_submit_query_writes)
+      queue->capture_submit_query_writes(submit, &submit->_query_writes);
+
    mtx_lock(&queue->submit.mutex);
    if (vk_device_is_lost_no_report(queue->base.device)) {
       /* A submit worker may have already stopped after device loss. */
@@ -1086,6 +1092,65 @@ vk_queue_quiesce_pending_sparse_memory(struct vk_queue *queue,
       queue, vk_queue_submit_matches_sparse_memory, &memory);
 }
 
+bool
+vk_queue_has_pending_query_write(struct vk_queue *queue,
+                                 uint32_t pool_handle,
+                                 uint64_t start_B,
+                                 uint64_t end_B)
+{
+   if (!queue || !queue->submit.initialized)
+      return false;
+
+   mtx_lock(&queue->submit.mutex);
+   bool found = false;
+   bool is_head = true;
+   list_for_each_entry(const struct vk_queue_submit, submit,
+                       &queue->submit.submits, link) {
+      const struct vk_queue_query_writes *qw = &submit->_query_writes;
+      if (qw->valid) {
+         if (qw->untracked) {
+            found = true;
+            break;
+         }
+         if (!pool_handle) {
+            if (qw->has_non_ts_writes || qw->range_count > 0) {
+               found = true;
+               break;
+            }
+         } else {
+            for (uint32_t r = 0; r < qw->range_count; r++) {
+               if (qw->ranges[r].handle == pool_handle &&
+                   qw->ranges[r].start_B < end_B &&
+                   start_B < qw->ranges[r].end_B) {
+                  found = true;
+                  break;
+               }
+            }
+            if (found)
+               break;
+         }
+      } else {
+         /* Without an immutable submission-owned query summary, never
+          * dereference command buffers on a queued/flushing/in-flight submit:
+          * once head_waits_completed is set or flushing is active, command
+          * buffers/pools may already have been destroyed by the application. */
+         const bool head_in_flight =
+            is_head &&
+            (queue->submit.flushing ||
+             (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+              p_atomic_read(&queue->submit.head_waits_completed) != 0));
+         if (head_in_flight || !pool_handle ||
+             submit->command_buffer_count > 0) {
+            found = true;
+            break;
+         }
+      }
+      is_head = false;
+   }
+   mtx_unlock(&queue->submit.mutex);
+   return found;
+}
+
 static VkResult
 vk_queue_submit_final(struct vk_queue *queue,
                       struct vk_queue_submit *submit,
@@ -1194,9 +1259,16 @@ vk_queue_submit_final(struct vk_queue *queue,
 
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       if (submit->signals[i].sync != NULL) {
-         vk_sync_pending_end(submit->signals[i].sync, true,
-                             submit->signals[i].signal_value,
-                             pending_tokens[i]);
+         if (unlikely(submit->signals[i].host_deferred)) {
+            p_atomic_xchg(&submit->signals[i].sync->has_host_deferred_signal, 1);
+            if (!(vk_sync_get_flags(submit->signals[i].sync) & VK_SYNC_IS_TIMELINE))
+               vk_sync_clear_pending(submit->signals[i].sync);
+            vk_sync_pending_end(submit->signals[i].sync, false, 0, 0);
+         } else {
+            vk_sync_pending_end(submit->signals[i].sync, true,
+                                submit->signals[i].signal_value,
+                                pending_tokens[i]);
+         }
       }
    }
    STACK_ARRAY_FINISH(pending_tokens);
@@ -1578,7 +1650,8 @@ vk_queue_submit_waits_private_deferrable(const struct vk_device *device,
          return false;
       if (vk_sync_wait_is_known_pending(sync, submit->waits[i].wait_value))
          continue;
-      if (!vk_sync_is_private(sync))
+      if (!vk_sync_is_private(sync) ||
+          unlikely(p_atomic_read(&sync->has_host_deferred_signal) != 0))
          return false;
    }
    return true;
@@ -1718,6 +1791,9 @@ vk_queue_push_deferred(struct vk_queue *queue,
                        struct vk_queue_submit *submit)
 {
    struct vk_device *device = queue->base.device;
+
+   if (queue->capture_submit_query_writes)
+      queue->capture_submit_query_writes(submit, &submit->_query_writes);
 
    mtx_lock(&queue->submit.mutex);
    if (vk_device_is_lost_no_report(device)) {
@@ -2662,6 +2738,7 @@ vk_queue_finish(struct vk_queue *queue)
    }
 #endif
 
+   queue->submit.initialized = false;
    cnd_destroy(&queue->submit.pop);
    cnd_destroy(&queue->submit.push);
    mtx_destroy(&queue->submit.mutex);

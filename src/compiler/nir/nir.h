@@ -4683,6 +4683,8 @@ nir_function_impl_add_variable(nir_function_impl *impl, nir_variable *var)
 }
 
 nir_variable *nir_variable_create_zeroed(nir_shader *nir);
+bool nir_variable_set_name_checked(nir_shader *nir, nir_variable *var,
+                                   const char *name);
 void nir_variable_set_name(nir_shader *nir, nir_variable *var,
                            const char *name);
 void nir_variable_set_namef(nir_shader *nir, nir_variable *var,
@@ -4691,6 +4693,18 @@ void nir_variable_append_namef(nir_shader *nir, nir_variable *var,
                                const char *fmt, ...) PRINTFLIKE(3, 4);
 void nir_variable_steal_name(nir_shader *nir, nir_variable *dst,
                              nir_variable *src);
+
+/** creates a variable without adding it to shader->variables */
+nir_variable *nir_variable_create_detached(nir_shader *shader,
+                                           nir_variable_mode mode,
+                                           const struct glsl_type *type,
+                                           const char *name);
+/** creates a local variable without adding it to impl->locals */
+nir_variable *nir_local_variable_create_detached(nir_shader *shader,
+                                                 const struct glsl_type *type,
+                                                 const char *name);
+/** releases a variable that has not been added to any list */
+void nir_variable_destroy_detached(nir_shader *shader, nir_variable *var);
 
 /** creates a variable, sets a few defaults, and adds it to the list */
 nir_variable *nir_variable_create(nir_shader *shader,
@@ -4757,12 +4771,21 @@ nir_function_impl *nir_function_impl_create_bare(nir_shader *shader);
 
 nir_block *nir_block_create(nir_function_impl *impl);
 nir_if *nir_if_create(nir_function_impl *impl);
+void nir_if_destroy_detached(nir_if *if_stmt);
 nir_loop *nir_loop_create(nir_function_impl *impl);
+void nir_loop_destroy_detached(nir_loop *loop);
+void nir_instr_destroy_detached(nir_instr *instr);
+void nir_function_impl_destroy_detached(nir_shader *shader,
+                                        nir_function_impl *impl);
+bool nir_shader_reserve_gc_instrs(nir_shader *shader, unsigned count);
 
 nir_function_impl *nir_cf_node_get_function(nir_cf_node *node);
 
 /** requests that the given pieces of metadata be generated */
 void nir_metadata_require(nir_function_impl *impl, nir_metadata required, ...);
+/** requests metadata, returning false if allocation failed */
+bool nir_metadata_require_checked(nir_function_impl *impl,
+                                  nir_metadata required, ...);
 /** Preserves all metadata for the given shader */
 void nir_shader_preserve_all_metadata(nir_shader *shader);
 /** dirties all metadata and fills it with obviously wrong information */
@@ -5438,8 +5461,12 @@ nir_alu_instr *nir_alu_instr_clone(nir_shader *s, const nir_alu_instr *orig);
 
 nir_shader *nir_shader_clone(void *mem_ctx, const nir_shader *s);
 nir_function *nir_function_clone(nir_shader *ns, const nir_function *fxn);
+nir_function *nir_function_clone_checked(nir_shader *ns,
+                                         const nir_function *fxn);
 nir_function_impl *nir_function_impl_clone(nir_shader *shader,
                                            const nir_function_impl *fi);
+nir_function_impl *nir_function_impl_clone_checked(nir_shader *shader,
+                                                   const nir_function_impl *fi);
 nir_function_impl *
 nir_function_impl_clone_remap_globals(nir_shader *shader,
                                       const nir_function_impl *fi,
@@ -5737,8 +5764,10 @@ bool nir_shader_lower_instructions(nir_shader *shader,
                                    nir_lower_instr_cb lower,
                                    void *cb_data);
 
+bool nir_calc_dominance_impl_checked(nir_function_impl *impl);
 void nir_calc_dominance_impl(nir_function_impl *impl);
 void nir_calc_dominance(nir_shader *shader);
+bool nir_calc_dominance_lca_impl_checked(nir_function_impl *impl);
 void nir_calc_dominance_lca_impl(nir_function_impl *impl);
 
 /**
@@ -5793,7 +5822,13 @@ nir_def *nir_inline_function_impl(nir_builder *b,
                                   const nir_function_impl *impl,
                                   nir_def **params,
                                   struct hash_table *shader_var_remap);
+bool nir_inline_function_impl_checked(nir_builder *b,
+                                      const nir_function_impl *impl,
+                                      nir_def **params,
+                                      struct hash_table *shader_var_remap,
+                                      nir_def **result);
 bool nir_inline_functions(nir_shader *shader);
+bool nir_inline_functions_checked(nir_shader *shader, bool *oom);
 void nir_cleanup_functions(nir_shader *shader);
 bool nir_link_shader_functions(nir_shader *shader,
                                const nir_shader *link_shader);
@@ -6330,6 +6365,10 @@ typedef struct nir_remove_dead_variables_options {
 
 bool nir_remove_dead_variables(nir_shader *shader, nir_variable_mode modes,
                                const nir_remove_dead_variables_options *options);
+bool nir_remove_dead_variables_checked(nir_shader *shader,
+                                       nir_variable_mode modes,
+                                       const nir_remove_dead_variables_options *options,
+                                       bool *oom);
 
 bool nir_lower_variable_initializers(nir_shader *shader,
                                      nir_variable_mode modes);
@@ -7134,6 +7173,7 @@ bool nir_normalize_cubemap_coords(nir_shader *shader);
 
 bool nir_shader_supports_implicit_lod(nir_shader *shader);
 
+bool nir_live_defs_impl_checked(nir_function_impl *impl);
 void nir_live_defs_impl(nir_function_impl *impl);
 void nir_free_live_defs_impl(nir_function_impl *impl);
 
@@ -7892,6 +7932,9 @@ struct nir_lower_coopmat_args {
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,
                                                       const struct nir_lower_coopmat_args *args);
+bool nir_lower_cooperative_matrix_flexible_dimensions_checked(nir_shader *shader,
+                                                              const struct nir_lower_coopmat_args *args,
+                                                              bool *oom);
 
 bool nir_unlower_io_to_vars(nir_shader *nir, bool keep_intrinsics);
 
@@ -7904,6 +7947,37 @@ bool nir_normalize_sin_cos(nir_shader *shader);
  * Drivers call the init for this with the call operation,
  * then in a loop use it to calculate the tensor ptr.
  */
+struct nir_cf_if_pool;
+
+struct nir_tensor_decode_pool {
+   nir_variable **vars;
+   nir_call_instr **calls;
+   unsigned count;
+   unsigned next;
+};
+
+static inline void
+nir_tensor_decode_pool_take(nir_function_impl *impl,
+                            struct nir_tensor_decode_pool *pool,
+                            nir_function *fn,
+                            nir_variable **out_var,
+                            nir_call_instr **out_call)
+{
+   while (pool->next < pool->count && !pool->calls[pool->next])
+      pool->next++;
+   for (unsigned i = pool->next; i < pool->count; i++) {
+      if (pool->calls[i] && pool->calls[i]->callee == fn) {
+         *out_var = pool->vars[i];
+         *out_call = pool->calls[i];
+         pool->vars[i] = NULL;
+         pool->calls[i] = NULL;
+         nir_function_impl_add_variable(impl, *out_var);
+         return;
+      }
+   }
+   UNREACHABLE("insufficient tensor decode pool capacity");
+}
+
 struct nir_calc_tensor_info {
    nir_deref_instr *view;
    nir_def *spans;
@@ -7935,6 +8009,8 @@ struct nir_calc_tensor_info {
    nir_def *skip_value;
    nir_function *decode_fnptr;
    nir_function *decode_vec_fnptr;
+   struct nir_cf_if_pool *if_pool;
+   struct nir_tensor_decode_pool *decode_pool;
 };
 
 void nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,

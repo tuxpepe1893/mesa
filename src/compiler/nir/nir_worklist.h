@@ -35,6 +35,9 @@ extern "C" {
 
 typedef u_worklist nir_block_worklist;
 
+#define nir_block_worklist_init_checked(w, num_blocks, mem_ctx) \
+   u_worklist_init_checked(w, num_blocks, mem_ctx)
+
 #define nir_block_worklist_init(w, num_blocks, mem_ctx) \
    u_worklist_init(w, num_blocks, mem_ctx)
 

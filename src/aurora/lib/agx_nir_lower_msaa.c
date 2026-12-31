@@ -1962,7 +1962,8 @@ movable_read_source(nir_src *src, void *data)
    if (!nir_foreach_src(instr, movable_read_source, state))
       return false;
 
-   _mesa_set_add(state->checked, instr);
+   if (!_mesa_set_add(state->checked, instr))
+      return false;
    return true;
 }
 
@@ -1983,6 +1984,8 @@ move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
       .impl = impl,
       .checked = _mesa_pointer_set_create(NULL),
    };
+   if (!state.checked)
+      return false;
    struct util_dynarray reads;
    util_dynarray_init(&reads, NULL);
    bool movable = true;
@@ -1993,7 +1996,13 @@ move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
 
          movable = !pinned && agx_block_runs_once(impl, block) &&
                    nir_foreach_src(instr, movable_read_source, &state);
-         util_dynarray_append(&reads, instr);
+         if (movable) {
+            nir_instr **slot = util_dynarray_grow(&reads, nir_instr *, 1);
+            if (!slot)
+               movable = false;
+            else
+               *slot = instr;
+         }
       }
    }
    if (movable) {

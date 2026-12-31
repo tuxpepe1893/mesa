@@ -6,6 +6,7 @@
 #ifndef RANGE_MINIMUM_QUERY_H
 #define RANGE_MINIMUM_QUERY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -35,6 +36,10 @@ range_minimum_query_table_init(struct range_minimum_query_table *table)
 {
    memset((void*) table, 0, sizeof(*table));
 }
+
+bool
+range_minimum_query_table_resize_checked(struct range_minimum_query_table *table,
+                                         void *mem_ctx, uint32_t width);
 
 void
 range_minimum_query_table_resize(struct range_minimum_query_table *table,

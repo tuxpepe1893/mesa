@@ -342,6 +342,14 @@ nir_if *
 nir_push_if(nir_builder *build, nir_def *condition);
 
 nir_if *
+nir_push_if_with_pool(nir_builder *build, nir_def *condition,
+                      nir_if *nif, nir_cf_block_pool *pool);
+
+nir_if *
+nir_push_if_from_pool(nir_builder *build, nir_def *condition,
+                      nir_cf_if_pool *pool);
+
+nir_if *
 nir_push_else(nir_builder *build, nir_if *nif);
 
 void nir_pop_if(nir_builder *build, nir_if *nif);

@@ -7,6 +7,7 @@
 #ifndef _UTIL_SPARSE_BITSET_H
 #define _UTIL_SPARSE_BITSET_H
 
+#include <stdlib.h>
 #include "rb_tree.h"
 #include "bitset.h"
 #include "ralloc.h"
@@ -63,18 +64,34 @@ _u_sparse_bitset_is_small(const struct u_sparse_bitset *s)
    return s->capacity != 0;
 }
 
-static inline void
-u_sparse_bitset_init(struct u_sparse_bitset *s, unsigned capacity,
-                     void *mem_ctx)
+static inline bool
+u_sparse_bitset_init_checked(struct u_sparse_bitset *s, unsigned capacity,
+                             void *mem_ctx)
 {
    if (capacity && capacity < U_SPARSE_BITSET_SMALL_SET_THRESHOLD) {
       s->vals = BITSET_RZALLOC(mem_ctx, capacity);
+      if (!s->vals) {
+         rb_tree_init(&s->tree);
+         s->mem_ctx = mem_ctx;
+         s->capacity = 0;
+         return false;
+      }
       s->capacity = capacity;
    } else {
       rb_tree_init(&s->tree);
       s->mem_ctx = mem_ctx;
       s->capacity = 0;
    }
+
+   return true;
+}
+
+static inline void
+u_sparse_bitset_init(struct u_sparse_bitset *s, unsigned capacity,
+                     void *mem_ctx)
+{
+   if (unlikely(!u_sparse_bitset_init_checked(s, capacity, mem_ctx)))
+      abort();
 }
 
 static inline void
@@ -132,6 +149,8 @@ _u_sparse_bitset_get_or_add_node(struct u_sparse_bitset *s, unsigned offset)
    struct u_sparse_bitset_node *node = _u_sparse_bitset_get_node(s, offset);
    if (!node) {
       node = rzalloc(s->mem_ctx, struct u_sparse_bitset_node);
+      if (!node)
+         return NULL;
       node->offset = offset;
       rb_tree_insert(&s->tree, &node->node, _u_sparse_bitset_node_compare);
    }
@@ -139,18 +158,29 @@ _u_sparse_bitset_get_or_add_node(struct u_sparse_bitset *s, unsigned offset)
    return node;
 }
 
-static inline void
-u_sparse_bitset_set(struct u_sparse_bitset *s, unsigned bit)
+static inline bool
+u_sparse_bitset_set_checked(struct u_sparse_bitset *s, unsigned bit)
 {
    if (_u_sparse_bitset_is_small(s)) {
       assert(bit < s->capacity);
       BITSET_SET(s->vals, bit);
+      return true;
    } else {
       struct u_sparse_bitset_node *node =
          _u_sparse_bitset_get_or_add_node(s, bit & U_SPARSE_BITSET_OFFSET_MASK);
+      if (!node)
+         return false;
 
       BITSET_SET(node->vals, bit & U_SPARSE_BITSET_BIT_INDEX_MASK);
+      return true;
    }
+}
+
+static inline void
+u_sparse_bitset_set(struct u_sparse_bitset *s, unsigned bit)
+{
+   if (unlikely(!u_sparse_bitset_set_checked(s, bit)))
+      abort();
 }
 
 static inline void
@@ -215,14 +245,30 @@ u_sparse_bitset_cmp(struct u_sparse_bitset *a, struct u_sparse_bitset *b)
 }
 
 static inline void
-u_sparse_bitset_dup_with_ctx(struct u_sparse_bitset *dst,
-                             struct u_sparse_bitset *src, void *mem_ctx)
+u_sparse_bitset_free(struct u_sparse_bitset *s)
 {
-   u_sparse_bitset_init(dst, src->capacity, mem_ctx);
+   if (_u_sparse_bitset_is_small(s)) {
+      ralloc_free(s->vals);
+      s->vals = NULL;
+      s->capacity = 0;
+   } else {
+      rb_tree_foreach_safe(struct u_sparse_bitset_node, node, &s->tree, node) {
+         rb_tree_remove(&s->tree, &node->node);
+         ralloc_free(node);
+      }
+   }
+}
+
+static inline bool
+u_sparse_bitset_dup_with_ctx_checked(struct u_sparse_bitset *dst,
+                                     struct u_sparse_bitset *src, void *mem_ctx)
+{
+   if (!u_sparse_bitset_init_checked(dst, src->capacity, mem_ctx))
+      return false;
 
    if (_u_sparse_bitset_is_small(src)) {
       memcpy(dst->vals, src->vals, BITSET_BYTES(src->capacity));
-      return;
+      return true;
    }
 
    rb_tree_foreach(struct u_sparse_bitset_node, node, &src->tree, node) {
@@ -232,10 +278,31 @@ u_sparse_bitset_dup_with_ctx(struct u_sparse_bitset *dst,
       struct u_sparse_bitset_node *dst_node =
          (struct u_sparse_bitset_node *)ralloc_memdup(
             mem_ctx, node, sizeof(struct u_sparse_bitset_node));
+      if (!dst_node) {
+         u_sparse_bitset_free(dst);
+         return false;
+      }
 
       rb_tree_insert(&dst->tree, &dst_node->node,
                      _u_sparse_bitset_node_compare);
    }
+
+   return true;
+}
+
+static inline void
+u_sparse_bitset_dup_with_ctx(struct u_sparse_bitset *dst,
+                             struct u_sparse_bitset *src, void *mem_ctx)
+{
+   if (unlikely(!u_sparse_bitset_dup_with_ctx_checked(dst, src, mem_ctx)))
+      abort();
+}
+
+static inline bool
+u_sparse_bitset_dup_checked(struct u_sparse_bitset *dst,
+                            struct u_sparse_bitset *src)
+{
+   return u_sparse_bitset_dup_with_ctx_checked(dst, src, src->mem_ctx);
 }
 
 static inline void
@@ -258,25 +325,47 @@ _u_bitset_merge(BITSET_WORD *dst, const BITSET_WORD *src, unsigned words)
 }
 
 static inline bool
-u_sparse_bitset_merge(struct u_sparse_bitset *dst, struct u_sparse_bitset *src)
+u_sparse_bitset_merge_checked(struct u_sparse_bitset *dst,
+                              struct u_sparse_bitset *src,
+                              bool *changed_out)
 {
    bool changed = false;
    assert(dst->capacity == src->capacity);
 
    if (_u_sparse_bitset_is_small(src)) {
-      return _u_bitset_merge(dst->vals, src->vals, BITSET_WORDS(src->capacity));
+      changed = _u_bitset_merge(dst->vals, src->vals,
+                                BITSET_WORDS(src->capacity));
+      if (changed_out)
+         *changed_out = changed;
+      return true;
    }
 
    rb_tree_foreach(struct u_sparse_bitset_node, node, &src->tree, node) {
       if (!BITSET_IS_EMPTY(node->vals)) {
          struct u_sparse_bitset_node *dst_node =
             _u_sparse_bitset_get_or_add_node(dst, node->offset);
+         if (!dst_node) {
+            if (changed_out)
+               *changed_out = changed;
+            return false;
+         }
 
          changed |=
             _u_bitset_merge(dst_node->vals, node->vals, ARRAY_SIZE(node->vals));
       }
    }
 
+   if (changed_out)
+      *changed_out = changed;
+   return true;
+}
+
+static inline bool
+u_sparse_bitset_merge(struct u_sparse_bitset *dst, struct u_sparse_bitset *src)
+{
+   bool changed = false;
+   if (unlikely(!u_sparse_bitset_merge_checked(dst, src, &changed)))
+      abort();
    return changed;
 }
 
@@ -293,19 +382,6 @@ u_sparse_bitset_count(struct u_sparse_bitset *s)
       }
 
       return sum;
-   }
-}
-
-static inline void
-u_sparse_bitset_free(struct u_sparse_bitset *s)
-{
-   if (_u_sparse_bitset_is_small(s)) {
-      ralloc_free(s->vals);
-   } else {
-      rb_tree_foreach_safe(struct u_sparse_bitset_node, node, &s->tree, node) {
-         rb_tree_remove(&s->tree, &node->node);
-         ralloc_free(node);
-      }
    }
 }
 
@@ -459,12 +535,12 @@ _u_sparse_bitset_next_set_word(const struct u_sparse_bitset *s,
 /* Populate an empty sparse bitset from a dense BITSET_WORD array in one pass,
  * allocating at most one RB-tree node per U_SPARSE_BITSET_BITS_PER_NODE chunk.
  */
-static inline void
-u_sparse_bitset_from_dense(struct u_sparse_bitset *s,
-                           const BITSET_WORD *dense, unsigned num_bits)
+static inline bool
+u_sparse_bitset_from_dense_checked(struct u_sparse_bitset *s,
+                                   const BITSET_WORD *dense, unsigned num_bits)
 {
    if (!num_bits)
-      return;
+      return true;
 
    const unsigned words = BITSET_WORDS(num_bits);
    const unsigned rem_bits = num_bits % BITSET_WORDBITS;
@@ -475,7 +551,7 @@ u_sparse_bitset_from_dense(struct u_sparse_bitset *s,
       assert(num_bits <= s->capacity);
       memcpy(s->vals, dense, words * sizeof(BITSET_WORD));
       s->vals[words - 1] &= last_mask;
-      return;
+      return true;
    }
 
    const unsigned chunk_words = BITSET_WORDS(U_SPARSE_BITSET_BITS_PER_NODE);
@@ -493,12 +569,25 @@ u_sparse_bitset_from_dense(struct u_sparse_bitset *s,
 
       struct u_sparse_bitset_node *node =
          rzalloc(s->mem_ctx, struct u_sparse_bitset_node);
+      if (!node) {
+         u_sparse_bitset_free(s);
+         return false;
+      }
       node->offset = base_w * BITSET_WORDBITS;
       memcpy(node->vals, dense + base_w, n * sizeof(BITSET_WORD));
       if (base_w + n == words)
          node->vals[n - 1] &= last_mask;
       rb_tree_insert(&s->tree, &node->node, _u_sparse_bitset_node_compare);
    }
+   return true;
+}
+
+static inline void
+u_sparse_bitset_from_dense(struct u_sparse_bitset *s,
+                           const BITSET_WORD *dense, unsigned num_bits)
+{
+   if (unlikely(!u_sparse_bitset_from_dense_checked(s, dense, num_bits)))
+      abort();
 }
 
 #endif //_UTIL_SPARSE_BITSET_H

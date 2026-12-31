@@ -273,16 +273,16 @@ fail:
    return NULL;
 }
 
-nir_shader *
+VkResult
 vk_spirv_to_nir(struct vk_device *device,
                 const uint32_t *spirv_data, size_t spirv_size_B,
                 mesa_shader_stage stage, const char *entrypoint_name,
                 const VkSpecializationInfo *spec_info,
                 const struct spirv_to_nir_options *spirv_options,
                 const struct nir_shader_compiler_options *nir_options,
-                bool internal,
-                void *mem_ctx)
+                bool internal, void *mem_ctx, nir_shader **nir_out)
 {
+   *nir_out = NULL;
    assert(spirv_size_B >= 4 && spirv_size_B % 4 == 0);
    assert(spirv_data[0] == SPIR_V_MAGIC_NUMBER);
 
@@ -316,7 +316,7 @@ vk_spirv_to_nir(struct vk_device *device,
    vtn_free_specialization(spec);
 
    if (nir == NULL)
-      return NULL;
+      return vk_errorf(device, VK_ERROR_UNKNOWN, "spirv_to_nir failed");
 
    assert(nir->info.stage == stage);
    nir_validate_shader(nir, "after spirv_to_nir");
@@ -333,7 +333,12 @@ vk_spirv_to_nir(struct vk_device *device,
    NIR_PASS(_, nir, nir_lower_returns);
    if (spirv_options_local.nir_pre_inline)
       spirv_options_local.nir_pre_inline(nir);
-   NIR_PASS(_, nir, nir_inline_functions);
+   bool inline_oom = false;
+   NIR_PASS(_, nir, nir_inline_functions_checked, &inline_oom);
+   if (inline_oom) {
+      ralloc_free(nir);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_deref);
@@ -381,5 +386,6 @@ vk_spirv_to_nir(struct vk_device *device,
 
    NIR_PASS(_, nir, nir_propagate_invariant, false);
 
-   return nir;
+   *nir_out = nir;
+   return VK_SUCCESS;
 }

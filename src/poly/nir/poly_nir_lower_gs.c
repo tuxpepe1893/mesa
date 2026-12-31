@@ -164,6 +164,10 @@ lower_gs_intrinsics(nir_shader *shader, bool main_side_effects)
 struct lower_gs_state {
    int static_count[POLY_MAX_VERTEX_STREAMS];
 
+   /* Only the checked entry point can discard a partially lowered shader. */
+   bool checked;
+   bool oom;
+
    /* The index of each counter in the count buffer, or -1 if it's not in the
     * count buffer.
     *
@@ -180,6 +184,12 @@ struct lower_gs_state {
 
    struct poly_gs_info *info;
 };
+
+/* Legacy NIR_PASS callers have no failure channel. Keep using their original
+ * on-demand block splits instead of reserving pools they cannot recover from.
+ */
+#define GS_CALL_VOID(checked, helper, ...)                                      \
+   ((checked) ? helper##_checked(__VA_ARGS__) : (helper(__VA_ARGS__), true))
 
 /* Helpers for loading from the vertex state buffer */
 static nir_def *
@@ -489,10 +499,19 @@ write_xfb_counts(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *id =
       state->info->prefix_sum ? calc_unrolled_id(b) : nir_imm_int(b, 0);
 
-   nir_def *addr =
-      poly_load_xfb_count_address(b, nir_load_geometry_param_buffer_poly(b),
-                                  nir_imm_int(b, state->count_index[stream]),
-                                  nir_imm_int(b, state->info->count_words), id);
+   nir_def *params = nir_load_geometry_param_buffer_poly(b);
+   nir_def *index = nir_imm_int(b, state->count_index[stream]);
+   nir_def *words = nir_imm_int(b, state->info->count_words);
+   nir_def *addr;
+   if (state->checked) {
+      if (!poly_load_xfb_count_address_checked(b, params, index, words, id,
+                                               &addr)) {
+         state->oom = true;
+         return;
+      }
+   } else {
+      addr = poly_load_xfb_count_address(b, params, index, words, id);
+   }
 
    if (state->info->prefix_sum) {
       nir_store_global(b, intr->src[2].ssa, addr);
@@ -520,11 +539,16 @@ remove_gs_outputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static bool
 lower_gs_count_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_set_vertex_and_primitive_count)
+   struct lower_gs_state *state = data;
+   if (state->oom ||
+       intr->intrinsic != nir_intrinsic_set_vertex_and_primitive_count)
       return false;
 
-   b->cursor = nir_instr_remove(&intr->instr);
-   write_xfb_counts(b, intr, data);
+   b->cursor = nir_before_instr(&intr->instr);
+   write_xfb_counts(b, intr, state);
+   if (!state->oom)
+      nir_instr_remove(&intr->instr);
+   /* The arguments were inserted even if inlining failed. */
    return true;
 }
 
@@ -568,6 +592,8 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state,
 {
    /* Don't muck up the original shader */
    nir_shader *shader = nir_shader_clone(NULL, gs);
+   if (!shader)
+      return NULL;
 
    /* The outputs are for the main shader. Remove them first, so that an atomic
     * whose result only reaches an output is stripped too.
@@ -586,6 +612,10 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state,
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_gs_count_instr,
             nir_metadata_control_flow, state);
+   if (state->oom) {
+      ralloc_free(shader);
+      return NULL;
+   }
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_id,
             nir_metadata_control_flow, NULL);
@@ -1028,6 +1058,8 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
 {
    /* Don't muck up the original shader */
    nir_shader *shader = nir_shader_clone(NULL, gs);
+   if (!shader)
+      return NULL;
    if (main_side_effects && !state->capture)
       strip_api_side_effects(shader, remove_dead, eliminate_local_ray_queries);
 
@@ -1269,8 +1301,10 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
 static bool
 lower_gs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *state_)
 {
-   b->cursor = nir_before_instr(&intr->instr);
    struct lower_gs_state *state = state_;
+   if (state->oom)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
    case nir_intrinsic_set_vertex_and_primitive_count: {
@@ -1279,7 +1313,7 @@ lower_gs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *state_)
 
       /* All streams are merged, just pick a single instruction */
       if (nir_intrinsic_stream_id(intr) == 0) {
-         poly_pad_index_gs(
+         state->oom = !GS_CALL_VOID(state->checked, poly_pad_index_gs,
             b, load_geometry_param(b, output_index_buffer),
             nir_imul_imm(b, calc_unrolled_id(b), state->info->max_indices),
             intr->src[1].ssa, nir_imm_int(b, state->info->max_indices));
@@ -1292,7 +1326,7 @@ lower_gs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *state_)
       if (state->info->shape != POLY_GS_SHAPE_DYNAMIC_INDEXED)
          break;
 
-      poly_write_strip(
+      state->oom = !GS_CALL_VOID(state->checked, poly_write_strip,
          b, load_geometry_param(b, output_index_buffer),
          nir_imul_imm(b, calc_unrolled_id(b), state->info->max_indices),
          intr->src[0].ssa,
@@ -1312,7 +1346,9 @@ lower_gs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *state_)
       return false;
    }
 
-   nir_instr_remove(&intr->instr);
+   if (!state->oom)
+      nir_instr_remove(&intr->instr);
+   /* Keep the original intrinsic on failure, but report inserted arguments. */
    return true;
 }
 
@@ -1354,13 +1390,13 @@ struct poly_xfb_key {
  */
 static nir_shader *
 create_pre_gs(struct poly_xfb_key *key,
-              const nir_shader_compiler_options *options)
+              const nir_shader_compiler_options *options, bool checked)
 {
    nir_builder b_ = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
                                                    "Pre-GS patch up");
    nir_builder *b = &b_;
 
-   poly_pre_gs(
+   bool ok = GS_CALL_VOID(checked, poly_pre_gs,
       b, nir_load_geometry_param_buffer_poly(b), nir_imm_int(b, key->streams),
       nir_imm_int(b, key->buffers_written),
       nir_imm_ivec4(b, key->buffer_to_stream[0], key->buffer_to_stream[1],
@@ -1381,6 +1417,10 @@ create_pre_gs(struct poly_xfb_key *key,
       nir_load_stat_query_address_poly(b, .base = PIPE_STAT_QUERY_C_PRIMITIVES),
       nir_load_stat_query_address_poly(b,
                                        .base = PIPE_STAT_QUERY_C_INVOCATIONS));
+   if (!ok) {
+      ralloc_free(b->shader);
+      return NULL;
+   }
    return b->shader;
 }
 
@@ -1922,15 +1962,19 @@ can_capture_outputs(const nir_shader *gs, bool per_vertex)
           !(gs->info.gs.active_stream_mask & ~1);
 }
 
-bool
-poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
-                               nir_shader **gs_copy, nir_shader **pre_gs,
-                               struct poly_gs_info *info,
-                               bool eliminate_local_ray_queries,
-                               enum poly_gs_side_effects side_effects,
-                               poly_nir_remove_dead_fn remove_dead,
-                               bool per_vertex)
+static bool
+lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+         nir_shader **pre_gs, struct poly_gs_info *info,
+         bool eliminate_local_ray_queries,
+         enum poly_gs_side_effects side_effects,
+         poly_nir_remove_dead_fn remove_dead, bool per_vertex, bool checked)
 {
+   *gs_copy = NULL;
+   if (gs_count)
+      *gs_count = NULL;
+   if (pre_gs)
+      *pre_gs = NULL;
+
    /* Lower I/O as assumed by the rest of GS lowering */
    if (gs->xfb_info != NULL) {
       /* Fold constant offset srcs for IO. */
@@ -2006,7 +2050,9 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    /* If we know counts at compile-time we can simplify, so try to figure out
     * the counts statically.
     */
-   struct lower_gs_state gs_state = {.info = info, .capture = capture};
+   struct lower_gs_state gs_state = {
+      .info = info, .capture = capture, .checked = checked,
+   };
 
    *info = (struct poly_gs_info){
       .mode = gs->info.gs.output_primitive,
@@ -2067,6 +2113,8 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
 
    *gs_copy = create_gs_rast_shader(gs, &gs_state, main_side_effects,
                                     remove_dead, eliminate_local_ray_queries);
+   if (!*gs_copy)
+      return false;
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_id,
             nir_metadata_control_flow, NULL);
@@ -2078,13 +2126,12 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    NIR_PASS(_, gs, nir_remove_dead_variables, nir_var_function_temp, NULL);
 
    /* If there is any unknown count, we need a geometry count shader */
-   if (gs_count) {
-      if (info->count_words > 0)
-         *gs_count = create_geometry_count_shader(
-            gs, &gs_state, main_side_effects, remove_dead,
-            eliminate_local_ray_queries);
-      else
-         *gs_count = NULL;
+   if (gs_count && info->count_words > 0) {
+      *gs_count = create_geometry_count_shader(
+         gs, &gs_state, main_side_effects, remove_dead,
+         eliminate_local_ray_queries);
+      if (!*gs_count)
+         return false;
    }
 
    /* With main_side_effects the main kernel keeps the API stores and
@@ -2108,6 +2155,8 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_instr,
             nir_metadata_none, &gs_state);
+   if (gs_state.oom)
+      return false;
 
    /* Clean up after all that lowering we did */
    NIR_PASS(_, gs, nir_lower_global_vars_to_local);
@@ -2176,8 +2225,11 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    }
 
    /* Create auxiliary programs */
-   if (pre_gs)
-      *pre_gs = create_pre_gs(&key, gs->options);
+   if (pre_gs) {
+      *pre_gs = create_pre_gs(&key, gs->options, checked);
+      if (!*pre_gs)
+         return false;
+   }
    return true;
 }
 
@@ -2240,14 +2292,32 @@ poly_nir_lower_vs_before_gs(struct nir_shader *vs)
                                      nir_metadata_control_flow, NULL);
 }
 
+bool
+poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
+                               nir_shader **gs_copy, nir_shader **pre_gs,
+                               struct poly_gs_info *info,
+                               bool eliminate_local_ray_queries,
+                               enum poly_gs_side_effects side_effects,
+                               poly_nir_remove_dead_fn remove_dead,
+                               bool per_vertex)
+{
+   return lower_gs(gs, gs_count, gs_copy, pre_gs, info,
+                   eliminate_local_ray_queries, side_effects, remove_dead,
+                   per_vertex, true);
+}
+
 /* Existing backends retain the original query side-effect rules. */
 bool
 poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
                   nir_shader **pre_gs, struct poly_gs_info *info)
 {
-   return poly_nir_lower_gs_with_options(gs, gs_count, gs_copy, pre_gs, info,
-                                         false, POLY_GS_SIDE_EFFECTS_REPLAY,
-                                         NULL, false);
+   /* Legacy NIR_PASS callers interpret false as unchanged IR. As with the
+    * unchecked bindgen call, they cannot continue without a required shader.
+    */
+   if (!lower_gs(gs, gs_count, gs_copy, pre_gs, info, false,
+                 POLY_GS_SIDE_EFFECTS_REPLAY, NULL, false, false))
+      abort();
+   return true;
 }
 
 static nir_def *

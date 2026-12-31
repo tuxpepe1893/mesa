@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "c11/threads.h"
 #include "util/simple_mtx.h"
 #include "vk_sync.h"
 
@@ -107,7 +108,24 @@ struct hk_qcopy_sync_clock {
    const struct vk_sync *sync;
    uint64_t value;
    uint64_t after;
+   /* 0 for committed entries; non-zero transaction ID while the producing
+    * submission's ioctl outcome is unresolved. */
+   uint64_t txn_id;
+   /* Monotonic creation sequence under gw->lock so committing a binary signal
+    * never drops a newer concurrent producer's entry. */
+   uint64_t seq;
+   bool is_timeline;
    struct hk_qcopy_clock clock;
+};
+
+#define HK_QCOPY_TL_FLOORS 256
+
+/* Committed timeline signal floor recorded independently of whether that
+ * signal carried live host-copy dependencies, so subsequent out-of-order
+ * insertions recover the highest committed lower predecessor value. */
+struct hk_qcopy_tl_floor {
+   const struct vk_sync *sync;
+   uint64_t value;
 };
 
 #define HK_GPU_WAIT_TAGS 32
@@ -286,17 +304,39 @@ struct hk_gpu_waits {
    struct hk_gpu_wait_reservation reserved[HK_GPU_WAIT_RESERVATIONS];
    /* Payloads that depend on host query copies still in flight. An entry whose
     * copies have finished changes nothing, so stale ones are harmless and are
-    * only removed to make room. */
+    * only removed to make room. Callers reserve capacity before accepting a
+    * host-copy offload or publishing signals so OOM never introduces
+    * device-wide dependencies across unrelated queues. */
    struct {
       struct hk_qcopy_sync_clock *entries;
       uint32_t count;
       uint32_t capacity;
-      /* Atomic mirror of (count + has_lost) so hot submit paths skip gw->lock
-       * when no stamped payloads are tracked. */
+      uint32_t reserved;
+      uint64_t next_txn_id;
+      uint64_t next_seq;
+      /* Intrusive list of in-flight hk_qcopy_txn instances protected by
+       * gw->lock so destroy/init/reset/import/move can invalidate captured
+       * vk_sync pointers before an address can be reused for a new sync. */
+      struct hk_qcopy_txn *active_txns;
+      /* Atomic mirror of active_txns length so sync lifecycle hooks skip
+       * gw->lock when neither entries nor active transactions exist. */
+      uint32_t active_txn_count;
+      /* Futex-backed transaction completion epoch and waiter count so
+       * dependency collectors wait for overlapping active transactions on
+       * other threads to commit or abort before permanently joining
+       * conservative dependencies into a consumer's causal clock. */
+      uint32_t txn_epoch;
+      uint32_t txn_waiters;
+      /* Never evict a pending predecessor. Queue submissions reserve room
+       * here before publishing anything, even for clockless signals. */
+      struct hk_qcopy_tl_floor inline_floors[HK_QCOPY_TL_FLOORS];
+      struct hk_qcopy_tl_floor *heap_floors;
+      uint32_t tl_floor_count;
+      uint32_t tl_floor_capacity;
+      uint32_t tl_floor_reserved;
+      /* Atomic mirror of count so hot submit paths skip gw->lock when no
+       * stamped payloads are tracked. */
       uint32_t active;
-      /* Clocks no entry could be allocated for: every wait takes them. */
-      bool has_lost;
-      struct hk_qcopy_clock lost;
    } qcopy;
 };
 
@@ -484,12 +524,81 @@ bool hk_gpu_waits_collect_qcopies(struct hk_device *dev, uint32_t wait_count,
                                   const struct vk_sync_wait *waits,
                                   struct hk_qcopy_clock *clock);
 
+/* Reserve timeline history independently of live copy entries. Retain the
+ * reservation through submission, including split and deferred signals. */
+bool hk_gpu_waits_reserve_floors(struct hk_device *dev, uint32_t count,
+                                 uint32_t signal_count,
+                                 const struct vk_sync_signal *signals);
+void hk_gpu_waits_unreserve_floors(struct hk_device *dev, uint32_t count);
+
+/* Reserve capacity for up to `count` new causal-clock entries before accepting
+ * a host-copy offload or publishing kernel signals. Returns false on host OOM
+ * without introducing device-wide dependencies. Every successful reservation
+ * with count > 0 must be released via hk_gpu_waits_unreserve_qcopies() or
+ * consumed by hk_gpu_waits_stamp_qcopies_reserved(). */
+bool hk_gpu_waits_reserve_qcopies(struct hk_device *dev, uint32_t count);
+void hk_gpu_waits_unreserve_qcopies(struct hk_device *dev, uint32_t count);
+
 /* The payloads that signals are about to install depend on the host query
  * copies in clock (or none when clock is NULL, e.g. host-deferred signals).
- * Call before the kernel can install them. */
-void hk_gpu_waits_stamp_qcopies(struct hk_device *dev, uint32_t signal_count,
+ * Consumes `reserved` slots obtained from hk_gpu_waits_reserve_qcopies()
+ * (must be >= signal_count when clock is live). Call before the kernel can
+ * install them. Timeline outputs require a separate floor reservation. */
+void hk_gpu_waits_stamp_qcopies_reserved(struct hk_device *dev,
+                                         uint32_t signal_count,
+                                         const struct vk_sync_signal *signals,
+                                         const struct hk_qcopy_clock *clock,
+                                         uint32_t reserved);
+
+/* Unreserved form: reserves capacity inline and returns false on host OOM
+ * before mutating any causal-clock entries. */
+bool hk_gpu_waits_stamp_qcopies(struct hk_device *dev, uint32_t signal_count,
                                 const struct vk_sync_signal *signals,
                                 const struct hk_qcopy_clock *clock);
+
+/* Transactional signal-clock updates for submissions whose ioctl may return an
+ * untouched refusal. Captures signal metadata before the ioctl so commit never
+ * dereferences vk_sync pointers after payload installation. The caller must
+ * have reserved floor capacity for all timeline outputs. While the ioctl is
+ * unresolved, provisional entries are visible to waiters (conservative), and
+ * existing timeline `after` floors and binary entries are NOT narrowed/dropped
+ * until commit. On untouched refusal, abort removes only this transaction's
+ * provisional entries without clobbering concurrent producers' updates. */
+#define HK_QCOPY_TXN_INLINE_SIGNALS 16u
+
+struct hk_qcopy_txn_sig {
+   const struct vk_sync *sync;
+   uint64_t value;
+   bool is_timeline;
+   bool superseded;
+};
+
+struct hk_qcopy_txn {
+   struct hk_qcopy_txn *next_active;
+   thrd_t owner;
+   uint64_t txn_id;
+   uint64_t begin_seq;
+   struct hk_qcopy_txn_sig inline_sigs[HK_QCOPY_TXN_INLINE_SIGNALS];
+   struct hk_qcopy_txn_sig *sigs;
+   uint32_t sig_count;
+   bool has_timeline;
+   bool active;
+};
+
+void hk_gpu_waits_qcopy_txn_init(struct hk_qcopy_txn *txn);
+void hk_gpu_waits_qcopy_txn_fini(struct hk_qcopy_txn *txn);
+bool hk_gpu_waits_qcopy_txn_prepare(struct hk_qcopy_txn *txn,
+                                    uint32_t signal_count,
+                                    const struct vk_sync_signal *signals);
+void hk_gpu_waits_qcopy_txn_begin_reserved(struct hk_device *dev,
+                                           struct hk_qcopy_txn *txn,
+                                           const struct hk_qcopy_clock *clock,
+                                           uint32_t reserved);
+void hk_gpu_waits_qcopy_txn_commit(struct hk_device *dev,
+                                   struct hk_qcopy_txn *txn,
+                                   bool advance_floors);
+void hk_gpu_waits_qcopy_txn_abort(struct hk_device *dev,
+                                  struct hk_qcopy_txn *txn);
 
 /* A queue is being destroyed: drop every record referencing it. */
 void hk_gpu_waits_clear_queue(struct hk_device *dev,

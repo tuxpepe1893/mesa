@@ -38,6 +38,8 @@
       }                                                                        \
    } while (0)
 
+#include "hk-inline-oom.h"
+
 static struct hk_instance instance;
 static struct hk_device dev;
 static struct hk_physical_device pdev;
@@ -56,6 +58,8 @@ static struct {
    bool wide;
    /* There is a group with an intersection shader. */
    bool boxes;
+   /* Fail the assembled kernel's first inliner allocation, then retry. */
+   bool inline_oom;
    /* Intersection and any-hit shaders keep an array in scratch and use all of
     * the hit attributes.  Every intersection shader reports this many hits. */
    bool locals;
@@ -1422,18 +1426,33 @@ __wrap_hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *shader,
 
 /* The functions of intersection shaders in the last kernel. */
 static unsigned box_functions;
+static unsigned failed_kernels_freed;
 
-bool __real_nir_inline_functions(nir_shader *nir);
-bool __wrap_nir_inline_functions(nir_shader *nir);
+static void
+count_failed_kernel_free(void *ptr)
+{
+   failed_kernels_freed++;
+}
+
+bool __real_nir_inline_functions_checked(nir_shader *nir, bool *oom);
+bool __wrap_nir_inline_functions_checked(nir_shader *nir, bool *oom);
 bool
-__wrap_nir_inline_functions(nir_shader *nir)
+__wrap_nir_inline_functions_checked(nir_shader *nir, bool *oom)
 {
    box_functions = 0;
    nir_foreach_function(function, nir) {
       box_functions += function->name &&
                        !strncmp(function->name, "intersection.", 13);
    }
-   return __real_nir_inline_functions(nir);
+   if (test.inline_oom && box_functions) {
+      /* Track the assembled kernel without replacing its own destructor. */
+      void *marker = ralloc_context(nir);
+      CHECK(marker);
+      ralloc_set_destructor(marker, count_failed_kernel_free);
+      pool_calls = 0;
+      fail_pool = 1;
+   }
+   return __real_nir_inline_functions_checked(nir, oom);
 }
 
 static unsigned
@@ -1560,6 +1579,18 @@ check_pipeline(unsigned launches, unsigned expected_sites)
 
    VkPipeline handle;
    kernel = NULL;
+   if (test.inline_oom) {
+      failed_kernels_freed = 0;
+      handle = (VkPipeline)(uintptr_t)1;
+      CHECK(hk_CreateRayTracingPipelinesKHR(hk_device_to_handle(&dev),
+                                            VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
+                                            &info, NULL, &handle) ==
+            VK_ERROR_OUT_OF_HOST_MEMORY);
+      CHECK(!fail_pool && pool_calls == 1);
+      CHECK(handle == VK_NULL_HANDLE && !kernel);
+      CHECK(failed_kernels_freed == 1);
+      test.inline_oom = false;
+   }
    box_functions = 0;
    CHECK(hk_CreateRayTracingPipelinesKHR(hk_device_to_handle(&dev), VK_NULL_HANDLE,
                                          VK_NULL_HANDLE, 1, &info, NULL,
@@ -2105,6 +2136,16 @@ main(void)
          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       });
    CHECK(layout);
+
+   dev.dev.chip = AGX_CHIP_G16G;
+   dev.dev.params.features = HK_G17P_RT_KERNEL_FEATURES;
+   dev.m5_native_as = false;
+   dev.gen1_native_rq = true;
+   test.boxes = test.inline_oom = true;
+   test.reports = 1;
+   test.callee_length = 4;
+   check_pipeline(16, 5);
+   dev.dev.params.features = 0;
 
    for (unsigned gen1 = 0; gen1 < 2; ++gen1) {
       dev.dev.chip = gen1 ? AGX_CHIP_G17P : AGX_CHIP_G17C;

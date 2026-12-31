@@ -735,12 +735,18 @@ surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
 
    struct set *branches = NULL;
    if (!all_survive) {
+      nir_shader *clone = nir_shader_clone(NULL, nir);
+      if (!clone) {
+         /* Branch weights are optional. Keep the unweighted costs. */
+         util_dynarray_fini(&ifs);
+         return NULL;
+      }
+
       struct util_dynarray clone_ifs = UTIL_DYNARRAY_INIT;
       struct util_dynarray left = UTIL_DYNARRAY_INIT;
       unsigned used[nir_preamble_num_classes];
       memcpy(used, sizes, sizeof(used));
 
-      nir_shader *clone = nir_shader_clone(NULL, nir);
       collect_ifs(&nir_shader_get_entrypoint(clone)->body, &clone_ifs);
       nir_opt_preamble(clone, options, used);
       if (exceeded_480_out && used[nir_preamble_class_general] > 480u)
@@ -3095,10 +3101,21 @@ analyze_preamble_trial(nir_shader *nir,
                        BITSET_WORD **stayed_in_main_out,
                        unsigned *stayed_alloc_out)
 {
+   if (stayed_in_main_out)
+      *stayed_in_main_out = NULL;
+   if (stayed_alloc_out)
+      *stayed_alloc_out = 0;
+
+   /* Skip saturation heuristics if we cannot measure the trial. The real
+    * preamble pass still enforces the storage limit and guards its loads.
+    */
+   nir_shader *clone = nir_shader_clone(NULL, nir);
+   if (!clone)
+      return UINT_MAX;
+
    unsigned used[nir_preamble_num_classes];
    memcpy(used, sizes, sizeof(used));
 
-   nir_shader *clone = nir_shader_clone(NULL, nir);
    nir_function_impl *orig_impl = nir_shader_get_entrypoint(nir);
    nir_function_impl *clone_impl = nir_shader_get_entrypoint(clone);
 
@@ -3146,9 +3163,6 @@ analyze_preamble_trial(nir_shader *nir,
          : 0u;
 
    if (stayed_in_main_out) {
-      *stayed_in_main_out = NULL;
-      if (stayed_alloc_out)
-         *stayed_alloc_out = 0u;
       if (clone_to_orig && free_halves <= sat_threshold) {
          const unsigned words = BITSET_WORDS(orig_alloc);
          BITSET_WORD *stayed = calloc(words, sizeof(BITSET_WORD));

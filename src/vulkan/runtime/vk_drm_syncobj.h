@@ -100,6 +100,12 @@ VkResult vk_drm_syncobj_copy_payloads(struct vk_device *device,
                                       uint32_t signal_count,
                                       const struct vk_sync_signal *signals);
 
+/** As above, returning the installed prefix even on partial failure. */
+VkResult vk_drm_syncobj_copy_payloads_progress(
+   struct vk_device *device, uint32_t wait_count,
+   const struct vk_sync_wait *waits, uint32_t signal_count,
+   const struct vk_sync_signal *signals, uint32_t *completed);
+
 struct util_sync_provider;
 struct vk_sync_type vk_drm_syncobj_get_type_from_provider(struct util_sync_provider *sync);
 void vk_drm_syncobj_set_host_seq(struct vk_device *device,

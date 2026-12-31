@@ -45,6 +45,13 @@ nir_deserialize_function(void *mem_ctx,
                          const struct nir_shader_compiler_options *options,
                          struct blob_reader *blob);
 
+/* Bindgen calls can return void. Report preparation failure independently
+ * of the optional return definition, before changing the caller's IR.
+ */
+bool nir_call_serialized_checked(nir_builder *b, const uint32_t *serialized,
+                                 size_t serialized_size_B, nir_def **args,
+                                 nir_def **result);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

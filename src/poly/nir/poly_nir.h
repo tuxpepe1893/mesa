@@ -87,7 +87,11 @@ enum poly_gs_side_effects {
  *
  * side_effects selects whether API stores and atomics run in replay or in the
  * main kernel; when running in main, remove_dead is an optional driver pass
- * for work NIR DCE keeps (M5). */
+ * for work NIR DCE keeps (M5).
+ *
+ * Returns success. On allocation failure, discard the modified GS
+ * and all non-NULL output shaders.
+ */
 bool poly_nir_lower_gs_with_options(struct nir_shader *gs,
                                     struct nir_shader **gs_count,
                                     struct nir_shader **gs_copy,

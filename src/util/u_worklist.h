@@ -60,6 +60,8 @@ typedef struct {
    unsigned **entries;
 } u_worklist;
 
+bool u_worklist_init_checked(u_worklist *w, unsigned num_entries, void *mem_ctx);
+
 void u_worklist_init(u_worklist *w, unsigned num_entries, void *mem_ctx);
 
 void u_worklist_fini(u_worklist *w);

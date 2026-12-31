@@ -23,17 +23,28 @@
  *     Heidelberg. https://doi.org/10.1007/10719839_9
  */
 
-static void
-realloc_info(nir_function_impl *impl)
+static bool
+realloc_info_checked(nir_function_impl *impl)
 {
+   if (impl->num_blocks == 0 || impl->num_blocks > UINT32_MAX / 2)
+      return false;
+
    struct nir_dom_lca_info *info = &impl->dom_lca_info;
    const uint32_t euler_tour_size = impl->num_blocks * 2 - 1;
 
    void *mem_ctx = ralloc_parent(impl);
-   range_minimum_query_table_resize(&info->table, mem_ctx, euler_tour_size);
-   info->block_from_idx = reralloc_array_size(mem_ctx, info->block_from_idx,
-                                              sizeof(nir_block *),
-                                              impl->num_blocks);
+   if (!range_minimum_query_table_resize_checked(&info->table, mem_ctx,
+                                                 euler_tour_size))
+      return false;
+
+   nir_block **new_blocks = reralloc_array_size(mem_ctx, info->block_from_idx,
+                                                sizeof(nir_block *),
+                                                impl->num_blocks);
+   if (!new_blocks)
+      return false;
+
+   info->block_from_idx = new_blocks;
+   return true;
 }
 
 static uint32_t
@@ -109,22 +120,41 @@ generate_euler_tour(nir_function_impl *impl)
 
    if (i != impl->dom_lca_info.table.width) {
       void *mem_ctx = ralloc_parent(impl);
-      range_minimum_query_table_resize(&impl->dom_lca_info.table, mem_ctx, i);
+      if (!range_minimum_query_table_resize_checked(&impl->dom_lca_info.table,
+                                                    mem_ctx, i)) {
+         /* Shrinking the allocation is purely an optimization; the existing
+          * buffer already has room for i <= width entries.
+          */
+         assert(i > 0 && i < impl->dom_lca_info.table.width);
+         impl->dom_lca_info.table.width = i;
+         impl->dom_lca_info.table.height = util_logbase2_64(i) + 1;
+      }
    }
+}
+
+bool
+nir_calc_dominance_lca_impl_checked(nir_function_impl *impl)
+{
+   if (impl->valid_metadata & nir_metadata_dominance_lca)
+      return true;
+
+   if (!nir_metadata_require_checked(impl, nir_metadata_block_index |
+                                              nir_metadata_dominance))
+      return false;
+
+   if (!realloc_info_checked(impl))
+      return false;
+
+   generate_euler_tour(impl);
+   range_minimum_query_table_preprocess(&impl->dom_lca_info.table);
+   return true;
 }
 
 void
 nir_calc_dominance_lca_impl(nir_function_impl *impl)
 {
-   if (impl->valid_metadata & nir_metadata_dominance_lca)
-      return;
-
-   nir_metadata_require(impl, nir_metadata_block_index |
-                                 nir_metadata_dominance);
-
-   realloc_info(impl);
-   generate_euler_tour(impl);
-   range_minimum_query_table_preprocess(&impl->dom_lca_info.table);
+   if (unlikely(!nir_calc_dominance_lca_impl_checked(impl)))
+      abort();
 }
 
 static nir_block *

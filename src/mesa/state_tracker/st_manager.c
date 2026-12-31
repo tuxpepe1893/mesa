@@ -992,7 +992,10 @@ st_api_create_context(struct pipe_frontend_screen *fscreen,
    struct gl_config mode, *mode_ptr = &mode;
    bool no_error = false;
 
-   _mesa_initialize(attribs->options.mesa_extension_override);
+   if (!_mesa_initialize(attribs->options.mesa_extension_override)) {
+      *error = ST_CONTEXT_ERROR_NO_MEMORY;
+      return NULL;
+   }
 
    /* Create a hash table for the framebuffer interface objects
     * if it has not been created for this st manager.

@@ -241,12 +241,19 @@ one_time_init(const char *extensions_override)
  * and sets the glapi callbacks if the \c MESA_DEBUG environment variable is
  * defined.
  */
-void
+bool
 _mesa_initialize(const char *extensions_override)
 {
    static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   /* Acquire before entering the once callback so a failed cold allocation
+    * leaves initialization retryable. The callback takes the lifetime ref.
+    */
+   if (!glsl_type_singleton_init_or_ref_checked())
+      return false;
    util_call_once_data(&once,
       (util_call_once_data_func)one_time_init, extensions_override);
+   glsl_type_singleton_decref();
+   return true;
 }
 
 
@@ -996,7 +1003,8 @@ _mesa_initialize_context(struct gl_context *ctx,
    _mesa_override_gl_version(ctx);
 
    /* misc one-time initializations */
-   _mesa_initialize(NULL);
+   if (!_mesa_initialize(NULL))
+      return GL_FALSE;
 
    /* Plug in driver functions and context pointer here.
     * This is important because when we call alloc_shared_state() below

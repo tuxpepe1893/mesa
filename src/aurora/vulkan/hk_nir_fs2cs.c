@@ -2905,6 +2905,15 @@ emit_fs2cs_mt_scalar_rt_store(nir_builder *b, const struct hk_fs2cs_key *key,
    nir_pop_if(b, NULL);
 }
 
+static bool
+fs2cs_inline_stage(nir_builder *b, const nir_function_impl *impl,
+                   struct hash_table *remap)
+{
+   bool ok = nir_inline_function_impl_checked(b, impl, NULL, remap, NULL);
+   _mesa_hash_table_destroy(remap, NULL);
+   return ok;
+}
+
 nir_shader *
 hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                    const struct hk_fs2cs_key *key,
@@ -3582,8 +3591,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                                        cs_outs[slot]);
             }
 
-            nir_inline_function_impl(&b, vs_impl, NULL, remap);
-            _mesa_hash_table_destroy(remap, NULL);
+            if (!fs2cs_inline_stage(&b, vs_impl, remap))
+               goto fail_inline;
 
             u_foreach_bit64(slot, needed_outputs) {
                nir_def *ov = nir_load_var(&b, cs_outs[slot]);
@@ -3689,8 +3698,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                                        cs_in);
             }
 
-            nir_inline_function_impl(&b, fs_impl, NULL, fs_remap);
-            _mesa_hash_table_destroy(fs_remap, NULL);
+            if (!fs2cs_inline_stage(&b, fs_impl, fs_remap))
+               goto fail_inline;
 
             for (unsigned rt = 0; rt < key->rt_count; ++rt) {
                const struct hk_fs2cs_rt_key *rk = &key->rts[rt];
@@ -3817,8 +3826,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                                     cs_outs[slot]);
          }
 
-         nir_inline_function_impl(&b, vs_impl, NULL, remap);
-         _mesa_hash_table_destroy(remap, NULL);
+         if (!fs2cs_inline_stage(&b, vs_impl, remap))
+            goto fail_inline;
       }
       if (key->primitive_restart)
          nir_pop_if(&b, NULL);
@@ -4339,8 +4348,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
             _mesa_hash_table_insert(fs_remap, fs_ctx.inputs[i].fs_var, cs_in);
          }
 
-         nir_inline_function_impl(&b, fs_impl, NULL, fs_remap);
-         _mesa_hash_table_destroy(fs_remap, NULL);
+         if (!fs2cs_inline_stage(&b, fs_impl, fs_remap))
+            goto fail_inline;
       }
       if (key->stencil_test)
          nir_pop_if(&b, NULL);
@@ -4695,8 +4704,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                                           cs_in);
                }
 
-               nir_inline_function_impl(&b, fs_impl, NULL, fs_remap);
-               _mesa_hash_table_destroy(fs_remap, NULL);
+               if (!fs2cs_inline_stage(&b, fs_impl, fs_remap))
+                  goto fail_inline;
 
                for (unsigned rt = 0; rt < key->rt_count; ++rt) {
                   const struct hk_fs2cs_rt_key *rk = &key->rts[rt];
@@ -4916,8 +4925,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                                           cs_in);
                }
 
-               nir_inline_function_impl(&b, fs_impl, NULL, fs_remap);
-               _mesa_hash_table_destroy(fs_remap, NULL);
+               if (!fs2cs_inline_stage(&b, fs_impl, fs_remap))
+                  goto fail_inline;
 
                for (unsigned rt = 0; rt < key->rt_count; ++rt) {
                   nir_def *out_t = nir_load_var(&b, cs_out_color[rt]);
@@ -5041,8 +5050,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                                        cs_in);
             }
 
-            nir_inline_function_impl(&b, fs_impl, NULL, fs_remap);
-            _mesa_hash_table_destroy(fs_remap, NULL);
+            if (!fs2cs_inline_stage(&b, fs_impl, fs_remap))
+               goto fail_inline;
          }
          if (key->stencil_test)
             nir_pop_if(&b, NULL);
@@ -5204,4 +5213,11 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    cs->info.num_images = MAX2(cs->info.num_images, merged_num_images);
    nir_validate_shader(cs, "hk_nir_build_fs2cs");
    return cs;
+
+fail_inline:
+   /* The original graphics stages remain available for a normal draw. */
+   ralloc_free(cs);
+   ralloc_free(vs);
+   ralloc_free(fs);
+   return NULL;
 }

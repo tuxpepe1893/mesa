@@ -320,7 +320,12 @@ _mesa_spirv_to_nir(struct gl_context *ctx,
     */
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
-   NIR_PASS(_, nir, nir_inline_functions);
+   bool inline_oom = false;
+   NIR_PASS(_, nir, nir_inline_functions_checked, &inline_oom);
+   if (inline_oom) {
+      ralloc_free(nir);
+      return NULL;
+   }
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_deref);
 

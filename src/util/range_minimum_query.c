@@ -3,24 +3,47 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "range_minimum_query.h"
 
 #include "macros.h"
 #include "ralloc.h"
 #include "u_math.h"
 
+bool
+range_minimum_query_table_resize_checked(struct range_minimum_query_table *table,
+                                         void *mem_ctx, uint32_t width)
+{
+   if (width == 0) {
+      ralloc_free(table->table);
+      table->table = NULL;
+      table->width = 0;
+      table->height = 0;
+      return true;
+   }
+
+   const uint64_t height = util_logbase2_64(width) + 1;
+   const uint64_t size = width * height;
+   if (size >= UINT32_MAX)
+      return false;
+
+   uint32_t *new_table = reralloc_array_size(mem_ctx, table->table,
+                                             sizeof(uint32_t), (unsigned)size);
+   if (!new_table)
+      return false;
+
+   table->table = new_table;
+   table->width = width;
+   table->height = (uint32_t)height;
+   return true;
+}
+
 void
 range_minimum_query_table_resize(struct range_minimum_query_table *table,
                                  void *mem_ctx, uint32_t width)
 {
-   const uint64_t height = util_logbase2_64(width) + 1;
-   const uint64_t size = width * height;
-   assert(size < UINT32_MAX);
-
-   table->table = reralloc_array_size(mem_ctx, table->table,
-                                      sizeof(uint32_t), size);
-   table->width = width;
-   table->height = height;
+   if (unlikely(!range_minimum_query_table_resize_checked(table, mem_ctx, width)))
+      abort();
 }
 
 static void

@@ -175,10 +175,146 @@ replace_pred_succs(nir_block *block, nir_block *new_block, nir_block *exclude)
  * some kind of cleanup *must* be performed after this call.
  */
 
-static nir_block *
-split_block_beginning(nir_block *block)
+bool
+nir_cf_block_pool_init(nir_cf_block_pool *pool, nir_function_impl *impl,
+                       unsigned num_blocks, unsigned pred_cap)
 {
-   nir_block *new_block = nir_block_create(block->impl);
+   pool->blocks = NULL;
+   pool->count = 0;
+   pool->used = 0;
+
+   if (num_blocks == 0)
+      return true;
+
+   if (pred_cap > UINT_MAX / sizeof(nir_block *))
+      return false;
+
+   pool->blocks = ralloc_array(NULL, nir_block *, num_blocks);
+   if (!pool->blocks)
+      return false;
+
+   const unsigned pred_bytes = pred_cap * (unsigned)sizeof(nir_block *);
+   for (unsigned i = 0; i < num_blocks; ++i) {
+      nir_block *blk = nir_block_create(impl);
+      if (!blk) {
+         for (unsigned j = 0; j < i; ++j)
+            ralloc_free(pool->blocks[j]);
+         ralloc_free(pool->blocks);
+         pool->blocks = NULL;
+         return false;
+      }
+      if (pred_bytes > 0 &&
+          !util_dynarray_ensure_cap(&blk->predecessors, pred_bytes)) {
+         ralloc_free(blk);
+         for (unsigned j = 0; j < i; ++j)
+            ralloc_free(pool->blocks[j]);
+         ralloc_free(pool->blocks);
+         pool->blocks = NULL;
+         return false;
+      }
+      pool->blocks[i] = blk;
+   }
+
+   pool->count = num_blocks;
+   return true;
+}
+
+void
+nir_cf_block_pool_fini(nir_cf_block_pool *pool)
+{
+   if (pool->blocks) {
+      for (unsigned i = pool->used; i < pool->count; ++i)
+         ralloc_free(pool->blocks[i]);
+      ralloc_free(pool->blocks);
+   }
+   pool->blocks = NULL;
+   pool->count = 0;
+   pool->used = 0;
+}
+
+bool
+nir_cf_if_pool_init(nir_cf_if_pool *pool, nir_function_impl *impl,
+                    unsigned num_ifs, unsigned pred_cap)
+{
+   pool->ifs = NULL;
+   pool->count = 0;
+   pool->used = 0;
+   pool->blocks.blocks = NULL;
+   pool->blocks.count = 0;
+   pool->blocks.used = 0;
+
+   if (num_ifs == 0)
+      return true;
+
+   pool->ifs = ralloc_array(NULL, nir_if *, num_ifs);
+   if (!pool->ifs)
+      return false;
+
+   for (unsigned i = 0; i < num_ifs; ++i) {
+      pool->ifs[i] = nir_if_create(impl);
+      if (!pool->ifs[i]) {
+         for (unsigned j = 0; j < i; ++j)
+            nir_if_destroy_detached(pool->ifs[j]);
+         ralloc_free(pool->ifs);
+         pool->ifs = NULL;
+         return false;
+      }
+   }
+
+   if (!nir_cf_block_pool_init(&pool->blocks, impl, num_ifs, pred_cap)) {
+      for (unsigned i = 0; i < num_ifs; ++i)
+         nir_if_destroy_detached(pool->ifs[i]);
+      ralloc_free(pool->ifs);
+      pool->ifs = NULL;
+      return false;
+   }
+
+   pool->count = num_ifs;
+   return true;
+}
+
+void
+nir_cf_if_pool_fini(nir_cf_if_pool *pool)
+{
+   if (pool->ifs) {
+      for (unsigned i = pool->used; i < pool->count; ++i)
+         nir_if_destroy_detached(pool->ifs[i]);
+      ralloc_free(pool->ifs);
+   }
+   pool->ifs = NULL;
+   pool->count = 0;
+   pool->used = 0;
+   nir_cf_block_pool_fini(&pool->blocks);
+}
+
+unsigned
+nir_impl_max_block_preds(nir_function_impl *impl)
+{
+   unsigned max_preds = 0;
+   nir_foreach_block_unstructured(block, impl) {
+      unsigned p = (unsigned)nir_block_num_preds(block);
+      if (p > max_preds)
+         max_preds = p;
+   }
+   return max_preds;
+}
+
+static nir_block *
+cf_alloc_block(nir_function_impl *impl, nir_cf_block_pool *pool)
+{
+   if (pool) {
+      assert(pool->used < pool->count);
+      nir_block *blk = pool->blocks[pool->used++];
+      assert(blk->impl == impl);
+      return blk;
+   }
+   return nir_block_create(impl);
+}
+
+static nir_block *
+split_block_beginning(nir_block *block, nir_cf_block_pool *pool)
+{
+   nir_block *new_block = cf_alloc_block(block->impl, pool);
    new_block->cf_node.parent = block->cf_node.parent;
    exec_node_insert_node_before(&block->cf_node.node, &new_block->cf_node.node);
 
@@ -304,9 +440,9 @@ block_add_normal_succs(nir_block *block)
 }
 
 static nir_block *
-split_block_end(nir_block *block)
+split_block_end(nir_block *block, nir_cf_block_pool *pool)
 {
-   nir_block *new_block = nir_block_create(block->impl);
+   nir_block *new_block = cf_alloc_block(block->impl, pool);
    new_block->cf_node.parent = block->cf_node.parent;
    exec_node_insert_after(&block->cf_node.node, &new_block->cf_node.node);
 
@@ -323,10 +459,10 @@ split_block_end(nir_block *block)
 }
 
 static nir_block *
-split_block_before_instr(nir_instr *instr)
+split_block_before_instr(nir_instr *instr, nir_cf_block_pool *pool)
 {
    assert(instr->type != nir_instr_type_phi);
-   nir_block *new_block = split_block_beginning(instr->block);
+   nir_block *new_block = split_block_beginning(instr->block, pool);
 
    nir_foreach_instr_safe(cur_instr, instr->block) {
       if (cur_instr == instr)
@@ -349,23 +485,24 @@ split_block_before_instr(nir_instr *instr)
 
 static void
 split_block_cursor(nir_cursor cursor,
-                   nir_block **_before, nir_block **_after)
+                   nir_block **_before, nir_block **_after,
+                   nir_cf_block_pool *pool)
 {
    nir_block *before, *after;
    switch (cursor.option) {
    case nir_cursor_before_block:
       after = cursor.block;
-      before = split_block_beginning(cursor.block);
+      before = split_block_beginning(cursor.block, pool);
       break;
 
    case nir_cursor_after_block:
       before = cursor.block;
-      after = split_block_end(cursor.block);
+      after = split_block_end(cursor.block, pool);
       break;
 
    case nir_cursor_before_instr:
       after = cursor.instr->block;
-      before = split_block_before_instr(cursor.instr);
+      before = split_block_before_instr(cursor.instr, pool);
       break;
 
    case nir_cursor_after_instr:
@@ -374,10 +511,10 @@ split_block_cursor(nir_cursor cursor,
        */
       if (nir_instr_is_last(cursor.instr)) {
          before = cursor.instr->block;
-         after = split_block_end(cursor.instr->block);
+         after = split_block_end(cursor.instr->block, pool);
       } else {
          after = cursor.instr->block;
-         before = split_block_before_instr(nir_instr_next(cursor.instr));
+         before = split_block_before_instr(nir_instr_next(cursor.instr), pool);
       }
       break;
 
@@ -417,12 +554,13 @@ nearest_loop(nir_cf_node *node)
 }
 
 void
-nir_loop_add_continue_construct(nir_loop *loop)
+nir_loop_add_continue_construct_with_pool(nir_loop *loop,
+                                          nir_cf_block_pool *pool)
 {
    assert(!nir_loop_has_continue_construct(loop));
    nir_block *header = nir_loop_first_block(loop);
 
-   nir_block *cont = nir_block_create(header->impl);
+   nir_block *cont = cf_alloc_block(header->impl, pool);
    exec_list_push_tail(&loop->continue_list, &cont->cf_node.node);
    cont->cf_node.parent = &loop->cf_node;
 
@@ -432,6 +570,12 @@ nir_loop_add_continue_construct(nir_loop *loop)
    replace_pred_succs(header, cont, preheader);
 
    link_blocks(cont, header, NULL);
+}
+
+void
+nir_loop_add_continue_construct(nir_loop *loop)
+{
+   nir_loop_add_continue_construct_with_pool(loop, NULL);
 }
 
 void
@@ -600,11 +744,12 @@ stitch_blocks(nir_block *before, nir_block *after)
 }
 
 void
-nir_cf_node_insert(nir_cursor cursor, nir_cf_node *node)
+nir_cf_node_insert_with_pool(nir_cursor cursor, nir_cf_node *node,
+                             nir_cf_block_pool *pool)
 {
    nir_block *before, *after;
 
-   split_block_cursor(cursor, &before, &after);
+   split_block_cursor(cursor, &before, &after, pool);
 
    if (node->type == nir_cf_node_block) {
       nir_block *block = nir_cf_node_as_block(node);
@@ -623,6 +768,12 @@ nir_cf_node_insert(nir_cursor cursor, nir_cf_node *node)
       update_if_uses(node);
       insert_non_block(before, node, after);
    }
+}
+
+void
+nir_cf_node_insert(nir_cursor cursor, nir_cf_node *node)
+{
+   nir_cf_node_insert_with_pool(cursor, node, NULL);
 }
 
 static bool
@@ -695,7 +846,8 @@ cleanup_cf_node(nir_cf_node *node, nir_function_impl *impl)
  * equivalent to the old begin/end curosors.
  */
 nir_cursor
-nir_cf_extract(nir_cf_list *extracted, nir_cursor begin, nir_cursor end)
+nir_cf_extract_with_pool(nir_cf_list *extracted, nir_cursor begin,
+                         nir_cursor end, nir_cf_block_pool *pool)
 {
    nir_block *block_begin, *block_end, *block_before, *block_after;
 
@@ -705,7 +857,7 @@ nir_cf_extract(nir_cf_list *extracted, nir_cursor begin, nir_cursor end)
       return begin;
    }
 
-   split_block_cursor(begin, &block_before, &block_begin);
+   split_block_cursor(begin, &block_before, &block_begin, pool);
 
    /* Splitting a block twice with two cursors created before either split is
     * tricky and there are a couple of places it can go wrong if both cursors
@@ -720,7 +872,7 @@ nir_cf_extract(nir_cf_list *extracted, nir_cursor begin, nir_cursor end)
    if (end.option == nir_cursor_after_block && end.block == block_before)
       end.block = block_begin;
 
-   split_block_cursor(end, &block_end, &block_after);
+   split_block_cursor(end, &block_end, &block_after, pool);
 
    /* The second place this can all go wrong is that it could be that the
     * second split places the original block after the new block in which case
@@ -754,6 +906,12 @@ nir_cf_extract(nir_cf_list *extracted, nir_cursor begin, nir_cursor end)
    }
 
    return stitch_blocks(block_before, block_after);
+}
+
+nir_cursor
+nir_cf_extract(nir_cf_list *extracted, nir_cursor begin, nir_cursor end)
+{
+   return nir_cf_extract_with_pool(extracted, begin, end, NULL);
 }
 
 static void
@@ -812,7 +970,8 @@ relink_jump_halt_cf_node(nir_cf_node *node, nir_block *end_block)
  * insertion (i.e., at the end of the instructions contained in cf_list).
  */
 nir_cursor
-nir_cf_reinsert(nir_cf_list *cf_list, nir_cursor cursor)
+nir_cf_reinsert_with_pool(nir_cf_list *cf_list, nir_cursor cursor,
+                          nir_cf_block_pool *pool)
 {
    nir_block *before, *after;
 
@@ -825,7 +984,7 @@ nir_cf_reinsert(nir_cf_list *cf_list, nir_cursor cursor)
          relink_jump_halt_cf_node(node, cursor_impl->end_block);
    }
 
-   split_block_cursor(cursor, &before, &after);
+   split_block_cursor(cursor, &before, &after, pool);
 
    foreach_list_typed_safe(nir_cf_node, node, node, &cf_list->list) {
       exec_node_remove(&node->node);
@@ -837,6 +996,12 @@ nir_cf_reinsert(nir_cf_list *cf_list, nir_cursor cursor)
                  nir_cf_node_as_block(nir_cf_node_next(&before->cf_node)));
    return stitch_blocks(nir_cf_node_as_block(nir_cf_node_prev(&after->cf_node)),
                         after);
+}
+
+nir_cursor
+nir_cf_reinsert(nir_cf_list *cf_list, nir_cursor cursor)
+{
+   return nir_cf_reinsert_with_pool(cf_list, cursor, NULL);
 }
 
 void

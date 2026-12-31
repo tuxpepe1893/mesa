@@ -304,6 +304,15 @@ struct vk_device_shader_ops {
       nir_shader *nir,
       const struct vk_pipeline_robustness_state *rs);
 
+   /** Optional fallible variant of preprocess_nir that returns a VkResult
+    * (e.g., VK_ERROR_OUT_OF_HOST_MEMORY) so mandatory preprocessing passes can
+    * abort compilation cleanly before pipeline caching or subsequent passes.
+    */
+   VkResult (*preprocess_nir_result)(
+      struct vk_physical_device *device,
+      nir_shader *nir,
+      const struct vk_pipeline_robustness_state *rs);
+
    /** Return shader stages that should be linked together in a group
     *
     * The driver should return 0 if it does not require any linking, otherwise

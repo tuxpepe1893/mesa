@@ -23,15 +23,28 @@
  *
  */
 
+#pragma once
+
 #include "nir.h"
 #include "nir_builder.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Returns pass progress. Discard the candidate shader if *oom is set. */
+bool nir_lower_doubles_checked(nir_shader *shader, const nir_shader *softfp64,
+                               nir_lower_doubles_options options, bool *oom);
+
+#ifdef __cplusplus
+}
+#endif
 
 static inline nir_def *
 nir_lower_softfloat_func(nir_builder *b,
                          nir_alu_instr *instr,
                          nir_function *softfloat_func,
-                         const struct glsl_type *return_type)
+                         const struct glsl_type *return_type, bool *oom)
 {
    nir_def *params[4] = {
       NULL,
@@ -47,7 +60,7 @@ nir_lower_softfloat_func(nir_builder *b,
       nir_alu_type n_type =
          nir_alu_type_get_base_type(nir_op_infos[instr->op].input_types[i]);
       /* Add bitsize */
-      n_type = n_type | instr->src[0].src.ssa->bit_size;
+      n_type = (nir_alu_type)(n_type | instr->src[0].src.ssa->bit_size);
 
       const struct glsl_type *param_type =
          glsl_scalar_type(nir_get_glsl_base_type_for_nir_type(n_type));
@@ -61,7 +74,15 @@ nir_lower_softfloat_func(nir_builder *b,
       params[i + 1] = &param_deref->def;
    }
 
-   nir_inline_function_impl(b, softfloat_func->impl, params, NULL);
+   if (oom) {
+      if (!nir_inline_function_impl_checked(b, softfloat_func->impl, params,
+                                             NULL, NULL)) {
+         *oom = true;
+         return NULL;
+      }
+   } else {
+      nir_inline_function_impl(b, softfloat_func->impl, params, NULL);
+   }
 
    return nir_load_deref(b, ret_deref);
 }

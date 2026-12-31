@@ -237,7 +237,15 @@ vk_device_init(struct vk_device *device,
          if (debug_get_bool_option("MESA_VK_ENABLE_SUBMIT_THREAD", false)) {
             device->submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;
          } else {
-            device->submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+            /* Assisted timeline semaphores do not natively support
+             * wait-before-signal in the kernel, so unresolved waits must
+             * remain deferred on demand even when MESA_VK_ENABLE_SUBMIT_THREAD
+             * is explicitly set to false.
+             */
+            mesa_logw_once("MESA_VK_ENABLE_SUBMIT_THREAD=false ignored on "
+                           "assisted timeline device: wait-before-signal "
+                           "requires on-demand deferral");
+            device->submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
          }
       } else {
          device->submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;

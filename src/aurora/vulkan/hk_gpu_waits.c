@@ -5,12 +5,16 @@
 
 #include "hk_gpu_waits.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xf86drm.h>
 
+#include "util/futex.h"
 #include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/os_time.h"
+#include "util/timespec.h"
 #include "vk_drm_syncobj.h"
 
 #include "hk_device.h"
@@ -455,8 +459,242 @@ gw_qcopy_clock_contains(const struct hk_device *dev,
 static inline void
 gw_qcopy_publish_active_locked(struct hk_gpu_waits *gw)
 {
-   p_atomic_set(&gw->qcopy.active,
-                gw->qcopy.count + (gw->qcopy.has_lost ? 1u : 0u));
+   p_atomic_set(&gw->qcopy.active, gw->qcopy.count);
+}
+
+static inline bool
+gw_qcopy_has_state(const struct hk_gpu_waits *gw)
+{
+   return p_atomic_read(&gw->qcopy.active) != 0 ||
+          p_atomic_read(&gw->qcopy.active_txn_count) != 0 ||
+          p_atomic_read(&gw->qcopy.tl_floor_count) != 0;
+}
+
+static inline bool
+gw_qcopy_bump_txn_epoch_locked(struct hk_gpu_waits *gw)
+{
+   __atomic_store_n(&gw->qcopy.txn_epoch, gw->qcopy.txn_epoch + 1,
+                    __ATOMIC_RELEASE);
+   return gw->qcopy.txn_waiters > 0;
+}
+
+static inline void
+gw_qcopy_wake_txn_waiters(struct hk_gpu_waits *gw)
+{
+#if UTIL_FUTEX_SUPPORTED
+   futex_wake(&gw->qcopy.txn_epoch, INT32_MAX);
+#else
+   (void)gw;
+#endif
+}
+
+static inline struct hk_qcopy_tl_floor *
+gw_qcopy_floors(struct hk_gpu_waits *gw)
+{
+   return gw->qcopy.heap_floors ? gw->qcopy.heap_floors : gw->qcopy.inline_floors;
+}
+
+/* A later signal may be inserted between two previously submitted values.
+ * Neither pending_value nor the absence of a live clock proves that an
+ * earlier value can be discarded. Grow before any payload is installed. */
+static bool
+gw_qcopy_ensure_floors_locked(struct hk_gpu_waits *gw, uint32_t extra)
+{
+   if (!extra)
+      return true;
+   const uint64_t needed = (uint64_t)gw->qcopy.tl_floor_count +
+                           gw->qcopy.tl_floor_reserved + extra;
+   const uint32_t capacity =
+      MAX2(gw->qcopy.tl_floor_capacity, HK_QCOPY_TL_FLOORS);
+   if (needed <= capacity)
+      return true;
+   const uint64_t limit =
+      MIN2(UINT32_MAX, SIZE_MAX / sizeof(struct hk_qcopy_tl_floor));
+   if (needed > limit)
+      return false;
+   const uint32_t size = MAX2(needed, MIN2(limit, (uint64_t)capacity * 2));
+   struct hk_qcopy_tl_floor *floors =
+      realloc(gw->qcopy.heap_floors, size * sizeof(*floors));
+   if (!floors)
+      return false;
+   if (!gw->qcopy.tl_floor_capacity)
+      memcpy(floors, gw->qcopy.inline_floors,
+             gw->qcopy.tl_floor_count * sizeof(*floors));
+   gw->qcopy.heap_floors = floors;
+   gw->qcopy.tl_floor_capacity = size;
+   return true;
+}
+
+static void
+gw_qcopy_note_tl_floor_locked(struct hk_gpu_waits *gw,
+                              const struct vk_sync *sync, uint64_t value)
+{
+   if (!value)
+      return;
+   struct hk_qcopy_tl_floor *floors = gw_qcopy_floors(gw);
+   for (uint32_t i = 0; i < gw->qcopy.tl_floor_count; ++i) {
+      if (floors[i].sync != sync)
+         continue;
+      /* No distinct signal fits between consecutive values. */
+      if (floors[i].value == value || floors[i].value == value - 1) {
+         floors[i].value = value;
+         return;
+      }
+   }
+   const uint32_t slot = gw->qcopy.tl_floor_count;
+   assert(slot < MAX2(gw->qcopy.tl_floor_capacity, HK_QCOPY_TL_FLOORS));
+   floors[slot] = (struct hk_qcopy_tl_floor){.sync = sync, .value = value};
+   p_atomic_set(&gw->qcopy.tl_floor_count, slot + 1);
+}
+
+/* A future signal must exceed the completed value. Keep the highest
+ * predecessor up to that value, plus all uncompleted points. */
+static void
+gw_qcopy_retire_floors_locked(struct hk_gpu_waits *gw,
+                              const struct vk_sync *sync, uint64_t completed)
+{
+   if (!completed)
+      return;
+   struct hk_qcopy_tl_floor *floors = gw_qcopy_floors(gw);
+   struct hk_qcopy_tl_floor *keep = NULL;
+   uint32_t count = gw->qcopy.tl_floor_count;
+   for (uint32_t i = 0; i < count;) {
+      if (floors[i].sync == sync && floors[i].value <= completed) {
+         if (keep) {
+            keep->value = MAX2(keep->value, floors[i].value);
+            floors[i] = floors[--count];
+            continue;
+         }
+         keep = &floors[i];
+      }
+      ++i;
+   }
+   p_atomic_set(&gw->qcopy.tl_floor_count, count);
+}
+
+/* A client may observe completion exclusively through a fence or queue
+ * idle. Periodically sample the actual completed point of a long-lived
+ * sparse timeline, without waiting for pending points. Only dereference
+ * syncs held by the current operation, never pointers from the history.
+ * Query errors cannot justify discarding any predecessor. */
+static bool
+gw_qcopy_ensure_signal_floors_locked(struct hk_device *dev, uint32_t extra,
+                                     uint32_t signal_count,
+                                     const struct vk_sync_signal *signals)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   struct util_sync_provider *provider = dev->vk.sync;
+   const uint64_t needed = (uint64_t)gw->qcopy.tl_floor_count +
+                           gw->qcopy.tl_floor_reserved + extra;
+   const bool growing =
+      needed > MAX2(gw->qcopy.tl_floor_capacity, HK_QCOPY_TL_FLOORS);
+   const unsigned interval = 64;
+   if (provider && provider->query &&
+       (growing || gw->qcopy.tl_floor_count >= interval)) {
+      const struct hk_qcopy_tl_floor *floors = gw_qcopy_floors(gw);
+      for (uint32_t i = 0; i < signal_count; ++i) {
+         struct vk_sync *sync = signals[i].sync;
+         if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+            continue;
+         uint32_t points = 0;
+         for (uint32_t j = 0; j < gw->qcopy.tl_floor_count; ++j)
+            points += floors[j].sync == sync;
+         if (points < 2 || (!growing && points % interval))
+            continue;
+
+         struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
+         uint64_t completed;
+         if (sobj &&
+             !provider->query(provider, &sobj->syncobj, &completed, 1, 0))
+            gw_qcopy_retire_floors_locked(gw, sync, completed);
+      }
+   }
+   return gw_qcopy_ensure_floors_locked(gw, extra);
+}
+
+bool
+hk_gpu_waits_reserve_floors(struct hk_device *dev, uint32_t count,
+                            uint32_t signal_count,
+                            const struct vk_sync_signal *signals)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   simple_mtx_lock(&gw->lock);
+   const bool ok = gw_qcopy_ensure_signal_floors_locked(
+      dev, count, signal_count, signals);
+   if (ok)
+      gw->qcopy.tl_floor_reserved += count;
+   simple_mtx_unlock(&gw->lock);
+   return ok;
+}
+
+void
+hk_gpu_waits_unreserve_floors(struct hk_device *dev, uint32_t count)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   simple_mtx_lock(&gw->lock);
+   assert(gw->qcopy.tl_floor_reserved >= count);
+   gw->qcopy.tl_floor_reserved -= count;
+   simple_mtx_unlock(&gw->lock);
+}
+
+/* Binary replacement is final as soon as its producer commits. Mark the
+ * older transactions themselves and remove their provisional entries now,
+ * before a move or another collector can observe the superseded clocks. */
+static void
+gw_qcopy_replace_binary_locked(struct hk_gpu_waits *gw,
+                               const struct vk_sync *sync, uint64_t seq)
+{
+   for (struct hk_qcopy_txn *t = gw->qcopy.active_txns; t; t = t->next_active) {
+      if (t->begin_seq >= seq)
+         continue;
+      for (uint32_t i = 0; i < t->sig_count; ++i) {
+         if (t->sigs[i].sync == sync && !t->sigs[i].is_timeline)
+            t->sigs[i].superseded = true;
+      }
+   }
+   for (uint32_t i = 0; i < gw->qcopy.count;) {
+      const struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
+      if (e->sync == sync && e->seq < seq)
+         gw->qcopy.entries[i] = gw->qcopy.entries[--gw->qcopy.count];
+      else
+         ++i;
+   }
+   /* Publish the final count after installing the replacement. Exposing
+    * a transient zero would let a lockless collector skip the new clock. */
+}
+
+/* Lock held. Invalidate every in-flight qcopy transaction's captured signal
+ * matching `sync` so a delayed commit cannot touch a replacement sync object
+ * allocated at the same address after destroy/init/reset/import/move. */
+static void
+gw_qcopy_invalidate_txns_locked(struct hk_gpu_waits *gw,
+                                const struct vk_sync *sync)
+{
+   bool changed = false;
+   for (struct hk_qcopy_txn *t = gw->qcopy.active_txns; t; t = t->next_active) {
+      for (uint32_t i = 0; i < t->sig_count; ++i) {
+         if (t->sigs[i].sync == sync) {
+            t->sigs[i].sync = NULL;
+            changed = true;
+         }
+      }
+   }
+   if (changed && gw_qcopy_bump_txn_epoch_locked(gw))
+      gw_qcopy_wake_txn_waiters(gw);
+}
+
+static void
+gw_qcopy_txn_unlink_locked(struct hk_gpu_waits *gw, struct hk_qcopy_txn *txn)
+{
+   struct hk_qcopy_txn **pp = &gw->qcopy.active_txns;
+   while (*pp && *pp != txn)
+      pp = &(*pp)->next_active;
+   assert(*pp == txn);
+   *pp = txn->next_active;
+   txn->next_active = NULL;
+   assert(gw->qcopy.active_txn_count > 0);
+   __atomic_store_n(&gw->qcopy.active_txn_count,
+                    gw->qcopy.active_txn_count - 1, __ATOMIC_RELEASE);
 }
 
 /* Lock held. The payload is replaced or gone. Unlike the records above, the
@@ -465,6 +703,16 @@ gw_qcopy_publish_active_locked(struct hk_gpu_waits *gw)
 static void
 gw_qcopy_drop_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync)
 {
+   gw_qcopy_invalidate_txns_locked(gw, sync);
+   for (uint32_t i = 0; i < gw->qcopy.tl_floor_count;) {
+      if (gw_qcopy_floors(gw)[i].sync == sync) {
+         const uint32_t next = gw->qcopy.tl_floor_count - 1;
+         gw_qcopy_floors(gw)[i] = gw_qcopy_floors(gw)[next];
+         p_atomic_set(&gw->qcopy.tl_floor_count, next);
+      } else {
+         ++i;
+      }
+   }
    if (likely(!gw->qcopy.count))
       return;
    const uint32_t old = gw->qcopy.count;
@@ -483,9 +731,23 @@ static void
 gw_qcopy_move_locked(struct hk_gpu_waits *gw, const struct vk_sync *dst,
                      const struct vk_sync *src)
 {
+   gw_qcopy_drop_locked(gw, dst);
+   /* Follow the payload. A collector at dst must still be able to find
+    * its producer, while a reset or reuse of src must leave it alone. */
+   for (struct hk_qcopy_txn *t = gw->qcopy.active_txns; t; t = t->next_active) {
+      for (uint32_t i = 0; i < t->sig_count; ++i) {
+         if (t->sigs[i].sync == src)
+            t->sigs[i].sync = dst;
+      }
+   }
+   if (gw->qcopy.txn_waiters && gw_qcopy_bump_txn_epoch_locked(gw))
+      gw_qcopy_wake_txn_waiters(gw);
+   for (uint32_t i = 0; i < gw->qcopy.tl_floor_count; ++i) {
+      if (gw_qcopy_floors(gw)[i].sync == src)
+         gw_qcopy_floors(gw)[i].sync = dst;
+   }
    if (likely(!gw->qcopy.count))
       return;
-   gw_qcopy_drop_locked(gw, dst);
    for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
       if (gw->qcopy.entries[i].sync == src)
          gw->qcopy.entries[i].sync = dst;
@@ -498,18 +760,66 @@ static void
 gw_qcopy_host_signal_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
                             uint64_t value)
 {
-   if (likely(!gw->qcopy.count))
-      return;
-
    if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE)) {
       gw_qcopy_drop_locked(gw, sync);
       return;
    }
+   gw_qcopy_note_tl_floor_locked(gw, sync, value);
+   gw_qcopy_retire_floors_locked(gw, sync, value);
+   if (likely(!gw->qcopy.count))
+      return;
    for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
       struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
       if (e->sync == sync && e->value > value)
          e->after = MAX2(e->after, value);
    }
+}
+
+/* Lock held. Returns true if another thread currently holds an active
+ * transaction targeting any sync in `waits` whose commit or abort could refine
+ * the dependencies collected for `waits`. Same-thread active transactions are
+ * skipped (they cannot complete while this thread is inside them). */
+static bool
+gw_qcopy_has_conflicting_txn_locked(const struct hk_device *dev,
+                                    const struct hk_gpu_waits *gw,
+                                    uint32_t wait_count,
+                                    const struct vk_sync_wait *waits,
+                                    thrd_t self)
+{
+   if (!gw->qcopy.active_txns || !wait_count)
+      return false;
+   for (const struct hk_qcopy_txn *t = gw->qcopy.active_txns; t;
+        t = t->next_active) {
+      if (thrd_equal(t->owner, self))
+         continue;
+      for (uint32_t s = 0; s < t->sig_count; ++s) {
+         const struct hk_qcopy_txn_sig *sig = &t->sigs[s];
+         if (!sig->sync || sig->superseded)
+            continue;
+         for (uint32_t i = 0; i < wait_count; ++i) {
+            if (waits[i].sync != sig->sync)
+               continue;
+            const uint64_t value = waits[i].wait_value;
+            for (uint32_t j = 0; j < gw->qcopy.count; ++j) {
+               const struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[j];
+               if (e->sync != sig->sync || !gw_qcopy_clock_live(dev, &e->clock))
+                  continue;
+               /* Abort removes this producer's own provisional entry.
+                * Commit can only remove an older binary or raise the
+                * floor of a higher timeline entry past this wait. */
+               if (sig->is_timeline) {
+                  if (value > e->after &&
+                      (e->txn_id == t->txn_id ||
+                       (value <= sig->value && sig->value < e->value)))
+                     return true;
+               } else if (e->txn_id == t->txn_id || e->seq < t->begin_seq) {
+                  return true;
+               }
+            }
+         }
+      }
+   }
+   return false;
 }
 
 /* Lock held. Prunes finished entries inline and returns true if any live
@@ -531,117 +841,209 @@ gw_qcopy_collect_locked(const struct hk_device *dev, struct hk_gpu_waits *gw,
       for (uint32_t i = 0; i < wait_count; ++i) {
          if (waits[i].sync != entry->sync)
             continue;
-         if (!(vk_sync_get_flags(entry->sync) & VK_SYNC_IS_TIMELINE) ||
-             waits[i].wait_value > entry->after) {
+         if (!entry->is_timeline || waits[i].wait_value > entry->after) {
             gw_qcopy_clock_join(dev, clock, &entry->clock);
             joined = true;
          }
       }
       ++e;
    }
-   if (unlikely(gw->qcopy.has_lost)) {
-      if (!gw_qcopy_clock_live(dev, &gw->qcopy.lost)) {
-         gw->qcopy.has_lost = false;
-         pruned = true;
-      } else {
-         gw_qcopy_clock_join(dev, clock, &gw->qcopy.lost);
-         joined = true;
-      }
-   }
    if (pruned)
       gw_qcopy_publish_active_locked(gw);
    return joined;
 }
 
-/* Lock held. Returns NULL when out of memory. */
-static struct hk_qcopy_sync_clock *
-gw_qcopy_append_locked(const struct hk_device *dev, struct hk_gpu_waits *gw)
+/* Lock held (temporarily released while waiting). Waits for any overlapping
+ * unresolved transaction owned by another thread to commit or abort before
+ * collecting dependencies so a consumer never permanently inherits a
+ * speculative floor/dependency that a concurrent successful commit is about to
+ * exclude. Producers can block behind other queues, so sharing the same
+ * sync alone is insufficient reason to wait. */
+static bool
+gw_qcopy_wait_txns_and_collect_locked(const struct hk_device *dev,
+                                      struct hk_gpu_waits *gw,
+                                      uint32_t wait_count,
+                                      const struct vk_sync_wait *waits,
+                                      struct hk_qcopy_clock *clock)
 {
-   if (gw->qcopy.count == gw->qcopy.capacity) {
-      const uint32_t old = gw->qcopy.count;
-      const bool old_lost = gw->qcopy.has_lost;
-      for (uint32_t i = 0; i < gw->qcopy.count;) {
-         if (!gw_qcopy_clock_live(dev, &gw->qcopy.entries[i].clock))
-            gw->qcopy.entries[i] = gw->qcopy.entries[--gw->qcopy.count];
-         else
-            ++i;
+   const thrd_t self = thrd_current();
+   while (gw_qcopy_has_conflicting_txn_locked(dev, gw, wait_count, waits, self)) {
+      const uint32_t epoch =
+         __atomic_load_n(&gw->qcopy.txn_epoch, __ATOMIC_ACQUIRE);
+      gw->qcopy.txn_waiters++;
+      simple_mtx_unlock(&gw->lock);
+#if UTIL_FUTEX_SUPPORTED
+      /* A copy can retire or a different producer can establish a lower
+       * floor without resolving the transaction that caused this wait. */
+      struct timespec timeout;
+      timespec_from_nsec(&timeout, os_time_get_absolute_timeout(1000000));
+      futex_wait(&gw->qcopy.txn_epoch, epoch, &timeout);
+#else
+      (void)epoch;
+      thrd_yield();
+#endif
+      simple_mtx_lock(&gw->lock);
+      assert(gw->qcopy.txn_waiters > 0);
+      gw->qcopy.txn_waiters--;
+   }
+   return gw_qcopy_collect_locked(dev, gw, wait_count, waits, clock);
+}
+
+/* Lock held. Ensures `entries` has room for `gw->qcopy.count +
+ * gw->qcopy.reserved + extra` slots (pruning finished entries before growing).
+ * Returns false on host OOM without modifying existing entries. */
+static bool
+gw_qcopy_ensure_free_locked(const struct hk_device *dev,
+                            struct hk_gpu_waits *gw, uint32_t extra)
+{
+   if (extra == 0)
+      return true;
+   if (extra > UINT32_MAX - gw->qcopy.reserved)
+      return false;
+   const uint32_t reserved_plus = gw->qcopy.reserved + extra;
+   if (gw->qcopy.count <= UINT32_MAX - reserved_plus &&
+       gw->qcopy.count + reserved_plus <= gw->qcopy.capacity)
+      return true;
+
+   const uint32_t old = gw->qcopy.count;
+   for (uint32_t i = 0; i < gw->qcopy.count;) {
+      if (!gw_qcopy_clock_live(dev, &gw->qcopy.entries[i].clock))
+         gw->qcopy.entries[i] = gw->qcopy.entries[--gw->qcopy.count];
+      else
+         ++i;
+   }
+   if (gw->qcopy.count != old)
+      gw_qcopy_publish_active_locked(gw);
+
+   if (gw->qcopy.count > UINT32_MAX - reserved_plus)
+      return false;
+   const uint32_t needed = gw->qcopy.count + reserved_plus;
+   if (needed <= gw->qcopy.capacity)
+      return true;
+
+   uint32_t capacity = MAX2(gw->qcopy.capacity, 16u);
+   while (capacity < needed) {
+      if (capacity > UINT32_MAX / 2u) {
+         capacity = needed;
+         break;
       }
-      if (gw->qcopy.has_lost && !gw_qcopy_clock_live(dev, &gw->qcopy.lost))
-         gw->qcopy.has_lost = false;
-      if (gw->qcopy.count != old || gw->qcopy.has_lost != old_lost)
-         gw_qcopy_publish_active_locked(gw);
+      capacity *= 2u;
    }
-   if (gw->qcopy.count == gw->qcopy.capacity) {
-      const uint32_t capacity = MAX2(gw->qcopy.capacity * 2, 16);
-      struct hk_qcopy_sync_clock *entries =
-         realloc(gw->qcopy.entries, capacity * sizeof(*entries));
-      if (!entries)
-         return NULL;
-      gw->qcopy.entries = entries;
-      gw->qcopy.capacity = capacity;
-   }
-   return &gw->qcopy.entries[gw->qcopy.count++];
+   if ((size_t)capacity > SIZE_MAX / sizeof(*gw->qcopy.entries))
+      return false;
+
+   struct hk_qcopy_sync_clock *entries =
+      realloc(gw->qcopy.entries, (size_t)capacity * sizeof(*entries));
+   if (!entries)
+      return false;
+   gw->qcopy.entries = entries;
+   gw->qcopy.capacity = capacity;
+   return true;
 }
 
 /* Lock held. sync is about to be signalled (to value) by work that depends on
  * the copies in clock (or none when !live); live is clock &&
- * gw_qcopy_clock_live(clock). */
+ * gw_qcopy_clock_live(clock). Caller must have ensured free capacity whenever
+ * live is true. When txn_id != 0 (provisional pre-ioctl stamp), do NOT advance
+ * existing higher timeline floors or drop older binary entries yet — those
+ * narrowing mutations happen only on commit so untouched refusal preserves
+ * surviving dependencies cleanly. */
+static void
+gw_qcopy_stamp_ex_locked(const struct hk_device *dev, struct hk_gpu_waits *gw,
+                         const struct vk_sync *sync, uint64_t value,
+                         bool is_timeline, const struct hk_qcopy_clock *clock,
+                         bool live, uint64_t txn_id)
+{
+   uint64_t after = 0;
+   uint64_t entry_seq = 0;
+   if (is_timeline) {
+      /* A signal submitted out of value order may be the first to satisfy any
+       * lower wait: then assume that it is. Conversely, a lower signal
+       * (whether or not it carries copies) satisfies waits up to value without
+       * needing a previously submitted higher signal, and any lower committed
+       * entry, established higher-entry floor, or committed tl_floor recorded
+       * here establishes a floor even before vk_sync_pending_end() updates
+       * pending_value (or for shareable syncs). */
+      const uint64_t pending = p_atomic_read_u64(&sync->pending_value);
+      if (pending < value)
+         after = pending;
+      for (uint32_t i = 0; i < gw->qcopy.tl_floor_count; ++i) {
+         const struct hk_qcopy_tl_floor *f = &gw_qcopy_floors(gw)[i];
+         if (f->sync == sync && f->value < value)
+            after = MAX2(after, f->value);
+      }
+      for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
+         struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
+         if (e->sync != sync)
+            continue;
+         if (e->value > value) {
+            if (e->after < value)
+               after = MAX2(after, e->after);
+            if (txn_id == 0)
+               e->after = MAX2(e->after, value);
+         } else if (e->value < value && e->txn_id == 0) {
+            after = MAX2(after, e->value);
+         }
+      }
+      if (txn_id == 0)
+         gw_qcopy_note_tl_floor_locked(gw, sync, value);
+      if (!live)
+         return;
+      /* Successive signals that depend on the same copies need one entry.
+       * Never deduplicate against an uncommitted provisional entry that may be
+       * rolled back on untouched refusal, nor against a higher-valued entry
+       * whose `after` floor will be raised to `value` when this lower signal
+       * commits. */
+      for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
+         const struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
+         if (e->sync == sync && e->txn_id == 0 && e->value <= value &&
+             e->after <= after && gw_qcopy_clock_contains(dev, &e->clock, clock))
+            return;
+      }
+      entry_seq = ++gw->qcopy.next_seq;
+   } else {
+      entry_seq = ++gw->qcopy.next_seq;
+      if (txn_id == 0)
+         gw_qcopy_replace_binary_locked(gw, sync, entry_seq);
+      if (!live) {
+         gw_qcopy_publish_active_locked(gw);
+         return;
+      }
+   }
+
+   assert(gw->qcopy.count < gw->qcopy.capacity);
+   struct hk_qcopy_sync_clock *entry = &gw->qcopy.entries[gw->qcopy.count++];
+   *entry = (struct hk_qcopy_sync_clock){
+      .sync = sync,
+      .value = value,
+      .after = after,
+      .txn_id = txn_id,
+      .seq = entry_seq,
+      .is_timeline = is_timeline,
+      .clock = *clock,
+   };
+   gw_qcopy_publish_active_locked(gw);
+}
+
 static void
 gw_qcopy_stamp_locked(const struct hk_device *dev, struct hk_gpu_waits *gw,
                       const struct vk_sync *sync, uint64_t value,
                       const struct hk_qcopy_clock *clock, bool live)
 {
-   uint64_t after = 0;
-   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
-      /* A signal submitted out of value order may be the first to satisfy any
-       * lower wait: then assume that it is. Conversely, a lower signal
-       * (whether or not it carries copies) satisfies waits up to value without
-       * needing a previously submitted higher signal, and any lower live entry
-       * already recorded here establishes a floor even before
-       * vk_sync_pending_end() updates pending_value (or for shareable syncs). */
-      const uint64_t pending = p_atomic_read_u64(&sync->pending_value);
-      if (pending < value)
-         after = pending;
-      for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
-         struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
-         if (e->sync != sync)
-            continue;
-         if (e->value > value)
-            e->after = MAX2(e->after, value);
-         else if (e->value < value)
-            after = MAX2(after, e->value);
-      }
-      if (!live)
-         return;
-      /* Successive signals that depend on the same copies need one entry. */
-      for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
-         const struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
-         if (e->sync == sync && e->after <= after &&
-             gw_qcopy_clock_contains(dev, &e->clock, clock))
-            return;
-      }
-   } else {
-      gw_qcopy_drop_locked(gw, sync);
-      if (!live)
-         return;
-   }
+   gw_qcopy_stamp_ex_locked(
+      dev, gw, sync, value,
+      (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) != 0, clock, live, 0);
+}
 
-   struct hk_qcopy_sync_clock *entry = gw_qcopy_append_locked(dev, gw);
-   if (unlikely(!entry)) {
-      if (!gw->qcopy.has_lost)
-         gw->qcopy.lost = (struct hk_qcopy_clock){0};
-      gw->qcopy.has_lost = true;
-      gw_qcopy_clock_join(dev, &gw->qcopy.lost, clock);
-      gw_qcopy_publish_active_locked(gw);
-      return;
+static inline bool
+gw_qcopy_signals_have_timeline(uint32_t signal_count,
+                               const struct vk_sync_signal *signals)
+{
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      if (vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE)
+         return true;
    }
-   *entry = (struct hk_qcopy_sync_clock){
-      .sync = sync,
-      .value = value,
-      .after = after,
-      .clock = *clock,
-   };
-   gw_qcopy_publish_active_locked(gw);
+   return false;
 }
 
 bool
@@ -654,26 +1056,273 @@ hk_gpu_waits_collect_qcopies(struct hk_device *dev, uint32_t wait_count,
       return false;
    simple_mtx_lock(&gw->lock);
    const bool joined =
-      gw_qcopy_collect_locked(dev, gw, wait_count, waits, clock);
+      gw_qcopy_wait_txns_and_collect_locked(dev, gw, wait_count, waits, clock);
    simple_mtx_unlock(&gw->lock);
    return joined;
 }
 
+bool
+hk_gpu_waits_reserve_qcopies(struct hk_device *dev, uint32_t count)
+{
+   if (count == 0)
+      return true;
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   simple_mtx_lock(&gw->lock);
+   const bool ok = gw_qcopy_ensure_free_locked(dev, gw, count);
+   if (ok)
+      gw->qcopy.reserved += count;
+   simple_mtx_unlock(&gw->lock);
+   return ok;
+}
+
 void
+hk_gpu_waits_unreserve_qcopies(struct hk_device *dev, uint32_t count)
+{
+   if (count == 0)
+      return;
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   simple_mtx_lock(&gw->lock);
+   assert(gw->qcopy.reserved >= count);
+   gw->qcopy.reserved -= count;
+   simple_mtx_unlock(&gw->lock);
+}
+
+void
+hk_gpu_waits_stamp_qcopies_reserved(struct hk_device *dev,
+                                    uint32_t signal_count,
+                                    const struct vk_sync_signal *signals,
+                                    const struct hk_qcopy_clock *clock,
+                                    uint32_t reserved)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   const bool live = clock != NULL && gw_qcopy_clock_live(dev, clock);
+   if (!live && reserved == 0 && likely(!gw_qcopy_has_state(gw)) &&
+       !gw_qcopy_signals_have_timeline(signal_count, signals))
+      return;
+   simple_mtx_lock(&gw->lock);
+   assert(gw->qcopy.reserved >= reserved);
+   if (live)
+      assert(reserved >= signal_count);
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      gw_qcopy_stamp_locked(dev, gw, signals[i].sync, signals[i].signal_value,
+                            clock, live);
+   }
+   gw->qcopy.reserved -= reserved;
+   simple_mtx_unlock(&gw->lock);
+}
+
+bool
 hk_gpu_waits_stamp_qcopies(struct hk_device *dev, uint32_t signal_count,
                            const struct vk_sync_signal *signals,
                            const struct hk_qcopy_clock *clock)
 {
    struct hk_gpu_waits *gw = &dev->gpu_waits;
    const bool live = clock != NULL && gw_qcopy_clock_live(dev, clock);
-   if (!live && likely(!p_atomic_read(&gw->qcopy.active)))
-      return;
+   if (!live && likely(!gw_qcopy_has_state(gw)) &&
+       !gw_qcopy_signals_have_timeline(signal_count, signals))
+      return true;
    simple_mtx_lock(&gw->lock);
+   if ((gw_qcopy_signals_have_timeline(signal_count, signals) &&
+        !gw_qcopy_ensure_signal_floors_locked(dev, signal_count, signal_count,
+                                               signals)) ||
+       (live && !gw_qcopy_ensure_free_locked(dev, gw, signal_count))) {
+      simple_mtx_unlock(&gw->lock);
+      return false;
+   }
    for (uint32_t i = 0; i < signal_count; ++i) {
       gw_qcopy_stamp_locked(dev, gw, signals[i].sync, signals[i].signal_value,
                             clock, live);
    }
    simple_mtx_unlock(&gw->lock);
+   return true;
+}
+
+void
+hk_gpu_waits_qcopy_txn_init(struct hk_qcopy_txn *txn)
+{
+   memset(txn, 0, sizeof(*txn));
+   txn->sigs = txn->inline_sigs;
+}
+
+void
+hk_gpu_waits_qcopy_txn_fini(struct hk_qcopy_txn *txn)
+{
+   assert(!txn->active);
+   assert(!txn->next_active);
+   if (txn->sigs && txn->sigs != txn->inline_sigs)
+      free(txn->sigs);
+   txn->sigs = NULL;
+   txn->sig_count = 0;
+   txn->txn_id = 0;
+   txn->begin_seq = 0;
+   txn->has_timeline = false;
+}
+
+bool
+hk_gpu_waits_qcopy_txn_prepare(struct hk_qcopy_txn *txn, uint32_t signal_count,
+                               const struct vk_sync_signal *signals)
+{
+   assert(!txn->active);
+   if (txn->sigs && txn->sigs != txn->inline_sigs)
+      free(txn->sigs);
+   txn->sigs = txn->inline_sigs;
+   txn->sig_count = 0;
+   txn->txn_id = 0;
+   txn->has_timeline = false;
+   if (!signal_count)
+      return true;
+   if (signal_count > ARRAY_SIZE(txn->inline_sigs)) {
+      if ((size_t)signal_count > SIZE_MAX / sizeof(*txn->sigs))
+         return false;
+      struct hk_qcopy_txn_sig *buf =
+         malloc((size_t)signal_count * sizeof(*buf));
+      if (!buf)
+         return false;
+      txn->sigs = buf;
+   }
+   bool has_timeline = false;
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      const bool is_timeline =
+         (vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE) != 0;
+      has_timeline |= is_timeline;
+      txn->sigs[i] = (struct hk_qcopy_txn_sig){
+         .sync = signals[i].sync,
+         .value = signals[i].signal_value,
+         .is_timeline = is_timeline,
+         .superseded = false,
+      };
+   }
+   txn->sig_count = signal_count;
+   txn->has_timeline = has_timeline;
+   return true;
+}
+
+void
+hk_gpu_waits_qcopy_txn_begin_reserved(struct hk_device *dev,
+                                      struct hk_qcopy_txn *txn,
+                                      const struct hk_qcopy_clock *clock,
+                                      uint32_t reserved)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   const bool live = clock != NULL && gw_qcopy_clock_live(dev, clock);
+   /* Keep timeline transactions active even when the clock table is initially
+    * empty so a concurrent higher-valued signal published while this ioctl is
+    * in flight still gets its `after` floor advanced on commit and the
+    * committed predecessor floor is preserved for subsequent out-of-order
+    * insertions. */
+   if (!txn->sig_count ||
+       (!live && !txn->has_timeline && reserved == 0 &&
+        likely(!gw_qcopy_has_state(gw)))) {
+      if (reserved)
+         hk_gpu_waits_unreserve_qcopies(dev, reserved);
+      return;
+   }
+
+   simple_mtx_lock(&gw->lock);
+   assert(gw->qcopy.reserved >= reserved);
+   if (live)
+      assert(reserved >= txn->sig_count);
+
+   uint64_t txn_id = ++gw->qcopy.next_txn_id;
+   if (!txn_id)
+      txn_id = ++gw->qcopy.next_txn_id;
+   const uint64_t begin_seq = ++gw->qcopy.next_seq;
+
+   if (live) {
+      for (uint32_t i = 0; i < txn->sig_count; ++i) {
+         gw_qcopy_stamp_ex_locked(dev, gw, txn->sigs[i].sync,
+                                  txn->sigs[i].value, txn->sigs[i].is_timeline,
+                                  clock, true, txn_id);
+      }
+   }
+   gw->qcopy.reserved -= reserved;
+   txn->owner = thrd_current();
+   txn->txn_id = txn_id;
+   txn->begin_seq = begin_seq;
+   txn->next_active = gw->qcopy.active_txns;
+   gw->qcopy.active_txns = txn;
+   __atomic_store_n(&gw->qcopy.active_txn_count,
+                    gw->qcopy.active_txn_count + 1, __ATOMIC_RELEASE);
+   txn->active = true;
+   simple_mtx_unlock(&gw->lock);
+}
+
+void
+hk_gpu_waits_qcopy_txn_commit(struct hk_device *dev, struct hk_qcopy_txn *txn,
+                              bool advance_floors)
+{
+   if (!txn->active)
+      return;
+
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   const uint64_t txn_id = txn->txn_id;
+   const uint64_t begin_seq = txn->begin_seq;
+   simple_mtx_lock(&gw->lock);
+   gw_qcopy_txn_unlink_locked(gw, txn);
+
+   for (uint32_t s = 0; s < txn->sig_count; ++s) {
+      const struct hk_qcopy_txn_sig *sig = &txn->sigs[s];
+      /* Sync destroyed, re-initialized, reset or imported while
+       * this submission was in flight: never touch a replacement object
+       * reused at the same address. */
+      if (!sig->sync)
+         continue;
+      if (sig->is_timeline) {
+         if (!advance_floors)
+            continue;
+         for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
+            struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
+            if (e->sync == sig->sync && e->txn_id != txn_id &&
+                e->value > sig->value)
+               e->after = MAX2(e->after, sig->value);
+         }
+         gw_qcopy_note_tl_floor_locked(gw, sig->sync, sig->value);
+      } else if (advance_floors && !sig->superseded) {
+         gw_qcopy_replace_binary_locked(gw, sig->sync, begin_seq);
+      }
+   }
+
+   for (uint32_t i = 0; i < gw->qcopy.count; ++i) {
+      struct hk_qcopy_sync_clock *e = &gw->qcopy.entries[i];
+      if (e->txn_id == txn_id)
+         e->txn_id = 0;
+   }
+   gw_qcopy_publish_active_locked(gw);
+   const bool wake = gw_qcopy_bump_txn_epoch_locked(gw);
+   simple_mtx_unlock(&gw->lock);
+   if (wake)
+      gw_qcopy_wake_txn_waiters(gw);
+
+   txn->active = false;
+   txn->txn_id = 0;
+   txn->begin_seq = 0;
+}
+
+void
+hk_gpu_waits_qcopy_txn_abort(struct hk_device *dev, struct hk_qcopy_txn *txn)
+{
+   if (!txn->active)
+      return;
+
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   const uint64_t txn_id = txn->txn_id;
+   simple_mtx_lock(&gw->lock);
+   gw_qcopy_txn_unlink_locked(gw, txn);
+   for (uint32_t i = 0; i < gw->qcopy.count;) {
+      if (gw->qcopy.entries[i].txn_id == txn_id)
+         gw->qcopy.entries[i] = gw->qcopy.entries[--gw->qcopy.count];
+      else
+         ++i;
+   }
+   gw_qcopy_publish_active_locked(gw);
+   const bool wake = gw_qcopy_bump_txn_epoch_locked(gw);
+   simple_mtx_unlock(&gw->lock);
+   if (wake)
+      gw_qcopy_wake_txn_waiters(gw);
+
+   txn->active = false;
+   txn->txn_id = 0;
+   txn->begin_seq = 0;
 }
 
 static void
@@ -703,11 +1352,14 @@ static void
 gw_drop(struct vk_device *vk, const struct vk_sync *sync)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
+   if (!gw->enabled && !gw->done_enabled && likely(!gw_qcopy_has_state(gw)))
       return;
 
    simple_mtx_lock(&gw->lock);
-   gw_drop_locked(gw, sync);
+   if (gw->enabled || gw->done_enabled)
+      gw_drop_locked(gw, sync);
+   else
+      gw_qcopy_drop_locked(gw, sync);
    simple_mtx_unlock(&gw->lock);
 }
 
@@ -718,14 +1370,31 @@ static VkResult
 gw_init(struct vk_device *vk, struct vk_sync *sync, uint64_t initial_value)
 {
    gw_drop(vk, sync);
-   VkResult result = gw_base(vk)->init(vk, sync, initial_value);
-
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (result == VK_SUCCESS && (gw->enabled || gw->done_enabled) &&
-       (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE)) {
-      const bool shared = (vk_sync_get_flags(sync) & VK_SYNC_IS_SHARED) != 0;
+   const bool timeline = vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE;
+   const bool floor =
+      timeline && initial_value && gw_dev(vk)->host_qcopy_kernel_signals;
+   if (floor) {
       simple_mtx_lock(&gw->lock);
-      gw_timeline_create_locked(gw, sync, initial_value, shared);
+      const bool ok = gw_qcopy_ensure_floors_locked(gw, 1);
+      if (ok)
+         ++gw->qcopy.tl_floor_reserved;
+      simple_mtx_unlock(&gw->lock);
+      if (!ok)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   VkResult result = gw_base(vk)->init(vk, sync, initial_value);
+   if (timeline && (floor || gw->enabled || gw->done_enabled)) {
+      simple_mtx_lock(&gw->lock);
+      if (floor)
+         gw->qcopy.tl_floor_reserved--;
+      if (result == VK_SUCCESS) {
+         const bool shared = (vk_sync_get_flags(sync) & VK_SYNC_IS_SHARED) != 0;
+         if (gw->enabled || gw->done_enabled)
+            gw_timeline_create_locked(gw, sync, initial_value, shared);
+         if (floor)
+            gw_qcopy_note_tl_floor_locked(gw, sync, initial_value);
+      }
       simple_mtx_unlock(&gw->lock);
    }
    return result;
@@ -784,14 +1453,25 @@ static VkResult
 gw_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
+   const bool track = gw->enabled || gw->done_enabled;
+   const bool timeline = vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE;
+   if (!track && likely(!gw_qcopy_has_state(gw) &&
+                        !(gw_dev(vk)->host_qcopy_kernel_signals && timeline)))
       return gw_base(vk)->signal(vk, sync, value);
-
    simple_mtx_lock(&gw->lock);
-   gw_host_signal_prepare_locked(gw, sync);
+   if (timeline && !gw_qcopy_ensure_floors_locked(gw, 1)) {
+      simple_mtx_unlock(&gw->lock);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (track)
+      gw_host_signal_prepare_locked(gw, sync);
    VkResult result = gw_base(vk)->signal(vk, sync, value);
-   if (result == VK_SUCCESS)
-      gw_host_signal_commit_locked(gw, sync, value);
+   if (result == VK_SUCCESS) {
+      if (track)
+         gw_host_signal_commit_locked(gw, sync, value);
+      else
+         gw_qcopy_host_signal_locked(gw, sync, value);
+   }
    simple_mtx_unlock(&gw->lock);
    return result;
 }
@@ -801,17 +1481,30 @@ gw_signal_many(struct vk_device *vk, uint32_t count,
                const struct vk_sync_signal *signals)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
+   const bool track = gw->enabled || gw->done_enabled;
+   const bool timeline = gw_qcopy_signals_have_timeline(count, signals);
+   if (!track && likely(!gw_qcopy_has_state(gw) &&
+                        !(gw_dev(vk)->host_qcopy_kernel_signals && timeline)))
       return gw_base(vk)->signal_many(vk, count, signals);
-
    simple_mtx_lock(&gw->lock);
-   for (uint32_t i = 0; i < count; ++i)
-      gw_host_signal_prepare_locked(gw, signals[i].sync);
+   if (timeline && !gw_qcopy_ensure_floors_locked(gw, count)) {
+      simple_mtx_unlock(&gw->lock);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (track) {
+      for (uint32_t i = 0; i < count; ++i)
+         gw_host_signal_prepare_locked(gw, signals[i].sync);
+   }
    VkResult result = gw_base(vk)->signal_many(vk, count, signals);
    if (result == VK_SUCCESS) {
-      for (uint32_t i = 0; i < count; ++i)
-         gw_host_signal_commit_locked(gw, signals[i].sync,
-                                      signals[i].signal_value);
+      for (uint32_t i = 0; i < count; ++i) {
+         if (track)
+            gw_host_signal_commit_locked(gw, signals[i].sync,
+                                         signals[i].signal_value);
+         else
+            gw_qcopy_host_signal_locked(gw, signals[i].sync,
+                                        signals[i].signal_value);
+      }
    }
    simple_mtx_unlock(&gw->lock);
    return result;
@@ -821,8 +1514,15 @@ static VkResult
 gw_reset(struct vk_device *vk, struct vk_sync *sync)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
-      return gw_base(vk)->reset(vk, sync);
+   if (!gw->enabled && !gw->done_enabled) {
+      if (likely(!gw_qcopy_has_state(gw)))
+         return gw_base(vk)->reset(vk, sync);
+      simple_mtx_lock(&gw->lock);
+      gw_qcopy_drop_locked(gw, sync);
+      VkResult result = gw_base(vk)->reset(vk, sync);
+      simple_mtx_unlock(&gw->lock);
+      return result;
+   }
 
    simple_mtx_lock(&gw->lock);
    gw_forget_locked(gw, sync);
@@ -837,8 +1537,16 @@ gw_reset_many(struct vk_device *vk, uint32_t count,
               struct vk_sync *const *syncs)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
-      return gw_base(vk)->reset_many(vk, count, syncs);
+   if (!gw->enabled && !gw->done_enabled) {
+      if (likely(!gw_qcopy_has_state(gw)))
+         return gw_base(vk)->reset_many(vk, count, syncs);
+      simple_mtx_lock(&gw->lock);
+      for (uint32_t i = 0; i < count; ++i)
+         gw_qcopy_drop_locked(gw, syncs[i]);
+      VkResult result = gw_base(vk)->reset_many(vk, count, syncs);
+      simple_mtx_unlock(&gw->lock);
+      return result;
+   }
 
    simple_mtx_lock(&gw->lock);
    for (uint32_t i = 0; i < count; ++i) {
@@ -855,8 +1563,16 @@ static VkResult
 gw_move(struct vk_device *vk, struct vk_sync *dst, struct vk_sync *src)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
-      return gw_base(vk)->move(vk, dst, src);
+   if (!gw->enabled && !gw->done_enabled) {
+      if (likely(!gw_qcopy_has_state(gw)))
+         return gw_base(vk)->move(vk, dst, src);
+      simple_mtx_lock(&gw->lock);
+      VkResult result = gw_base(vk)->move(vk, dst, src);
+      if (result == VK_SUCCESS)
+         gw_qcopy_move_locked(gw, dst, src);
+      simple_mtx_unlock(&gw->lock);
+      return result;
+   }
 
    simple_mtx_lock(&gw->lock);
    gw_forget_locked(gw, dst);
@@ -919,6 +1635,8 @@ gw_done_observe_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
 {
    const enum vk_sync_flags flags = vk_sync_get_flags(sync);
    const bool is_timeline = flags & VK_SYNC_IS_TIMELINE;
+   if (is_timeline)
+      gw_qcopy_retire_floors_locked(gw, sync, value);
    if (is_timeline && gw->done_timeline_disabled)
       return;
 
@@ -1029,8 +1747,18 @@ static VkResult
 gw_import_opaque_fd(struct vk_device *vk, struct vk_sync *sync, int fd)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
-      return gw_base(vk)->import_opaque_fd(vk, sync, fd);
+   if (!gw->enabled && !gw->done_enabled) {
+      if (likely(!gw_qcopy_has_state(gw)))
+         return gw_base(vk)->import_opaque_fd(vk, sync, fd);
+      simple_mtx_lock(&gw->lock);
+      VkResult result = gw_base(vk)->import_opaque_fd(vk, sync, fd);
+      if (result == VK_SUCCESS) {
+         gw_qcopy_drop_locked(gw, sync);
+         vk_sync_add_flags(sync, VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED);
+      }
+      simple_mtx_unlock(&gw->lock);
+      return result;
+   }
 
    simple_mtx_lock(&gw->lock);
    gw_invalidate_locked(gw, sync, true);
@@ -1064,8 +1792,16 @@ static VkResult
 gw_import_sync_file(struct vk_device *vk, struct vk_sync *sync, int fd)
 {
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
-      return gw_base(vk)->import_sync_file(vk, sync, fd);
+   if (!gw->enabled && !gw->done_enabled) {
+      if (likely(!gw_qcopy_has_state(gw)))
+         return gw_base(vk)->import_sync_file(vk, sync, fd);
+      simple_mtx_lock(&gw->lock);
+      VkResult result = gw_base(vk)->import_sync_file(vk, sync, fd);
+      if (result == VK_SUCCESS)
+         gw_qcopy_drop_locked(gw, sync);
+      simple_mtx_unlock(&gw->lock);
+      return result;
+   }
 
    simple_mtx_lock(&gw->lock);
    gw_forget_locked(gw, sync);
@@ -1175,6 +1911,7 @@ void
 hk_gpu_waits_finish(struct hk_device *dev)
 {
    free(dev->gpu_waits.qcopy.entries);
+   free(dev->gpu_waits.qcopy.heap_floors);
    simple_mtx_destroy(&dev->gpu_waits.lock);
 }
 
@@ -1210,18 +1947,19 @@ hk_gpu_waits_copy_sync_payloads(struct vk_device *vk, uint32_t wait_count,
 {
    struct hk_device *dev = gw_dev(vk);
    struct hk_gpu_waits *gw = &dev->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
+   if (!gw->enabled && !gw->done_enabled && !dev->host_qcopy_kernel_signals)
       return vk_drm_syncobj_copy_payloads(vk, wait_count, waits, signal_count,
                                           signals);
 
    /* The DRM copy attaches fences via transfer or sync-file ioctls without
     * calling the wrapped operations or waiting on the fences. */
+   struct hk_qcopy_clock clock = {0};
+   bool live = false;
    simple_mtx_lock(&gw->lock);
    if (unlikely(p_atomic_read(&dev->host_qcopy_op_inflight) > 0) &&
        p_atomic_read(&gw->qcopy.active) > 0) {
-      struct hk_qcopy_clock clock = {0};
-      gw_qcopy_collect_locked(dev, gw, wait_count, waits, &clock);
-      bool live = gw_qcopy_clock_live(dev, &clock);
+      gw_qcopy_wait_txns_and_collect_locked(dev, gw, wait_count, waits, &clock);
+      live = gw_qcopy_clock_live(dev, &clock);
       bool any_shareable = false;
       if (live && dev->host_qcopy_wait_clock) {
          for (uint32_t i = 0; i < signal_count; ++i) {
@@ -1238,16 +1976,27 @@ hk_gpu_waits_copy_sync_payloads(struct vk_device *vk, uint32_t wait_count,
          simple_mtx_lock(&gw->lock);
          live = false;
       }
-      for (uint32_t i = 0; i < signal_count; ++i) {
-         gw_qcopy_stamp_locked(dev, gw, signals[i].sync,
-                               signals[i].signal_value, &clock, live);
-      }
+   }
+   if ((gw_qcopy_signals_have_timeline(signal_count, signals) &&
+        !gw_qcopy_ensure_signal_floors_locked(dev, signal_count, signal_count,
+                                               signals)) ||
+       (live && !gw_qcopy_ensure_free_locked(dev, gw, signal_count))) {
+      simple_mtx_unlock(&gw->lock);
+      return vk_error(vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    gw_forget_waits_locked(gw, wait_count, waits);
    for (uint32_t i = 0; i < signal_count; ++i)
       gw_forget_locked(gw, signals[i].sync);
-   VkResult result = vk_drm_syncobj_copy_payloads(vk, wait_count, waits,
-                                                  signal_count, signals);
+
+   /* Publish only installed outputs, including clockless ones. A failed
+    * output neither advances a floor nor replaces a binary clock. */
+   uint32_t completed;
+   VkResult result = vk_drm_syncobj_copy_payloads_progress(
+      vk, wait_count, waits, signal_count, signals, &completed);
+   for (uint32_t i = 0; i < completed; ++i) {
+      gw_qcopy_stamp_locked(dev, gw, signals[i].sync,
+                            signals[i].signal_value, &clock, live);
+   }
    simple_mtx_unlock(&gw->lock);
    return result;
 }
@@ -1308,14 +2057,22 @@ hk_gpu_waits_forget_destroyed(struct hk_device *dev, struct vk_sync *permanent,
                               struct vk_sync *temporary)
 {
    struct hk_gpu_waits *gw = &dev->gpu_waits;
-   if ((!permanent && !temporary) || (!gw->enabled && !gw->done_enabled))
+   if ((!permanent && !temporary) ||
+       (!gw->enabled && !gw->done_enabled && likely(!gw_qcopy_has_state(gw))))
       return;
 
    simple_mtx_lock(&gw->lock);
-   if (permanent)
-      gw_drop_locked(gw, permanent);
-   if (temporary)
-      gw_drop_locked(gw, temporary);
+   if (gw->enabled || gw->done_enabled) {
+      if (permanent)
+         gw_drop_locked(gw, permanent);
+      if (temporary)
+         gw_drop_locked(gw, temporary);
+   } else {
+      if (permanent)
+         gw_qcopy_drop_locked(gw, permanent);
+      if (temporary)
+         gw_qcopy_drop_locked(gw, temporary);
+   }
    simple_mtx_unlock(&gw->lock);
 }
 

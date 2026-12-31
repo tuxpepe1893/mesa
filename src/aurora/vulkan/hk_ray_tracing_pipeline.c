@@ -7381,7 +7381,12 @@ hk_compile_rt_kernel_as(
                        "RT inlining exceeds 1048576 instructions");
    }
 
-   NIR_PASS(_, b->shader, nir_inline_functions);
+   bool inline_oom = false;
+   NIR_PASS(_, b->shader, nir_inline_functions_checked, &inline_oom);
+   if (inline_oom) {
+      ralloc_free(b->shader);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    nir_remove_non_entrypoints(b->shader);
    hk_rt_reconcile_binding_access(b->shader, compiler.binding_vars);
 

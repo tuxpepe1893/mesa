@@ -726,7 +726,9 @@ fn compile_nir_to_args(
 
     nir_pass!(nir, rusticl_insert_libclc_config);
 
-    nir.inline(lib_clc);
+    if !nir.inline(lib_clc) {
+        return Err(c"out of memory inlining kernel functions");
+    }
     nir = nir
         .cleanup_functions()
         .ok_or(c"nir_shader not fully linked")?;

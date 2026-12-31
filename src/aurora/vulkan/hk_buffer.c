@@ -1151,17 +1151,25 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          }
 
          if (dev->host_qcopy_enabled) {
+            const uint64_t bind_va =
+               buffer->va ? 0 : hk_device_memory_addr(mem) + offset;
+            const uint64_t bind_size = buffer->va ? 0 : buffer->vk.size;
             const bool disallowed_qcopy =
                buffer->va != NULL || buffer->vk.create_flags != 0 ||
                !buffer->va_bind_tracked ||
                (buffer->vk.usage & ~HK_QCOPY_ALLOWED_USAGE) != 0;
-            if (disallowed_qcopy &&
-                !p_atomic_xchg(&mem->has_qcopy_disallowed_usage, true)) {
-               __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            bool need_dst_wait = false;
+            if (disallowed_qcopy) {
+               const bool newly_disallowed =
+                  !p_atomic_xchg(&mem->has_qcopy_disallowed_usage, true);
+               if (newly_disallowed)
+                  __atomic_thread_fence(__ATOMIC_SEQ_CST);
                if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
-                  p_atomic_inc(&dev->qcopy_alias_gen);
-                  if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-                     hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+                  if (newly_disallowed) {
+                     p_atomic_inc(&mem->qcopy_alias_gen);
+                     p_atomic_inc(&dev->qcopy_alias_gen);
+                  }
+                  need_dst_wait = true;
                }
             }
             if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
@@ -1169,13 +1177,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                   p_atomic_read(&mem->has_qcopy_dst_binding);
                const bool newly_gpu_readable =
                   !p_atomic_xchg(&mem->has_gpu_readable_binding, true);
-               if (newly_gpu_readable) {
+               if (newly_gpu_readable)
                   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                  if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
+               if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
+                  if (newly_gpu_readable) {
+                     p_atomic_inc(&mem->qcopy_alias_gen);
                      p_atomic_inc(&dev->qcopy_alias_gen);
-                     if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-                        hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
                   }
+                  need_dst_wait = true;
                }
             } else {
                /* If mem already has a GPU-readable buffer or image binding,
@@ -1197,6 +1206,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                      p_atomic_read(&mem->has_image_binding);
                   buffer->qcopy_dst_mem_safe = !aliased;
                }
+            }
+            if (need_dst_wait &&
+                unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+               if (bind_size > 0)
+                  hk_device_wait_host_qcopy_dst_range(dev, mem->bo, bind_va,
+                                                      bind_size);
+               else
+                  hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
             }
          }
       }
@@ -1364,8 +1381,16 @@ hk_GetBufferDeviceAddress(VkDevice device,
 
    if (dev->host_qcopy_enabled && buffer->qcopy_dst_mem &&
        unlikely(!p_atomic_read_relaxed(
-          &buffer->qcopy_dst_mem->qcopy_bda_queried))) {
-      hk_device_memory_note_qcopy_bda_queried(dev, buffer->qcopy_dst_mem);
+                   &buffer->qcopy_dst_mem->qcopy_bda_queried) ||
+                (p_atomic_read(&buffer->qcopy_dst_mem->has_qcopy_dst_binding) &&
+                 p_atomic_read(&dev->host_qcopy_inflight) > 0))) {
+      const uint64_t range_va =
+         buffer->va ? 0
+                    : hk_device_memory_addr(buffer->qcopy_dst_mem) +
+                         buffer->storage_backing_offset;
+      const uint64_t range_size = buffer->va ? 0 : buffer->vk.size;
+      hk_device_memory_note_qcopy_bda_queried_range(
+         dev, buffer->qcopy_dst_mem, range_va, range_size);
    }
    return buffer->vk.device_address;
 }

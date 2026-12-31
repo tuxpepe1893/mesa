@@ -27,45 +27,80 @@
  * Handles management of the metadata.
  */
 
-void
-nir_metadata_require(nir_function_impl *impl, nir_metadata required, ...)
+static bool
+nir_metadata_require_va(nir_function_impl *impl, nir_metadata required,
+                        va_list ap)
 {
 #define NEEDS_UPDATE(X) ((required & ~impl->valid_metadata) & (X))
 
-   if (NEEDS_UPDATE(nir_metadata_block_index))
+   if (NEEDS_UPDATE(nir_metadata_block_index)) {
       nir_index_blocks(impl);
-   if (NEEDS_UPDATE(nir_metadata_instr_index))
+      impl->valid_metadata |= nir_metadata_block_index;
+   }
+   if (NEEDS_UPDATE(nir_metadata_instr_index)) {
       nir_index_instrs(impl);
-   if (NEEDS_UPDATE(nir_metadata_dominance))
-      nir_calc_dominance_impl(impl);
-   if (NEEDS_UPDATE(nir_metadata_dominance_lca))
-      nir_calc_dominance_lca_impl(impl);
-   if (NEEDS_UPDATE(nir_metadata_live_defs))
-      nir_live_defs_impl(impl);
-   if (NEEDS_UPDATE(nir_metadata_divergence))
+      impl->valid_metadata |= nir_metadata_instr_index;
+   }
+   if (NEEDS_UPDATE(nir_metadata_dominance)) {
+      if (!nir_calc_dominance_impl_checked(impl))
+         return false;
+      impl->valid_metadata |= nir_metadata_dominance;
+   }
+   if (NEEDS_UPDATE(nir_metadata_dominance_lca)) {
+      if (!nir_calc_dominance_lca_impl_checked(impl))
+         return false;
+      impl->valid_metadata |= nir_metadata_dominance_lca;
+   }
+   if (NEEDS_UPDATE(nir_metadata_live_defs)) {
+      if (!nir_live_defs_impl_checked(impl))
+         return false;
+      impl->valid_metadata |= nir_metadata_live_defs;
+   }
+   if (NEEDS_UPDATE(nir_metadata_divergence)) {
       nir_divergence_analysis_impl(impl,
                                    impl->function->shader->options->divergence_analysis_options);
+      impl->valid_metadata |= nir_metadata_divergence;
+   }
    if (required & nir_metadata_loop_analysis) {
-      va_list ap;
-      va_start(ap, required);
       /* !! Warning !! Do not move these va_arg() call directly to
        * nir_loop_analyze_impl() as parameters because the execution order will
        * become undefined.
        */
       nir_variable_mode indirect_mask = va_arg(ap, nir_variable_mode);
       int force_unroll_sampler_indirect = va_arg(ap, int);
-      va_end(ap);
 
       if (NEEDS_UPDATE(nir_metadata_loop_analysis) ||
           indirect_mask != impl->loop_analysis_indirect_mask ||
           force_unroll_sampler_indirect != impl->loop_analysis_force_unroll_sampler_indirect) {
          nir_loop_analyze_impl(impl, indirect_mask, force_unroll_sampler_indirect);
       }
+      impl->valid_metadata |= nir_metadata_loop_analysis;
    }
 
 #undef NEEDS_UPDATE
 
-   impl->valid_metadata |= required;
+   return true;
+}
+
+bool
+nir_metadata_require_checked(nir_function_impl *impl, nir_metadata required, ...)
+{
+   va_list ap;
+   va_start(ap, required);
+   bool ok = nir_metadata_require_va(impl, required, ap);
+   va_end(ap);
+   return ok;
+}
+
+void
+nir_metadata_require(nir_function_impl *impl, nir_metadata required, ...)
+{
+   va_list ap;
+   va_start(ap, required);
+   bool ok = nir_metadata_require_va(impl, required, ap);
+   va_end(ap);
+   if (unlikely(!ok))
+      abort();
 }
 
 bool
@@ -116,7 +151,7 @@ nir_metadata_invalidate(nir_shader *shader)
          u_sparse_bitset_init(&block->live_in, impl->ssa_alloc, NULL);
          u_sparse_bitset_init(&block->live_out, impl->ssa_alloc, NULL);
 
-         if (impl->valid_metadata & nir_metadata_dominance &&
+         if (block->dom_children &&
              block->dom_children != block->_dom_children_storage)
             ralloc_free(block->dom_children);
          block->dom_children = NULL;

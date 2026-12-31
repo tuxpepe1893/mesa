@@ -48,8 +48,12 @@ extern "C" {
 
 /** Control flow insertion. */
 
+struct nir_cf_block_pool;
+
 /** puts a control flow node where the cursor is */
 void nir_cf_node_insert(nir_cursor cursor, nir_cf_node *node);
+void nir_cf_node_insert_with_pool(nir_cursor cursor, nir_cf_node *node,
+                                  struct nir_cf_block_pool *pool);
 
 /** puts a control flow node immediately after another control flow node */
 static inline void
@@ -77,6 +81,13 @@ static inline void
 nir_cf_node_insert_end(struct exec_list *list, nir_cf_node *node)
 {
    nir_cf_node_insert(nir_after_cf_list(list), node);
+}
+
+static inline void
+nir_cf_node_insert_end_with_pool(struct exec_list *list, nir_cf_node *node,
+                                 struct nir_cf_block_pool *pool)
+{
+   nir_cf_node_insert_with_pool(nir_after_cf_list(list), node, pool);
 }
 
 /** Control flow motion.
@@ -135,12 +146,55 @@ typedef struct {
    nir_function_impl *impl; /* for cleaning up if the list is deleted */
 } nir_cf_list;
 
+/**
+ * Pre-allocated pool of basic blocks for allocation-free CF extract/reinsert
+ * sequences (3 blocks per extract+reinsert pair, with predecessor storage
+ * pre-reserved up to pred_cap).
+ */
+typedef struct nir_cf_block_pool {
+   nir_block **blocks;
+   unsigned count;
+   unsigned used;
+} nir_cf_block_pool;
+
+bool nir_cf_block_pool_init(nir_cf_block_pool *pool, nir_function_impl *impl,
+                            unsigned num_blocks, unsigned pred_cap);
+
+void nir_cf_block_pool_fini(nir_cf_block_pool *pool);
+
+typedef struct nir_cf_if_pool {
+   nir_if **ifs;
+   unsigned count;
+   unsigned used;
+   nir_cf_block_pool blocks;
+} nir_cf_if_pool;
+
+bool nir_cf_if_pool_init(nir_cf_if_pool *pool, nir_function_impl *impl,
+                         unsigned num_ifs, unsigned pred_cap);
+
+void nir_cf_if_pool_fini(nir_cf_if_pool *pool);
+
+unsigned nir_impl_max_block_preds(nir_function_impl *impl);
+
 nir_cursor nir_cf_extract(nir_cf_list *extracted, nir_cursor begin,
                           nir_cursor end);
 
+nir_cursor nir_cf_extract_with_pool(nir_cf_list *extracted, nir_cursor begin,
+                                    nir_cursor end, nir_cf_block_pool *pool);
+
 nir_cursor nir_cf_reinsert(nir_cf_list *cf_list, nir_cursor cursor);
 
+nir_cursor nir_cf_reinsert_with_pool(nir_cf_list *cf_list, nir_cursor cursor,
+                                     nir_cf_block_pool *pool);
+
 void nir_cf_delete(nir_cf_list *cf_list);
+
+/* On failure dst is empty and the source remains usable. Discard a
+ * caller-supplied remap table after failure as it can contain partial entries.
+ */
+bool nir_cf_list_clone_checked(nir_cf_list *dst, nir_cf_list *src,
+                               nir_cf_node *parent,
+                               struct hash_table *remap_table);
 
 void nir_cf_list_clone(nir_cf_list *dst, nir_cf_list *src, nir_cf_node *parent,
                        struct hash_table *remap_table);
@@ -181,6 +235,8 @@ void nir_insert_phi_undef(nir_block *block, nir_block *pred);
 
 /** Modify loop continue behavior */
 void nir_loop_add_continue_construct(nir_loop *loop);
+void nir_loop_add_continue_construct_with_pool(nir_loop *loop,
+                                               nir_cf_block_pool *pool);
 void nir_loop_remove_continue_construct(nir_loop *loop);
 
 #ifdef __cplusplus

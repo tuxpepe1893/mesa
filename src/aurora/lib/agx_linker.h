@@ -855,9 +855,9 @@ void agx_nir_fs_prolog(struct nir_builder *b, const void *key_);
 
 /* Append a fragment epilog to the end of the fragment main `nir` it was built
  * for, so that both compile as one program, and turn the main's exports and
- * the epilog's loads of them into SSA values. Returns false, leaving `nir`
- * unusable, for any shape the split link does not hand over this way. */
-bool agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog);
+ * the epilog's loads of them into SSA values. On failure discard `nir`.
+ * Set *oom on allocation failure so the caller can retry with fresh NIR. */
+bool agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog, bool *oom);
 
 bool agx_nir_gather_vs_inputs(nir_shader *s,
                               BITSET_WORD *attrib_components_read);

@@ -357,6 +357,11 @@ struct hk_device_memory {
    bool qcopy_unflushed_gpu_write;
    bool qcopy_gpu_conflict_demoted;
    uint64_t qcopy_dst_bind_gen;
+   /* Per-memory monotonic alias/demotion counter bumped whenever a conflicting
+    * binding, sparse alias, BDA exposure, or GPU-conflict demotion affects this
+    * specific allocation (so unrelated allocations never force cross-queue
+    * host-qcopy drains). */
+   uint32_t qcopy_alias_gen;
    uint32_t qcopy_clean_offloads;
    uint32_t qcopy_bda_conflict_streak;
    uint32_t qcopy_bda_conflicts;
@@ -705,10 +710,17 @@ void hk_device_memory_unwatch_qcopy_dst(struct hk_device *dev,
                                         struct hk_device_memory *mem);
 void hk_device_memory_note_qcopy_gpu_bound(struct hk_device *dev,
                                            struct hk_device_memory *mem);
+void hk_device_memory_note_qcopy_gpu_bound_range(struct hk_device *dev,
+                                                 struct hk_device_memory *mem,
+                                                 uint64_t range_va,
+                                                 uint64_t range_size);
 void hk_device_memory_note_qcopy_gpu_bound_addr(struct hk_device *dev,
                                                 uint64_t addr);
 void hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
                                              struct hk_device_memory *mem);
+void hk_device_memory_note_qcopy_bda_queried_range(
+   struct hk_device *dev, struct hk_device_memory *mem, uint64_t range_va,
+   uint64_t range_size);
 
 void hk_device_memory_init_linear_alias(struct hk_device_memory *mem);
 void hk_device_memory_note_buffer_bind_range(struct hk_device *dev,

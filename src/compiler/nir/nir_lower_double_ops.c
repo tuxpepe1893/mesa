@@ -542,7 +542,7 @@ lower_sat(nir_builder *b, nir_def *src)
 static nir_def *
 lower_doubles_instr_to_soft(nir_builder *b, nir_alu_instr *instr,
                             const nir_shader *softfp64,
-                            nir_lower_doubles_options options)
+                            nir_lower_doubles_options options, bool *oom)
 {
    if (!(options & nir_lower_fp64_full_software))
       return NULL;
@@ -701,7 +701,7 @@ lower_doubles_instr_to_soft(nir_builder *b, nir_alu_instr *instr,
       assert(func);
    }
 
-   return nir_lower_softfloat_func(b, instr, func, return_type);
+   return nir_lower_softfloat_func(b, instr, func, return_type, oom);
 }
 
 nir_lower_doubles_options
@@ -743,6 +743,7 @@ nir_lower_doubles_op_to_options_mask(nir_op opcode)
 struct lower_doubles_data {
    const nir_shader *softfp64;
    nir_lower_doubles_options options;
+   bool *oom;
 };
 
 static bool
@@ -751,7 +752,7 @@ should_lower_double_instr(const nir_instr *instr, const void *_data)
    const struct lower_doubles_data *data = _data;
    const nir_lower_doubles_options options = data->options;
 
-   if (instr->type != nir_instr_type_alu)
+   if ((data->oom && *data->oom) || instr->type != nir_instr_type_alu)
       return false;
 
    const nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -783,8 +784,8 @@ lower_doubles_instr(nir_builder *b, nir_instr *instr, void *_data)
    b->fp_math_ctrl = alu->fp_math_ctrl;
 
    nir_def *soft_def =
-      lower_doubles_instr_to_soft(b, alu, data->softfp64, options);
-   if (soft_def)
+      lower_doubles_instr_to_soft(b, alu, data->softfp64, options, data->oom);
+   if (soft_def || (data->oom && *data->oom))
       return soft_def;
 
    if (!(options & nir_lower_doubles_op_to_options_mask(alu->op)))
@@ -843,11 +844,12 @@ lower_doubles_instr(nir_builder *b, nir_instr *instr, void *_data)
 static bool
 nir_lower_doubles_impl(nir_function_impl *impl,
                        const nir_shader *softfp64,
-                       nir_lower_doubles_options options)
+                       nir_lower_doubles_options options, bool *oom)
 {
    struct lower_doubles_data data = {
       .softfp64 = softfp64,
       .options = options,
+      .oom = oom,
    };
 
    bool progress =
@@ -855,6 +857,12 @@ nir_lower_doubles_impl(nir_function_impl *impl,
                                            should_lower_double_instr,
                                            lower_doubles_instr,
                                            &data);
+
+   if (oom && *oom) {
+      /* Parameter stores can precede failure preparing the inline. */
+      nir_index_ssa_defs(impl);
+      return nir_progress(true, impl, nir_metadata_none);
+   }
 
    if (progress && (options & nir_lower_fp64_full_software)) {
       /* Indices are completely messed up now */
@@ -873,15 +881,26 @@ nir_lower_doubles_impl(nir_function_impl *impl,
 }
 
 bool
-nir_lower_doubles(nir_shader *shader,
-                  const nir_shader *softfp64,
-                  nir_lower_doubles_options options)
+nir_lower_doubles_checked(nir_shader *shader, const nir_shader *softfp64,
+                          nir_lower_doubles_options options, bool *oom)
 {
    bool progress = false;
+   if (oom)
+      *oom = false;
 
    nir_foreach_function_impl(impl, shader) {
-      progress |= nir_lower_doubles_impl(impl, softfp64, options);
+      if (oom && *oom)
+         nir_no_progress(impl);
+      else
+         progress |= nir_lower_doubles_impl(impl, softfp64, options, oom);
    }
 
    return progress;
+}
+
+bool
+nir_lower_doubles(nir_shader *shader, const nir_shader *softfp64,
+                  nir_lower_doubles_options options)
+{
+   return nir_lower_doubles_checked(shader, softfp64, options, NULL);
 }

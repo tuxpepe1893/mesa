@@ -124,6 +124,8 @@ bool hk_query_stamps_conflict(struct hk_device *dev, struct hk_queue *queue,
 bool hk_query_stamps_host_reset_conflict(
    struct hk_device *dev, const struct hk_ts_query_reset *resets,
    unsigned count, enum hk_host_qreset_conflict *reason_out);
+bool hk_query_stamps_has_live_producer(struct hk_device *dev, uint32_t handle,
+                                       uint64_t offset_B, bool *tracked_out);
 void hk_query_stamps_note_cs(struct hk_device *dev, struct hk_queue *queue,
                              uint64_t point, const struct hk_cs *cs);
 void hk_query_stamps_note_req(struct hk_device *dev, struct hk_queue *queue,
@@ -132,6 +134,62 @@ void hk_query_stamps_note_req(struct hk_device *dev, struct hk_queue *queue,
 void hk_query_stamps_note_untracked_access(struct hk_device *dev,
                                            struct hk_queue *queue,
                                            uint64_t point);
+
+/* Transactional staging and rollback journal for pending timestamp writes and
+ * GPU query accesses during a submission. While attached to queue->stamp_txn,
+ * hk_query_stamps_note_*() stages into this transaction without mutating
+ * dev->query_stamps; hk_query_stamps_conflict() checks staged stamps lock-free
+ * for same-submit hazards; hk_query_stamps_txn_publish() reserves capacity and
+ * publishes atomically right before the kernel ioctl while journaling inserts
+ * and previous points of merged/advanced records so untouched refusals reverse
+ * them exactly under query_stamps.lock. */
+struct hk_query_stamp_stage {
+   uint32_t handle;
+   uint64_t offset_B;
+   uint64_t prev_point;
+   bool inserted; /* Undo log: true = newly inserted, false = advanced from prev_point */
+};
+
+struct hk_query_access_stage {
+   uint32_t handle;
+   uint64_t start_B;
+   uint64_t end_B;
+   uint64_t prev_point;
+   bool inserted; /* Undo log: true = newly inserted, false = advanced from prev_point */
+};
+
+#define HK_QUERY_STAMPS_TXN_INLINE_STAMPS   16u
+#define HK_QUERY_STAMPS_TXN_INLINE_ACCESSES 8u
+
+struct hk_query_stamps_txn {
+   struct hk_query_stamp_stage stamps_inline[HK_QUERY_STAMPS_TXN_INLINE_STAMPS];
+   struct hk_query_stamp_stage *stamps;
+   uint32_t stamp_count;
+   uint32_t stamp_cap;
+   uint32_t stamp_undo_count;
+
+   struct hk_query_access_stage
+      accesses_inline[HK_QUERY_STAMPS_TXN_INLINE_ACCESSES];
+   struct hk_query_access_stage *accesses;
+   uint32_t access_count;
+   uint32_t access_cap;
+   uint32_t access_undo_count;
+
+   uint64_t staged_handle_mask;
+   bool oom;
+   bool published;
+};
+
+void hk_query_stamps_txn_init(struct hk_query_stamps_txn *txn);
+void hk_query_stamps_txn_fini(struct hk_query_stamps_txn *txn);
+bool hk_query_stamps_txn_publish(struct hk_device *dev, struct hk_queue *queue,
+                                 uint64_t point,
+                                 struct hk_query_stamps_txn *txn);
+void hk_query_stamps_txn_commit(struct hk_device *dev,
+                                struct hk_query_stamps_txn *txn);
+void hk_query_stamps_txn_rollback(struct hk_device *dev,
+                                  struct hk_queue *queue,
+                                  struct hk_query_stamps_txn *txn);
 bool hk_cs_is_pure_ts_qreset(const struct hk_cs *cs);
 const struct hk_ts_query_reset *
 hk_cmd_ts_qresets(const struct hk_cmd_buffer *cmd, unsigned *count_out);

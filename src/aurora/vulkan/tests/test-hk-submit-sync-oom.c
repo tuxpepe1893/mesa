@@ -21,6 +21,8 @@
 
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device_aurora.h"
+#include "aurora/lib/agx_vdm_stream_link_core.h"
+#include "aurora/lib/agx_vdm_stream_terminate_core.h"
 #include "drm-uapi/asahi_drm.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
@@ -33,6 +35,7 @@
 #include "hk_pack.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
+#include "hk_render_pack.h"
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
 #include "vk_drm_syncobj.h"
@@ -251,19 +254,33 @@ __wrap_drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
 static uint64_t mock_syncobj_query_point;
 static uint32_t mock_syncobj_query_alt_handle;
 static uint64_t mock_syncobj_query_alt_point;
+static uint32_t mock_syncobj_query_alt2_handle;
+static uint64_t mock_syncobj_query_alt2_point;
+static bool (*mock_syncobj_query_hook)(uint32_t handle, uint64_t *point_out,
+                                       void *ctx);
+static void *mock_syncobj_query_hook_ctx;
+
+static uint64_t
+mock_query_handle_point(uint32_t handle)
+{
+   uint64_t hooked = 0;
+   if (mock_syncobj_query_hook &&
+       mock_syncobj_query_hook(handle, &hooked, mock_syncobj_query_hook_ctx))
+      return hooked;
+   if (mock_syncobj_query_alt_handle && handle == mock_syncobj_query_alt_handle)
+      return mock_syncobj_query_alt_point;
+   if (mock_syncobj_query_alt2_handle && handle == mock_syncobj_query_alt2_handle)
+      return mock_syncobj_query_alt2_point;
+   return mock_syncobj_query_point;
+}
 
 int
 __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
                        uint32_t handle_count)
 {
    (void)fd;
-   for (uint32_t i = 0; i < handle_count; i++) {
-      if (mock_syncobj_query_alt_handle &&
-          handles[i] == mock_syncobj_query_alt_handle)
-         points[i] = mock_syncobj_query_alt_point;
-      else
-         points[i] = mock_syncobj_query_point;
-   }
+   for (uint32_t i = 0; i < handle_count; i++)
+      points[i] = mock_query_handle_point(handles[i]);
    return 0;
 }
 
@@ -273,13 +290,8 @@ __wrap_drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points,
 {
    (void)fd;
    (void)flags;
-   for (uint32_t i = 0; i < handle_count; i++) {
-      if (mock_syncobj_query_alt_handle &&
-          handles[i] == mock_syncobj_query_alt_handle)
-         points[i] = mock_syncobj_query_alt_point;
-      else
-         points[i] = mock_syncobj_query_point;
-   }
+   for (uint32_t i = 0; i < handle_count; i++)
+      points[i] = mock_query_handle_point(handles[i]);
    return 0;
 }
 
@@ -442,6 +454,10 @@ fixture_init_opts(struct test_fixture *f, enum agx_chip chip, uint64_t features,
    mock_syncobj_query_point = 0;
    mock_syncobj_query_alt_handle = 0;
    mock_syncobj_query_alt_point = 0;
+   mock_syncobj_query_alt2_handle = 0;
+   mock_syncobj_query_alt2_point = 0;
+   mock_syncobj_query_hook = NULL;
+   mock_syncobj_query_hook_ctx = NULL;
    recorded_count = 0;
    bo_bind_calls = 0;
    queue_create_calls = 0;
@@ -458,6 +474,7 @@ fixture_init_opts(struct test_fixture *f, enum agx_chip chip, uint64_t features,
    fail_all_malloc_hits = 0;
 
    vk_object_base_init(NULL, &f->inst.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   f->inst.vk.base.client_visible = true;
    f->inst.vk.alloc = test_allocator;
    list_inithead(&f->inst.vk.debug_utils.callbacks);
    list_inithead(&f->inst.vk.debug_report.callbacks);
@@ -469,6 +486,7 @@ fixture_init_opts(struct test_fixture *f, enum agx_chip chip, uint64_t features,
    f->pdev.queue_family_count = 1;
 
    vk_object_base_init(&f->dev.vk, &f->dev.vk.base, VK_OBJECT_TYPE_DEVICE);
+   f->dev.vk.base.client_visible = true;
    f->dev.vk.physical = &f->pdev.vk;
    f->dev.vk.alloc = test_allocator;
    f->dev.vk.enabled_features.sparseBinding = sparse_binding;
@@ -949,13 +967,12 @@ test_preflight_scratch_oom_preserves_retryable_state(bool use_summary)
    CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
 
    /* Queue, timeline, and sync state must remain untouched; under AGX_DBG_SYNC
-    * the wait must target the already-submitted point (10), never 11. */
+    * a failed submission must not issue a synchronous timeline wait. */
    CHECK(recorded_count == 0);
    CHECK(queue_create_calls == 0);
    CHECK(queue_destroy_calls == 0);
    CHECK(f.queue->drm.timeline_value == 10);
-   CHECK(timeline_wait_calls == 1);
-   CHECK(last_timeline_wait_point == 10);
+   CHECK(timeline_wait_calls == 0);
    CHECK(f.queue->sync.submitted[HK_SYNC_VDM] == 5);
    CHECK(f.queue->sync.submitted[HK_SYNC_CDM] == 3);
    CHECK(f.queue->gpu_wait_generation == 4);
@@ -970,6 +987,7 @@ test_preflight_scratch_oom_preserves_retryable_state(bool use_summary)
    CHECK(f.dev.scratch.cs.buf != NULL);
    CHECK(recorded_count == 1);
    CHECK(f.queue->drm.timeline_value == 11);
+   CHECK(timeline_wait_calls == 1);
    CHECK(last_timeline_wait_point == 11);
 
    vk_object_base_finish(&cdm_cmd.vk.base);
@@ -2103,6 +2121,959 @@ test_h2_sparse_multibatch_fence_ordering(void)
    printf("H2 sparse multi-batch fence ordering: PASS\n");
 }
 
+/* R4-04: Full end-to-end packed-atomic retry via hk_queue_submit() when a
+ * sibling VkQueue acquires a pending external wait between hk_pack_runs() and
+ * the multi_queue_atomic_guard lock. Verifies extra packet BO refcounts drop
+ * cleanly back to baseline and hk_cmd_pending objects are recycled rather than
+ * leaked across repeated retries. */
+static void
+test_packed_atomic_retry_recycles_pending_and_bos(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                   DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
+   u_rwlock_init(&f.dev.pack_atomics_lock);
+   f.dev.pack_atomics_lock_init = true;
+   int32_t vm_status_word = 0;
+   f.dev.vm_status_mirror.word = &vm_status_word;
+
+   /* Add a second non-emulated VkQueue. On the first submit it is idle
+    * (timeline_value == submitted_timeline_value == signalled_value == 10), so
+    * hk_pack_runs() packs the two atomic compute CBs into 1 packed command with
+    * extra_bos and populates the pack cache. On the retry iterations we keep
+    * timeline_value == signalled_value == 10 so hk_pack_atomics_allowed_cached
+    * passes and selects the cached packed entry, while raising
+    * submitted_timeline_value = 11 with has_pending_ext_wait = true (modelling
+    * a concurrent submission starting on `other` before pack_atomics_lock is
+    * taken) so queue_submit_recordings_inner() triggers retry_unpacked = true
+    * with pending != NULL and extra_bos != NULL. */
+   struct hk_queue other;
+   memset(&other, 0, sizeof(other));
+   vk_object_base_init(&f.dev.vk, &other.vk.base, VK_OBJECT_TYPE_QUEUE);
+   other.drm.id = 88;
+   other.drm.syncobj = 777;
+   other.drm.timeline_value = 10;
+   other.drm.submitted_timeline_value = 10;
+   other.drm.signalled_value = 10;
+   other.drm.submitted_ext_wait_point = 0;
+   list_addtail(&other.vk.link, &f.dev.vk.queues);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cb[2];
+   struct hk_cs cs[2];
+   uint8_t cdm_buf[2][4096];
+   init_packable_cdm_cmd(&f.dev, &pool, &cb[0], &cs[0], cdm_buf[0],
+                         sizeof(cdm_buf[0]));
+   init_packable_cdm_cmd(&f.dev, &pool, &cb[1], &cs[1], cdm_buf[1],
+                         sizeof(cdm_buf[1]));
+   cs[0].uses_global_atomics = true;
+   cs[1].uses_global_atomics = true;
+
+   struct vk_drm_syncobj sig_syncobj = {
+      .base = {.type = &fake_syncobj_type},
+      .syncobj = 400,
+   };
+   struct vk_sync_signal sig = {
+      .sync = &sig_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct vk_command_buffer *cmds[2] = {&cb[0].vk, &cb[1].vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 2,
+      .command_buffers = cmds,
+      .signal_count = 1,
+      .signals = &sig,
+   };
+
+   /* Baseline packed submit with pack_gen != 0 populates pack_cache
+    * (has_atomics=true, extra_bos) and records single-command packed size. */
+   cb[0].pack_gen = 1;
+   cb[1].pack_gen = 2;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == 1);
+   const uint32_t packed_cmdbuf_size = recorded[0].cmdbuf_size;
+   CHECK(packed_cmdbuf_size > 0);
+   CHECK(num_fake_bos > 0);
+
+   /* Reap the baseline submit so cmd_pending is empty and recycled_node is at
+    * the head of cmd_pending_free; snapshot every BO refcount. */
+   mock_syncobj_query_point = f.queue->drm.timeline_value;
+   hk_cmd_pending_reap(&f.dev);
+   CHECK(list_is_empty(&f.queue->cmd_pending));
+   CHECK(!list_is_empty(&f.dev.cmd_pending_free));
+   struct list_head *recycled_node = f.dev.cmd_pending_free.next;
+   const unsigned bos_before = num_fake_bos;
+   uint32_t refcnts_before[32] = {0};
+   for (unsigned b = 0; b < bos_before; ++b)
+      refcnts_before[b] = fake_bos[b].bo.refcnt;
+
+   /* Part A (cached pack entry): repeatedly trigger packed_atomic_retry ->
+    * unpacked fallback. Each packed attempt pins cached extra_bos into
+    * recycled_node, hits retry_unpacked under pack_atomics_lock, and must
+    * immediately untry + end recycled_node so neither BO refcounts nor
+    * hk_cmd_pending objects leak across retries. */
+   other.drm.submitted_timeline_value = 11;
+   other.drm.submitted_ext_wait_point = 11;
+   mock_syncobj_query_alt_handle = other.drm.syncobj;
+   mock_syncobj_query_alt_point = 10;
+   for (unsigned iter = 0; iter < 3; ++iter) {
+      const unsigned prev_recorded = recorded_count;
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(recorded_count == prev_recorded + 1);
+      /* Unpacked fallback submits 2 compute commands, strictly larger than the
+       * single packed command buffer. */
+      CHECK(recorded[prev_recorded].cmdbuf_size > packed_cmdbuf_size);
+      CHECK(list_is_empty(&f.queue->cmd_pending));
+      CHECK(list_is_empty(&f.dev.cmd_pending_failed));
+      CHECK(!list_is_empty(&f.dev.cmd_pending_free));
+      CHECK(f.dev.cmd_pending_free.next == recycled_node);
+      CHECK(num_fake_bos == bos_before);
+      for (unsigned b = 0; b < bos_before; ++b)
+         CHECK(fake_bos[b].bo.refcnt == refcnts_before[b]);
+   }
+
+   /* Part B (uncached have_runs path): pack_gen == 0 bypasses pack_cache,
+    * allocates a fresh packet BO per packed attempt, pins it into
+    * recycled_node, hits retry_unpacked, and must drop the fresh BO's refcount
+    * all the way to 0 while recycling recycled_node. */
+   cb[0].pack_gen = 0;
+   cb[1].pack_gen = 0;
+   for (unsigned iter = 0; iter < 2; ++iter) {
+      const unsigned prev_recorded = recorded_count;
+      const unsigned prev_bos = num_fake_bos;
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+      CHECK(recorded_count == prev_recorded + 1);
+      CHECK(recorded[prev_recorded].cmdbuf_size > packed_cmdbuf_size);
+      CHECK(num_fake_bos > prev_bos);
+      CHECK(list_is_empty(&f.queue->cmd_pending));
+      CHECK(list_is_empty(&f.dev.cmd_pending_failed));
+      CHECK(f.dev.cmd_pending_free.next == recycled_node);
+      for (unsigned b = prev_bos; b < num_fake_bos; ++b)
+         CHECK(fake_bos[b].bo.refcnt == 0);
+   }
+   mock_syncobj_query_alt_handle = 0;
+   mock_syncobj_query_alt_point = 0;
+
+   list_del(&other.vk.link);
+   vk_object_base_finish(&other.vk.base);
+   vk_object_base_finish(&cb[1].vk.base);
+   vk_object_base_finish(&cb[0].vk.base);
+   f.dev.vm_status_mirror.word = NULL;
+   u_rwlock_destroy(&f.dev.pack_atomics_lock);
+   fixture_finish(&f);
+   printf("R4-04 packed-atomic retry pending/BO recycling: PASS\n");
+}
+
+/* R4-04 Round 5 (Item 1): Mixed render/compute submission that allocates and
+ * retains a render-packing BO (`rpack.table_bo`) across a packed-atomic retry.
+ * Verifies that unpacked fallback clears `has_packed_compute_atomics` so it
+ * does NOT re-enter the packed-atomic guard or insert a wait on the externally
+ * blocked sibling VkQueue, while the surviving render BO stays pinned until
+ * completion and releases cleanly on reap. */
+static void
+test_packed_atomic_retry_mixed_render_compute_rpack_bo(void)
+{
+   struct test_fixture f;
+   /* G15S (AGX2) does not inline scissor/depth-bias tables, so merging two
+    * render CBs with differing tables allocates a real queue->rpack.table_bo. */
+   fixture_init(&f, AGX_CHIP_G15S,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
+   f.dev.dev.ops.bo_alloc = (void *)(uintptr_t)1;
+   u_rwlock_init(&f.dev.pack_atomics_lock);
+   f.dev.pack_atomics_lock_init = true;
+   int32_t vm_status_word = 0;
+   f.dev.vm_status_mirror.word = &vm_status_word;
+
+   struct hk_queue other;
+   memset(&other, 0, sizeof(other));
+   vk_object_base_init(&f.dev.vk, &other.vk.base, VK_OBJECT_TYPE_QUEUE);
+   other.drm.id = 88;
+   other.drm.syncobj = 777;
+   other.drm.timeline_value = 10;
+   other.drm.submitted_timeline_value = 11;
+   other.drm.signalled_value = 10;
+   other.drm.submitted_ext_wait_point = 11;
+   list_addtail(&other.vk.link, &f.dev.vk.queues);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer vdm_cb[2], cdm_cb[2];
+   struct hk_cs vdm_cs[2], cdm_cs[2];
+   uint8_t vdm_buf[2][128 + HK_CS_SPACE_PADDING];
+   uint8_t cdm_buf[2][4096];
+   uint8_t fake_images[4][64] = {{0}};
+   struct hk_image_view *fake_views[4] = {
+      (struct hk_image_view *)(uintptr_t)0x1000,
+      (struct hk_image_view *)(uintptr_t)0x2000,
+      (struct hk_image_view *)(uintptr_t)0x3000,
+      (struct hk_image_view *)(uintptr_t)0x4000,
+   };
+   uint32_t dbs_site[2] = {0, 0};
+
+   for (unsigned i = 0; i < 2; ++i) {
+      memset(&vdm_cb[i], 0, sizeof(vdm_cb[i]));
+      memset(&vdm_cs[i], 0, sizeof(vdm_cs[i]));
+      memset(vdm_buf[i], 0, sizeof(vdm_buf[i]));
+      vk_object_base_init(&f.dev.vk, &vdm_cb[i].vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      vdm_cb[i].vk.pool = &pool;
+      vdm_cb[i].vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      vdm_cb[i].vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+      list_inithead(&vdm_cb[i].control_streams);
+      list_inithead(&vdm_cb[i].vdm_allocations);
+      list_inithead(&vdm_cb[i].alias_link);
+      list_inithead(&vdm_cb[i].uploader.main.bos);
+      util_dynarray_init(&vdm_cb[i].sync_pass_records, NULL);
+
+      struct hk_cs *cs = &vdm_cs[i];
+      cs->cmd = &vdm_cb[i];
+      cs->type = HK_CS_VDM;
+      cs->stats.cmds = 2;
+      cs->stats.calls = 2;
+      cs->g17p_pass_begins = true;
+      cs->g17p_pass_ends = true;
+      cs->tib.nr_samples = 1;
+      cs->tib.sample_size_B = 8;
+      cs->tib.tile_size = 16 * 16;
+      cs->cr.width = 64;
+      cs->cr.height = 64;
+      cs->cr.layers = 1;
+      cs->cr.depth.buffer = UINT64_C(0x3000000);
+      cs->cr.bg.main.usc = cs->cr.bg.partial.usc = UINT64_C(0x1000040);
+      cs->cr.eot.main.usc = cs->cr.eot.partial.usc = UINT64_C(0x1000080);
+      cs->area_x1 = 64;
+      cs->area_y1 = 64;
+      cs->tile_resources.stage = 1;
+      uint32_t term[AGX_VDM_STREAM_TERMINATE_LENGTH / 4];
+      agx_vdm_terminate(term);
+      memcpy(vdm_buf[i] + 60, term, sizeof(term));
+      cs->start = vdm_buf[i];
+      cs->current = vdm_buf[i] + 60 + sizeof(term);
+      cs->end = vdm_buf[i] + 64 + HK_CS_SPACE_PADDING;
+      cs->addr = UINT64_C(0x1001000000) + UINT64_C(0x10000) * i;
+      cs->sync.kind = HK_SYNC_GFX;
+      cs->sync.seq = 1;
+      util_dynarray_init(&cs->scissor, NULL);
+      util_dynarray_init(&cs->depth_bias, NULL);
+      util_dynarray_init(&cs->dbias_scissor_sites, NULL);
+      uint8_t *sc = util_dynarray_grow_bytes(&cs->scissor, 1, 16);
+      memset(sc, (uint8_t)(0x10 + i), 16);
+      uint8_t *db = util_dynarray_grow_bytes(&cs->depth_bias, 1, 12);
+      memset(db, (uint8_t)(0x20 + i), 12);
+      cs->uploaded_scissor = UINT64_C(0x1002000000) + i * 0x100u;
+      cs->uploaded_zbias = UINT64_C(0x1002100000) + i * 0x100u;
+      hk_cs_record_dbias_scissor_site(cs, &dbs_site[i], 0, 0);
+      list_addtail(&cs->node, &vdm_cb[i].control_streams);
+      vdm_cb[i].sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = cs;
+      vdm_cb[i].sync.last_any[HK_SYNC_VDM] = cs;
+      vdm_cb[i].render_pack.terminate = vdm_buf[i] + 60;
+      vdm_cb[i].render_pack.head = true;
+      vdm_cb[i].render_pack.tail = true;
+      vdm_cb[i].render_pack.head_dep = HK_M5_MERGE_DEP_LOCAL;
+      vdm_cb[i].render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      struct hk_render_pack_pass *ps[2] = {
+         &vdm_cb[i].render_pack.head_pass, &vdm_cb[i].render_pack.tail_pass,
+      };
+      for (unsigned k = 0; k < 2; ++k) {
+         memset(ps[k], 0, sizeof(*ps[k]));
+         for (unsigned a = 0; a < 3; ++a) {
+            ps[k]->att[a].iview = fake_views[a];
+            ps[k]->att[a].image = (const struct vk_image *)fake_images[a];
+            ps[k]->att[a].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+            ps[k]->att[a].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+            ps[k]->att[a].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ps[k]->att[a].samples = 1;
+         }
+         ps[k]->att[HK_RENDER_PACK_DEPTH].iview = fake_views[3];
+         ps[k]->att[HK_RENDER_PACK_DEPTH].image =
+            (const struct vk_image *)fake_images[3];
+         ps[k]->att[HK_RENDER_PACK_DEPTH].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         ps[k]->att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+         ps[k]->att[HK_RENDER_PACK_DEPTH].layout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+         ps[k]->att[HK_RENDER_PACK_DEPTH].samples = 1;
+         ps[k]->area = (VkRect2D){.extent = {64, 64}};
+         ps[k]->layer_count = 1;
+         ps[k]->color_count = 3;
+         ps[k]->layout_proof = true;
+      }
+
+      init_packable_cdm_cmd(&f.dev, &pool, &cdm_cb[i], &cdm_cs[i], cdm_buf[i],
+                            sizeof(cdm_buf[i]));
+      cdm_cs[i].uses_global_atomics = true;
+   }
+
+   struct vk_drm_syncobj sig_syncobj = {
+      .base = {.type = &fake_syncobj_type},
+      .syncobj = 401,
+   };
+   struct vk_sync_signal sig = {
+      .sync = &sig_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct vk_command_buffer *cmds[4] = {
+      &vdm_cb[0].vk, &vdm_cb[1].vk, &cdm_cb[0].vk, &cdm_cb[1].vk,
+   };
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 4,
+      .command_buffers = cmds,
+      .signal_count = 1,
+      .signals = &sig,
+   };
+
+   mock_syncobj_query_alt_handle = other.drm.syncobj;
+   mock_syncobj_query_alt_point = 10;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   mock_syncobj_query_alt_handle = 0;
+   mock_syncobj_query_alt_point = 0;
+   CHECK(recorded_count == 1);
+
+   /* Walk recorded commands: 1 merged render + 2 unpacked compute (proves
+    * render-pack succeeded AND packed compute retried unpacked). */
+   unsigned nr_render = 0, nr_compute = 0;
+   size_t off = 0;
+   while (off + sizeof(struct drm_asahi_cmd_header) <= recorded[0].cmdbuf_size) {
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, recorded[0].cmdbuf + off, sizeof(hdr));
+      off += sizeof(hdr) + hdr.size;
+      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER)
+         nr_render++;
+      else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE)
+         nr_compute++;
+   }
+   CHECK(nr_render == 1 && nr_compute == 2);
+
+   /* Fallback ioctl MUST NOT carry a wait on the externally blocked queue! */
+   for (unsigned i = 0; i < recorded[0].in_sync_count; ++i)
+      CHECK(recorded[0].syncs[i].handle != other.drm.syncobj);
+
+   /* Surviving rpack_bo MUST remain pinned in cmd_pending until completion,
+    * while abandoned compute packet BOs already dropped to refcnt == 0. */
+   CHECK(!list_is_empty(&f.queue->cmd_pending));
+   unsigned pinned_bos = 0, freed_bos = 0;
+   for (unsigned b = 0; b < num_fake_bos; ++b) {
+      if (fake_bos[b].bo.refcnt > 0)
+         pinned_bos++;
+      else
+         freed_bos++;
+   }
+   CHECK(pinned_bos == 1 && freed_bos >= 1);
+
+   /* Reaping completion releases the surviving render BO cleanly. */
+   mock_syncobj_query_point = f.queue->drm.timeline_value;
+   hk_cmd_pending_reap(&f.dev);
+   CHECK(list_is_empty(&f.queue->cmd_pending));
+   CHECK(list_is_empty(&f.dev.cmd_pending_failed));
+   for (unsigned b = 0; b < num_fake_bos; ++b)
+      CHECK(fake_bos[b].bo.refcnt == 0);
+
+   for (unsigned i = 0; i < 2; ++i) {
+      util_dynarray_fini(&vdm_cs[i].scissor);
+      util_dynarray_fini(&vdm_cs[i].depth_bias);
+      util_dynarray_fini(&vdm_cs[i].dbias_scissor_sites);
+      util_dynarray_fini(&vdm_cb[i].sync_pass_records);
+      vk_object_base_finish(&vdm_cb[i].vk.base);
+      vk_object_base_finish(&cdm_cb[i].vk.base);
+   }
+   list_del(&other.vk.link);
+   vk_object_base_finish(&other.vk.base);
+   f.dev.vm_status_mirror.word = NULL;
+   u_rwlock_destroy(&f.dev.pack_atomics_lock);
+   fixture_finish(&f);
+   printf("R4-04 mixed render/compute rpack_bo retry: PASS\n");
+}
+
+/* R4-04 Round 5 (Item 2): Both G18 render pack failure branches (staged and
+ * non-staged priors) restore queue->drm.timeline_value and return
+ * VK_ERROR_DEVICE_LOST without waiting on an unsubmitted timeline point even
+ * when AGX_DBG_SYNC is enabled. */
+static void
+test_g18_render_pack_failure_no_sync_wait(bool staged)
+{
+   struct test_fixture f;
+   struct agx_aurora_v2_state aurora = {0};
+   uint64_t features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                       DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                       DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+                       DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
+   if (staged)
+      features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   fixture_init_opts(&f, AGX_CHIP_G18G, features, false,
+                     staged ? &aurora : NULL);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cb;
+   struct hk_cs cs;
+   init_vdm_cmd(&f.dev, &pool, &cb, &cs, false);
+   cs.cr.width = 64;
+   cs.cr.height = 64;
+   cs.cr.layers = 1;
+   cs.g18_render_resources.vertex_scratch_bytes = 256;
+   cs.tib.nr_samples = 1;
+   cs.tib.sample_size_B = 8;
+   cs.tib.tile_size = 32 * 32;
+   if (staged) {
+      /* Establish a compute prior only on the fragment half so hk_sync sets
+       * ta_split=true and selects the 560-byte staged G18 pack path. */
+      f.queue->sync.ever[HK_SYNC_CDM] |= HK_SYNC_COMPUTE;
+      f.queue->sync.tail[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = 3;
+      cs.sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+      cs.sync.dep_ta[HK_SYNC_CDM].prior = 0;
+   }
+
+   struct vk_command_buffer *cmds[1] = {&cb.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cmds,
+   };
+
+   /* Control submit with valid samples=1 proves the exact staged (560B) vs
+    * non-staged (528B) G18 render pack path is selected. */
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == 1);
+   const struct drm_asahi_cmd_header *rh = NULL;
+   for (size_t at = 0; at + sizeof(*rh) <= recorded[0].cmdbuf_size;) {
+      const struct drm_asahi_cmd_header *h = (const void *)(recorded[0].cmdbuf + at);
+      if (h->cmd_type == DRM_ASAHI_CMD_RENDER) {
+         CHECK(!rh);
+         rh = h;
+      }
+      at += sizeof(*h) + h->size;
+   }
+   CHECK(rh != NULL);
+   CHECK(rh->size == (staged ? 560u : 528u));
+
+   /* Fault injection with AGX_DBG_SYNC enabled: invalid samples=3 fails G18
+    * render packing before ioctl. Must return VK_ERROR_DEVICE_LOST, restore
+    * timeline_value, never invoke drmSyncobjTimelineWait, and leave cmd_pending
+    * clean. */
+   f.dev.dev.debug = AGX_DBG_SYNC;
+   cs.tib.nr_samples = 3;
+   const uint64_t saved_tl = f.queue->drm.timeline_value;
+   timeline_wait_calls = 0;
+   VkResult res = f.queue->vk.driver_submit(&f.queue->vk, &submit);
+   CHECK(res == VK_ERROR_DEVICE_LOST);
+   CHECK(vk_device_is_lost_no_report(&f.dev.vk));
+   CHECK(timeline_wait_calls == 0);
+   CHECK(recorded_count == 1);
+   CHECK(f.queue->drm.timeline_value == saved_tl);
+   CHECK(list_is_empty(&f.queue->cmd_pending));
+   CHECK(list_is_empty(&f.dev.cmd_pending_failed));
+
+   vk_object_base_finish(&cb.vk.base);
+   fixture_finish(&f);
+   printf("R4-04 G18 %s render pack failure (AGX_DBG_SYNC): PASS\n",
+          staged ? "staged" : "priors");
+}
+
+static unsigned
+count_recorded_cmds(const struct recorded_submit *rec, uint32_t cmd_type)
+{
+   unsigned count = 0;
+   size_t off = 0;
+   while (off + sizeof(struct drm_asahi_cmd_header) <= rec->cmdbuf_size) {
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, rec->cmdbuf + off, sizeof(hdr));
+      off += sizeof(hdr) + hdr.size;
+      if (hdr.cmd_type == cmd_type)
+         count++;
+   }
+   return count;
+}
+
+static bool
+recorded_has_wait_handle(const struct recorded_submit *rec, uint32_t handle)
+{
+   for (unsigned i = 0; i < rec->in_sync_count; ++i) {
+      if (rec->syncs[i].handle == handle)
+         return true;
+   }
+   return false;
+}
+
+/* R4-04 Round 6 (#1a): Non-final split submission segment (signal_count == 0
+ * because a trailing CB carries an unordered leading timestamp) MUST STILL
+ * retry unpacked when multi_queue_atomic_guard encounters an externally
+ * blocked sibling VkQueue, instead of inserting a wait on that queue. */
+static void
+test_packed_atomic_retry_split_segment_no_signals(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                   DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
+   u_rwlock_init(&f.dev.pack_atomics_lock);
+   f.dev.pack_atomics_lock_init = true;
+   int32_t vm_status_word = 0;
+   f.dev.vm_status_mirror.word = &vm_status_word;
+
+   struct hk_queue other;
+   memset(&other, 0, sizeof(other));
+   vk_object_base_init(&f.dev.vk, &other.vk.base, VK_OBJECT_TYPE_QUEUE);
+   other.drm.id = 88;
+   other.drm.syncobj = 777;
+   other.drm.timeline_value = 10;
+   other.drm.submitted_timeline_value = 11;
+   other.drm.signalled_value = 10;
+   other.drm.submitted_ext_wait_point = 11;
+   list_addtail(&other.vk.link, &f.dev.vk.queues);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cb[3];
+   struct hk_cs cs[3];
+   uint8_t cdm_buf[3][4096];
+   for (unsigned i = 0; i < 3; ++i)
+      init_packable_cdm_cmd(&f.dev, &pool, &cb[i], &cs[i], cdm_buf[i],
+                            sizeof(cdm_buf[i]));
+   cs[0].uses_global_atomics = true;
+   cs[1].uses_global_atomics = true;
+   /* Trailing CB forces hk_queue_submit() to split into segment 0 = {cb[0],
+    * cb[1]} with seg.signal_count == 0 and segment 1 = {cb[2]} with the
+    * submission's signal. */
+   cb[2].sync.has_unordered_start_ts = true;
+   cs[2].unordered_start_ts = true;
+   cs[2].timestamp.start.handle = 1;
+
+   struct vk_drm_syncobj sig_syncobj = {
+      .base = {.type = &fake_syncobj_type},
+      .syncobj = 402,
+   };
+   struct vk_sync_signal sig = {
+      .sync = &sig_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct vk_command_buffer *cmds[3] = {&cb[0].vk, &cb[1].vk, &cb[2].vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 3,
+      .command_buffers = cmds,
+      .signal_count = 1,
+      .signals = &sig,
+   };
+
+   mock_syncobj_query_alt_handle = other.drm.syncobj;
+   mock_syncobj_query_alt_point = 10;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   mock_syncobj_query_alt_handle = 0;
+   mock_syncobj_query_alt_point = 0;
+
+   /* Both split segments submitted; segment 0 retried unpacked (2 compute
+    * commands) with ZERO wait on the externally blocked sibling queue. */
+   CHECK(recorded_count == 2);
+   CHECK(count_recorded_cmds(&recorded[0], DRM_ASAHI_CMD_COMPUTE) == 2);
+   CHECK(!recorded_has_wait_handle(&recorded[0], other.drm.syncobj));
+   CHECK(!recorded_has_wait_handle(&recorded[1], other.drm.syncobj));
+   CHECK(f.queue->drm.packed_atomic_point == 0);
+   CHECK(list_is_empty(&f.queue->cmd_pending));
+   CHECK(list_is_empty(&f.dev.cmd_pending_failed));
+
+   for (unsigned i = 0; i < 3; ++i)
+      vk_object_base_finish(&cb[i].vk.base);
+   list_del(&other.vk.link);
+   vk_object_base_finish(&other.vk.base);
+   f.dev.vm_status_mirror.word = NULL;
+   u_rwlock_destroy(&f.dev.pack_atomics_lock);
+   fixture_finish(&f);
+   printf("R4-04 split-segment (signal_count==0) packed-atomic retry: PASS\n");
+}
+
+/* R4-04 Round 6 (#1b): When a submission requires replacing an existing kernel
+ * queue for new render ray-query scratch stages (`replaced == true`), atomic
+ * packing MUST be disallowed upfront so the atomic guard never has to choose
+ * between an impossible rollback and waiting on an externally blocked queue. */
+static void
+test_packed_atomic_disabled_on_render_rq_queue_replace(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                   DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
+   f.dev.gen1_native_rq = true;
+   u_rwlock_init(&f.dev.pack_atomics_lock);
+   f.dev.pack_atomics_lock_init = true;
+   int32_t vm_status_word = 0;
+   f.dev.vm_status_mirror.word = &vm_status_word;
+
+   struct hk_queue other;
+   memset(&other, 0, sizeof(other));
+   vk_object_base_init(&f.dev.vk, &other.vk.base, VK_OBJECT_TYPE_QUEUE);
+   other.drm.id = 88;
+   other.drm.syncobj = 777;
+   other.drm.timeline_value = 10;
+   other.drm.submitted_timeline_value = 11;
+   other.drm.signalled_value = 10;
+   other.drm.submitted_ext_wait_point = 11;
+   list_addtail(&other.vk.link, &f.dev.vk.queues);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer vdm_cb, cdm_cb[2];
+   struct hk_cs vdm_cs, cdm_cs[2];
+   uint8_t cdm_buf[2][4096];
+   init_vdm_cmd(&f.dev, &pool, &vdm_cb, &vdm_cs, true);
+   for (unsigned i = 0; i < 2; ++i) {
+      init_packable_cdm_cmd(&f.dev, &pool, &cdm_cb[i], &cdm_cs[i], cdm_buf[i],
+                            sizeof(cdm_buf[i]));
+      cdm_cs[i].uses_global_atomics = true;
+   }
+
+   struct vk_command_buffer *cmds[3] = {
+      &vdm_cb.vk, &cdm_cb[0].vk, &cdm_cb[1].vk,
+   };
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 3,
+      .command_buffers = cmds,
+   };
+
+   mock_syncobj_query_alt_handle = other.drm.syncobj;
+   mock_syncobj_query_alt_point = 10;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   mock_syncobj_query_alt_handle = 0;
+   mock_syncobj_query_alt_point = 0;
+
+   /* Kernel queue WAS replaced for fragment RQ; atomic packing stayed off,
+    * emitting 1 render + 2 unpacked compute commands with ZERO wait on other. */
+   CHECK(queue_create_calls == 1);
+   CHECK(queue_destroy_calls == 1);
+   CHECK(recorded_count == 1);
+   CHECK(count_recorded_cmds(&recorded[0], DRM_ASAHI_CMD_RENDER) == 1);
+   CHECK(count_recorded_cmds(&recorded[0], DRM_ASAHI_CMD_COMPUTE) == 2);
+   CHECK(!recorded_has_wait_handle(&recorded[0], other.drm.syncobj));
+   CHECK(f.queue->drm.packed_atomic_point == 0);
+
+   vk_object_base_finish(&vdm_cb.vk.base);
+   vk_object_base_finish(&cdm_cb[0].vk.base);
+   vk_object_base_finish(&cdm_cb[1].vk.base);
+   list_del(&other.vk.link);
+   vk_object_base_finish(&other.vk.base);
+   f.dev.vm_status_mirror.word = NULL;
+   u_rwlock_destroy(&f.dev.pack_atomics_lock);
+   fixture_finish(&f);
+   printf("R4-04 render-RQ queue replacement disables packed atomics: PASS\n");
+}
+
+/* R4-04 Round 6 (#2): Unresolved external waits on Queue B MUST remain
+ * tracked through their retirement point across both:
+ *   (a) an empty-submit external wait inherited by an internal-only GPU submit,
+ *   (b) an earlier explicit external-wait GPU submit followed by an
+ *       internal-only GPU submit while the earlier external wait is still
+ *       unresolved (and stop triggering retry once the external wait retires). */
+static void
+test_packed_atomic_retry_inherited_and_sticky_ext_wait(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+                   DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                   DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
+   f.pdev.queue_limits.max_queues = 64;
+   u_rwlock_init(&f.dev.pack_atomics_lock);
+   f.dev.pack_atomics_lock_init = true;
+   int32_t vm_status_word = 0;
+   f.dev.vm_status_mirror.word = &vm_status_word;
+
+   /* Create a real second VkQueue `qB` so its GPU submits execute the actual
+    * queue_submit_recordings_inner() ext-wait publication logic. */
+   const float prios[2] = {0.5f, 0.5f};
+   VkDeviceQueueCreateInfo qi = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0,
+      .queueCount = 2,
+      .pQueuePriorities = prios,
+   };
+   CHECK(hk_queue_init(&f.dev, &qi, 1) == VK_SUCCESS);
+   struct hk_queue *qB = container_of(
+      list_last_entry(&f.dev.vk.queues, struct vk_queue, link),
+      struct hk_queue, vk);
+   CHECK(qB != f.queue);
+   CHECK(!vk_queue_is_emulated(&qB->vk));
+   qB->drm.id = 88;
+   qB->drm.timeline_value = 10;
+   qB->drm.submitted_timeline_value = 10;
+   qB->drm.signalled_value = 10;
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cbA[2], cbB;
+   struct hk_cs csA[2], csB;
+   uint8_t cdm_bufA[2][4096], cdm_bufB[4096];
+   for (unsigned i = 0; i < 2; ++i) {
+      init_packable_cdm_cmd(&f.dev, &pool, &cbA[i], &csA[i], cdm_bufA[i],
+                            sizeof(cdm_bufA[i]));
+      csA[i].uses_global_atomics = true;
+   }
+   init_packable_cdm_cmd(&f.dev, &pool, &cbB, &csB, cdm_bufB, sizeof(cdm_bufB));
+
+   struct vk_command_buffer *cmdsA[2] = {&cbA[0].vk, &cbA[1].vk};
+   struct vk_queue_submit subA = {
+      .command_buffer_count = 2,
+      .command_buffers = cmdsA,
+   };
+   struct vk_command_buffer *cmdsB[1] = {&cbB.vk};
+   struct vk_queue_submit subB_internal = {
+      .command_buffer_count = 1,
+      .command_buffers = cmdsB,
+   };
+
+   /* Subcase (a): qB inherits an unresolved external wait from an earlier
+    * empty submission (`empty_wait_point = 1, empty_wait_external_point = 1`)
+    * into an internal-only GPU submit (wait_count == 0). */
+   qB->drm.empty_wait_value = 1;
+   qB->drm.empty_wait_point = 1;
+   qB->drm.empty_wait_external_point = 1;
+   mock_syncobj_query_alt_handle = qB->drm.empty_wait_syncobj;
+   mock_syncobj_query_alt_point = 0;
+   mock_syncobj_query_alt2_handle = qB->drm.syncobj;
+   mock_syncobj_query_alt2_point = 10;
+   CHECK(qB->vk.driver_submit(&qB->vk, &subB_internal) == VK_SUCCESS);
+   const uint64_t p_empty_inherit = qB->drm.timeline_value;
+   CHECK(p_empty_inherit == 11);
+   CHECK(qB->drm.submitted_timeline_value == p_empty_inherit);
+   CHECK(qB->drm.submitted_ext_wait_point == p_empty_inherit);
+
+   /* Simulate the race where qA's packing check saw qB idle (`timeline_value`
+    * == `signalled_value` == 10) before qB published `submitted_timeline_value`
+    * = 11: qA MUST detect qB's inherited external wait and retry unpacked with
+    * ZERO wait on qB->drm.syncobj. */
+   qB->drm.timeline_value = 10;
+   const unsigned rec_a1 = recorded_count;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &subA) == VK_SUCCESS);
+   CHECK(recorded_count == rec_a1 + 1);
+   CHECK(count_recorded_cmds(&recorded[rec_a1], DRM_ASAHI_CMD_COMPUTE) == 2);
+   CHECK(!recorded_has_wait_handle(&recorded[rec_a1], qB->drm.syncobj));
+   qB->drm.timeline_value = p_empty_inherit;
+
+   /* Mark subcase (a) complete before starting subcase (b). */
+   qB->drm.empty_wait_point = 0;
+   qB->drm.empty_wait_external_point = 0;
+   qB->drm.signalled_value = p_empty_inherit;
+   mock_syncobj_query_alt_handle = 0;
+   mock_syncobj_query_alt2_point = p_empty_inherit;
+
+   /* Subcase (b): qB runs GPU submit #1 carrying an explicit external wait
+    * (point P1 = 12), followed by internal-only GPU submit #2 (point P2 = 13)
+    * while P1 is still incomplete (`done == 11`). `submitted_ext_wait_point`
+    * MUST stay at P1 (not cleared to 0 by submit #2). */
+   struct vk_drm_syncobj ext_wait_sync = {
+      .base = {.type = &fake_syncobj_type, .flags = VK_SYNC_IS_SHARED},
+      .syncobj = 780,
+   };
+   struct vk_sync_wait ext_wait = {
+      .sync = &ext_wait_sync.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct vk_queue_submit subB_ext = {
+      .command_buffer_count = 1,
+      .command_buffers = cmdsB,
+      .wait_count = 1,
+      .waits = &ext_wait,
+   };
+   CHECK(qB->vk.driver_submit(&qB->vk, &subB_ext) == VK_SUCCESS);
+   const uint64_t p1 = qB->drm.timeline_value;
+   CHECK(p1 == 12);
+   CHECK(qB->drm.submitted_ext_wait_point == p1);
+
+   CHECK(qB->vk.driver_submit(&qB->vk, &subB_internal) == VK_SUCCESS);
+   const uint64_t p2 = qB->drm.timeline_value;
+   CHECK(p2 == 13);
+   CHECK(qB->drm.submitted_timeline_value == p2);
+   CHECK(qB->drm.submitted_ext_wait_point == p1);
+
+   /* While P1 is unresolved (`done == 11 < p1`), qA MUST still retry unpacked
+    * with ZERO wait on qB. */
+   qB->drm.timeline_value = 11;
+   const unsigned rec_a2 = recorded_count;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &subA) == VK_SUCCESS);
+   CHECK(recorded_count == rec_a2 + 1);
+   CHECK(count_recorded_cmds(&recorded[rec_a2], DRM_ASAHI_CMD_COMPUTE) == 2);
+   CHECK(!recorded_has_wait_handle(&recorded[rec_a2], qB->drm.syncobj));
+
+   /* Once P1 has retired (`done == p1 == 12 < p2`), only pure-internal submit
+    * P2 remains in flight on qB: qA MUST NOT retry unpacked and instead waits
+    * cleanly on qB->drm.syncobj @ P2 while submitting the packed command. */
+   qB->drm.signalled_value = p1;
+   qB->drm.timeline_value = p1;
+   mock_syncobj_query_alt2_point = p1;
+   const unsigned rec_a3 = recorded_count;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &subA) == VK_SUCCESS);
+   CHECK(recorded_count == rec_a3 + 1);
+   CHECK(count_recorded_cmds(&recorded[rec_a3], DRM_ASAHI_CMD_COMPUTE) == 1);
+   CHECK(recorded_has_wait_handle(&recorded[rec_a3], qB->drm.syncobj));
+   CHECK(f.queue->drm.packed_atomic_point == f.queue->drm.timeline_value);
+
+   qB->drm.timeline_value = p2;
+   mock_syncobj_query_alt_handle = 0;
+   mock_syncobj_query_alt2_handle = 0;
+   mock_syncobj_query_point = f.queue->drm.timeline_value;
+   hk_cmd_pending_reap(&f.dev);
+
+   vk_object_base_finish(&cbA[0].vk.base);
+   vk_object_base_finish(&cbA[1].vk.base);
+   vk_object_base_finish(&cbB.vk.base);
+   hk_queue_finish(&f.dev, qB);
+   f.dev.vm_status_mirror.word = NULL;
+   u_rwlock_destroy(&f.dev.pack_atomics_lock);
+   fixture_finish(&f);
+   printf("R4-04 inherited & sticky external wait tracking: PASS\n");
+}
+
+struct r6_3_transition_ctx {
+   uint32_t handle;
+   unsigned calls;
+   uint64_t busy_point;
+   uint64_t idle_point;
+};
+
+static bool
+r6_3_busy_to_idle_query_hook(uint32_t handle, uint64_t *point_out, void *ctx)
+{
+   struct r6_3_transition_ctx *c = ctx;
+   if (handle != c->handle)
+      return false;
+   c->calls++;
+   /* First query (cache-key eligibility check) observes `other` busy; any
+    * subsequent query observes `other` idle. */
+   *point_out = c->calls == 1 ? c->busy_point : c->idle_point;
+   return true;
+}
+
+/* R4-04 Round 6 (#3): Busy-to-idle transition between the cache-key atomic
+ * eligibility check and hk_pack_runs(). Verifies hk_pack_runs() obeys the
+ * cache-key's `atomics = false` upper bound, never caches `has_atomics = true`
+ * under an `atomics = false` key, and a subsequent submit with an external
+ * wait reusing that cached entry never sets `packed_atomic_point`. */
+static void
+test_pack_cache_atomics_key_matches_runs(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+                   DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                   DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
+   u_rwlock_init(&f.dev.pack_atomics_lock);
+   f.dev.pack_atomics_lock_init = true;
+   int32_t vm_status_word = 0;
+   f.dev.vm_status_mirror.word = &vm_status_word;
+
+   struct hk_queue other;
+   memset(&other, 0, sizeof(other));
+   vk_object_base_init(&f.dev.vk, &other.vk.base, VK_OBJECT_TYPE_QUEUE);
+   other.drm.id = 88;
+   other.drm.syncobj = 777;
+   other.drm.timeline_value = 11;
+   other.drm.submitted_timeline_value = 11;
+   other.drm.signalled_value = 10;
+   list_addtail(&other.vk.link, &f.dev.vk.queues);
+
+   /* 2 non-atomic packable CBs + 2 atomic packable CBs (with pack_gen != 0 so
+    * packing populates queue->pack_cache). With atomics=false, the 2 non-atomic
+    * CBs pack into 1 command while the 2 atomic CBs stay separate (3 commands
+    * total, cached under atomics=false with has_atomics=false). */
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cb[4];
+   struct hk_cs cs[4];
+   uint8_t cdm_buf[4][4096];
+   for (unsigned i = 0; i < 4; ++i) {
+      init_packable_cdm_cmd(&f.dev, &pool, &cb[i], &cs[i], cdm_buf[i],
+                            sizeof(cdm_buf[i]));
+      cb[i].pack_gen = i + 1;
+   }
+   cs[2].uses_global_atomics = true;
+   cs[3].uses_global_atomics = true;
+
+   struct vk_command_buffer *cmds[4] = {
+      &cb[0].vk, &cb[1].vk, &cb[2].vk, &cb[3].vk,
+   };
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 4,
+      .command_buffers = cmds,
+   };
+
+   struct r6_3_transition_ctx tctx = {
+      .handle = other.drm.syncobj,
+      .calls = 0,
+      .busy_point = 10,
+      .idle_point = 11,
+   };
+   mock_syncobj_query_hook = r6_3_busy_to_idle_query_hook;
+   mock_syncobj_query_hook_ctx = &tctx;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   mock_syncobj_query_hook = NULL;
+   mock_syncobj_query_hook_ctx = NULL;
+
+   /* Cache-key check observed busy (atomics=false) and hk_pack_runs() did NOT
+    * override it to true despite the busy-to-idle transition. */
+   CHECK(tctx.calls == 1);
+   CHECK(recorded_count == 1);
+   CHECK(count_recorded_cmds(&recorded[0], DRM_ASAHI_CMD_COMPUTE) == 3);
+   CHECK(f.queue->drm.packed_atomic_point == 0);
+   CHECK(p_atomic_read(&f.dev.packed_atomics_live) == 0);
+   const unsigned bos_after_store = num_fake_bos;
+   CHECK(bos_after_store > 0);
+
+   /* Reap submit #1 and now submit the EXACT same 4 CBs with an unresolved
+    * external wait (forcing atomics=false and hitting the cached entry!). Must
+    * reuse the cached entry (no new BO allocation) with 3 commands and NEVER
+    * publish packed_atomic_point or packed_atomics_live. */
+   mock_syncobj_query_point = f.queue->drm.timeline_value;
+   hk_cmd_pending_reap(&f.dev);
+   other.drm.signalled_value = 11;
+
+   struct vk_drm_syncobj ext_wait_sync = {
+      .base = {.type = &fake_syncobj_type, .flags = VK_SYNC_IS_SHARED},
+      .syncobj = 781,
+   };
+   struct vk_sync_wait ext_wait = {
+      .sync = &ext_wait_sync.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct vk_queue_submit submit_ext = submit;
+   submit_ext.wait_count = 1;
+   submit_ext.waits = &ext_wait;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit_ext) == VK_SUCCESS);
+   CHECK(recorded_count == 2);
+   CHECK(num_fake_bos == bos_after_store);
+   CHECK(count_recorded_cmds(&recorded[1], DRM_ASAHI_CMD_COMPUTE) == 3);
+   CHECK(f.queue->drm.packed_atomic_point == 0);
+   CHECK(p_atomic_read(&f.dev.packed_atomics_live) == 0);
+
+   /* Control: retire submit_ext's external wait so f.queue and `other` are
+    * both idle -> atomics=true -> all 4 CBs pack into 1 command and publish
+    * packed_atomic_point. */
+   mock_syncobj_query_point = f.queue->drm.timeline_value;
+   f.queue->drm.signalled_value = f.queue->drm.timeline_value;
+   hk_cmd_pending_reap(&f.dev);
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == 3);
+   CHECK(count_recorded_cmds(&recorded[2], DRM_ASAHI_CMD_COMPUTE) == 1);
+   CHECK(f.queue->drm.packed_atomic_point == f.queue->drm.timeline_value);
+
+   mock_syncobj_query_point = f.queue->drm.timeline_value;
+   hk_cmd_pending_reap(&f.dev);
+   for (unsigned i = 0; i < 4; ++i)
+      vk_object_base_finish(&cb[i].vk.base);
+   list_del(&other.vk.link);
+   vk_object_base_finish(&other.vk.base);
+   f.dev.vm_status_mirror.word = NULL;
+   u_rwlock_destroy(&f.dev.pack_atomics_lock);
+   fixture_finish(&f);
+   printf("R4-04 pack-cache atomics key matches runs: PASS\n");
+}
+
 int
 main(void)
 {
@@ -2110,6 +3081,14 @@ main(void)
    test_preflight_scratch_oom_preserves_retryable_state(false);
    test_preflight_scratch_oom_preserves_retryable_state(true);
    test_submit_refusal_restores_sync_state();
+   test_packed_atomic_retry_recycles_pending_and_bos();
+   test_packed_atomic_retry_mixed_render_compute_rpack_bo();
+   test_packed_atomic_retry_split_segment_no_signals();
+   test_packed_atomic_disabled_on_render_rq_queue_replace();
+   test_packed_atomic_retry_inherited_and_sticky_ext_wait();
+   test_pack_cache_atomics_key_matches_runs();
+   test_g18_render_pack_failure_no_sync_wait(false);
+   test_g18_render_pack_failure_no_sync_wait(true);
    test_no_launch_commands_describe_g18_resources();
    test_sparse_sstt_flush_non_serializing();
    run_h1_cross_submission_case(false);

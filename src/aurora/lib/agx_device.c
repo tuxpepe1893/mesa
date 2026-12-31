@@ -2072,7 +2072,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
          dev->extra_heap_initialized ? dev->extra_heap.free_size : 0;
    }
 
-   glsl_type_singleton_init_or_ref();
+   if (!glsl_type_singleton_init_or_ref_checked())
+      goto fail;
    initialized |= AGX_INIT_GLSL;
 
    if (agx_chip_uses_legacy_precompiled_programs(dev->chip)) {

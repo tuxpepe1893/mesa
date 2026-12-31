@@ -367,6 +367,15 @@ struct vk_sync {
     * timeline chain may still be unsignaled.
     */
    uint32_t has_gpu_signal;
+
+   /** Set when a driver defers materializing a signal fence for this sync to
+    * an asynchronous host worker instead of installing the kernel fence before
+    * driver_submit() returns.  Prevents vk_queue_submit_waits_private_deferrable()
+    * from parking consumers inline without a submit thread (since the host
+    * worker signals the kernel primitive directly without invoking
+    * vk_device_flush_deferred()).
+    */
+   uint32_t has_host_deferred_signal;
 };
 
 /* Sharing flags can change while the sync is in use by another thread. */
@@ -402,6 +411,12 @@ struct vk_sync_signal {
    struct vk_sync *sync;
    VkPipelineStageFlags2 stage_mask;
    uint64_t signal_value;
+   /** Set by driver_submit() when the kernel fence for this signal is deferred
+    * to an asynchronous host worker rather than materialized before
+    * driver_submit() returns.  Such signals must not be recorded as
+    * known-pending in vk_sync until the worker installs the kernel fence.
+    */
+   bool host_deferred;
 };
 
 VkResult MUST_CHECK vk_sync_init(struct vk_device *device,

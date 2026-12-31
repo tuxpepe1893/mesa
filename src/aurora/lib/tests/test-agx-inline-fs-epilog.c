@@ -7,6 +7,7 @@
 #include "agx_compile.h"
 #include "agx_linker.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "util/half_float.h"
 
 #include <math.h>
@@ -20,6 +21,40 @@
 #define COLOUR0     AGX_ABI_FOUT_COLOUR(0)
 #define COLOUR_UNIF 32
 #define TEST_EXPORT 64
+
+/* Fail just the block pointer array of the selected inliner pool. */
+static unsigned fail_pool, pool_calls, fail_count;
+static bool injected;
+
+bool __real_nir_cf_block_pool_init(nir_cf_block_pool *, nir_function_impl *,
+                                   unsigned, unsigned);
+bool __wrap_nir_cf_block_pool_init(nir_cf_block_pool *, nir_function_impl *,
+                                   unsigned, unsigned);
+void *__real_ralloc_array_size(const void *, size_t, unsigned);
+void *__wrap_ralloc_array_size(const void *, size_t, unsigned);
+
+bool
+__wrap_nir_cf_block_pool_init(nir_cf_block_pool *pool, nir_function_impl *impl,
+                              unsigned count, unsigned pred_cap)
+{
+   if (++pool_calls == fail_pool)
+      fail_count = count;
+   bool ok = __real_nir_cf_block_pool_init(pool, impl, count, pred_cap);
+   fail_count = 0;
+   return ok;
+}
+
+void *
+__wrap_ralloc_array_size(const void *ctx, size_t size, unsigned count)
+{
+   if (fail_count && !ctx && size == sizeof(nir_block *) &&
+       count == fail_count && count == (fail_pool == 1 ? 2 : 1)) {
+      injected = true;
+      fail_count = 0;
+      return NULL;
+   }
+   return __real_ralloc_array_size(ctx, size, count);
+}
 
 static nir_builder
 fs_builder(const char *name)
@@ -136,7 +171,9 @@ inline_and_check(const char *name, unsigned main_comps, enum main_shape shape,
 {
    nir_shader *main_fs = build_main(main_comps, shape);
    nir_shader *epilog = build_epilog(base, comps, bits);
-   bool ok = agx_nir_inline_fs_epilog(main_fs, epilog) == expect_inlined;
+   bool oom = true;
+   bool ok = agx_nir_inline_fs_epilog(main_fs, epilog, &oom) == expect_inlined &&
+             !oom;
 
    if (ok && expect_inlined) {
       nir_validate_shader(main_fs, name);
@@ -156,6 +193,49 @@ inline_and_check(const char *name, unsigned main_comps, enum main_shape shape,
 
    ralloc_free(main_fs);
    ralloc_free(epilog);
+   return ok;
+}
+
+static bool
+test_inline_oom(unsigned pool)
+{
+   nir_shader *main_fs = build_main(4, MAIN_PLAIN);
+   nir_shader *epilog = build_epilog(COLOUR0, 4, 32);
+   nir_shader *candidate = nir_shader_clone(NULL, main_fs);
+   pool_calls = 0;
+   fail_pool = pool;
+   injected = false;
+   bool oom = false;
+   bool ok = candidate && !agx_nir_inline_fs_epilog(candidate, epilog, &oom) &&
+             oom && injected && pool_calls == pool;
+   fail_pool = 0;
+   ralloc_free(candidate);
+
+   /* Gallium discards its private candidate on failure. The split pair
+    * must still work, including for the next attempt at a combined shader.
+    */
+   nir_validate_shader(main_fs, "split main after inline OOM");
+   nir_validate_shader(epilog, "split epilog after inline OOM");
+   ok &= find_export(main_fs, COLOUR0) && find_export(epilog, TEST_EXPORT) &&
+         count_intrinsics(epilog, nir_intrinsic_load_exported_agx) == 1;
+
+   candidate = nir_shader_clone(NULL, main_fs);
+   if (candidate && agx_nir_inline_fs_epilog(candidate, epilog, &oom) && !oom) {
+      nir_validate_shader(candidate, "inline retry");
+      nir_intrinsic_instr *x = find_export(candidate, TEST_EXPORT);
+      ok &= x && x->src[0].ssa->num_components == 4 &&
+            !count_intrinsics(candidate, nir_intrinsic_load_exported_agx);
+      for (unsigned c = 0; ok && c < 4; c++)
+         ok = reads_main_colour(x, c, false);
+   } else {
+      ok = false;
+   }
+
+   if (!ok)
+      fprintf(stderr, "epilog inline OOM at pool %u failed\n", pool);
+   ralloc_free(candidate);
+   ralloc_free(epilog);
+   ralloc_free(main_fs);
    return ok;
 }
 
@@ -458,6 +538,8 @@ main(void)
    /* The colours the main exported reach the epilog's reads unchanged. */
    ok &= inline_and_check("colour hand-over", 4, MAIN_PLAIN, COLOUR0, 4, 32,
                           true);
+   ok &= test_inline_oom(1);
+   ok &= test_inline_oom(2);
 
    /* A colour component the main never wrote is undefined, as in the API. */
    ok &= inline_and_check("unwritten colour component", 3, MAIN_PLAIN, COLOUR0,

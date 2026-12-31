@@ -27,6 +27,23 @@
 #include "nir_defines.h"
 #include "util/bitset.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* These operations return NULL on allocation failure, without adding a
+ * source or publishing a partial instruction. Callers can abandon the pass.
+ */
+struct nir_phi_src *MUST_CHECK
+nir_phi_instr_add_src_checked(nir_phi_instr *instr, nir_block *pred, nir_def *src);
+
+nir_def *MUST_CHECK
+nir_if_phi_checked(nir_builder *build, nir_def *then_def, nir_def *else_def);
+
+#ifdef __cplusplus
+}
+#endif
+
 /** A helper for placing phi nodes in a NIR shader
  *
  * Basic usage goes something like this:

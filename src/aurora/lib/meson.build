@@ -528,6 +528,9 @@ if with_tests
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      link_args : [cc.get_supported_link_arguments('-fno-lto'),
+                   '-Wl,--wrap=nir_cf_block_pool_init',
+                   '-Wl,--wrap=ralloc_array_size'],
     ),
     suite : ['asahi'],
   )

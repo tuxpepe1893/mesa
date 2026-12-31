@@ -1185,7 +1185,8 @@ vk_drm_copy_sync_file_payloads(struct vk_device *device,
                                uint32_t wait_count,
                                const struct vk_sync_wait *waits,
                                uint32_t signal_count,
-                               const struct vk_sync_signal *signals)
+                               const struct vk_sync_signal *signals,
+                               uint32_t *completed)
 {
    VkResult result = VK_SUCCESS;
    int merged = -1;
@@ -1232,6 +1233,7 @@ vk_drm_copy_sync_file_payloads(struct vk_device *device,
       result = vk_drm_syncobj_import_sync_file(device, signals[i].sync, merged);
       if (result != VK_SUCCESS)
          goto fail;
+      *completed = i + 1;
    }
 
 fail:
@@ -1246,7 +1248,8 @@ vk_drm_syncobj_transfer_payloads(struct vk_device *device,
                                  uint32_t wait_count,
                                  const struct vk_sync_wait *waits,
                                  uint32_t signal_count,
-                                 const struct vk_sync_signal *signals)
+                                 const struct vk_sync_signal *signals,
+                                 uint32_t *completed)
 {
    if (wait_count == 1) {
       /* If we only have one wait, we can transfer directly into each of the
@@ -1266,6 +1269,7 @@ vk_drm_syncobj_transfer_payloads(struct vk_device *device,
                assert(signal_value > wait_value);
             } else {
                /* Don't copy into ourself */
+               *completed = i + 1;
                continue;
             }
          }
@@ -1280,6 +1284,7 @@ vk_drm_syncobj_transfer_payloads(struct vk_device *device,
             return vk_errorf(device, VK_ERROR_UNKNOWN,
                              "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
          }
+         *completed = i + 1;
       }
 
       return VK_SUCCESS;
@@ -1328,6 +1333,7 @@ vk_drm_syncobj_transfer_payloads(struct vk_device *device,
             return vk_errorf(device, VK_ERROR_UNKNOWN,
                              "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
          }
+         *completed = i + 1;
       }
 
       err = device->sync->destroy(device->sync, tmp_syncobj);
@@ -1357,21 +1363,49 @@ vk_drm_syncobj_copy_payloads(struct vk_device *device,
                              uint32_t signal_count,
                              const struct vk_sync_signal *signals)
 {
-   /* First check if there's even anything to signal */
-   if (signal_count == 0)
-      return VK_SUCCESS;
-
-   /* If there's nothing to wait on, just signal everything */
-   if (wait_count == 0)
+   if (!wait_count)
       return vk_drm_syncobj_signal_many(device, signal_count, signals);
 
-   if (vk_device_has_timeline_syncobj(device)) {
-      return vk_drm_syncobj_transfer_payloads(device, wait_count, waits,
-                                              signal_count, signals);
-   } else {
-      return vk_drm_copy_sync_file_payloads(device, wait_count, waits,
-                                            signal_count, signals);
+   uint32_t completed;
+   return vk_drm_syncobj_copy_payloads_progress(
+      device, wait_count, waits, signal_count, signals, &completed);
+}
+
+VkResult
+vk_drm_syncobj_copy_payloads_progress(
+   struct vk_device *device, uint32_t wait_count,
+   const struct vk_sync_wait *waits, uint32_t signal_count,
+   const struct vk_sync_signal *signals, uint32_t *completed)
+{
+   *completed = 0;
+   if (!signal_count)
+      return VK_SUCCESS;
+
+   VkResult result;
+   if (!wait_count) {
+      /* signal_many batches by type, so a mixed batch need not fail in
+       * prefix order. Only the progress-tracking path needs this split. */
+      for (uint32_t i = 0; i < signal_count; i++) {
+         result = vk_drm_syncobj_signal_many(device, 1, &signals[i]);
+         if (result != VK_SUCCESS)
+            return result;
+         *completed = i + 1;
+      }
+      return VK_SUCCESS;
    }
+
+   /* Keep the many-to-many input snapshot intact even if an output also
+    * appears in the wait list. Count only successful output installations. */
+   if (vk_device_has_timeline_syncobj(device)) {
+      result = vk_drm_syncobj_transfer_payloads(device, wait_count, waits,
+                                                signal_count, signals, completed);
+   } else {
+      result = vk_drm_copy_sync_file_payloads(device, wait_count, waits,
+                                              signal_count, signals, completed);
+   }
+   if (result == VK_SUCCESS)
+      *completed = signal_count;
+   return result;
 }
 
 struct vk_sync_type

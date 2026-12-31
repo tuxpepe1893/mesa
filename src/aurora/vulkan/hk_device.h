@@ -953,6 +953,10 @@ struct hk_device {
        * validates index < count and exact key match, so prune/collapse need
        * no rebuild. */
       uint32_t gpu_access_hint[512];
+      /* Count of submissions with provisional query_stamps entries whose ioctl
+       * outcome is not yet decided; suppresses gpu_access collapsing so
+       * untouched refusals can reverse their exact journaled mutations. */
+      uint32_t in_txn_count;
    } query_stamps;
 
    /* Device-wide slab allocator for VkEvent status words, bound once per slab

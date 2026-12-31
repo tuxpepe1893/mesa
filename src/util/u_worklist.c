@@ -22,18 +22,41 @@
  * IN THE SOFTWARE.
  */
 
+#include <stdlib.h>
 #include "u_worklist.h"
 #include "ralloc.h"
 
-void
-u_worklist_init(u_worklist *w, unsigned num_entries, void *mem_ctx)
+bool
+u_worklist_init_checked(u_worklist *w, unsigned num_entries, void *mem_ctx)
 {
    w->size = num_entries;
    w->count = 0;
    w->start = 0;
+   w->present = NULL;
+   w->entries = NULL;
+
+   if (num_entries == 0)
+      return true;
 
    w->present = rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_entries));
+   if (!w->present)
+      return false;
+
    w->entries = rzalloc_array(mem_ctx, unsigned *, num_entries);
+   if (!w->entries) {
+      ralloc_free(w->present);
+      w->present = NULL;
+      return false;
+   }
+
+   return true;
+}
+
+void
+u_worklist_init(u_worklist *w, unsigned num_entries, void *mem_ctx)
+{
+   if (unlikely(!u_worklist_init_checked(w, num_entries, mem_ctx)))
+      abort();
 }
 
 void
@@ -41,6 +64,8 @@ u_worklist_fini(u_worklist *w)
 {
    ralloc_free(w->present);
    ralloc_free(w->entries);
+   w->present = NULL;
+   w->entries = NULL;
 }
 
 void

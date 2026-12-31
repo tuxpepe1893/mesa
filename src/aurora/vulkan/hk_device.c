@@ -1660,6 +1660,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.shader_ops = &hk_device_shader_ops;
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
    dev->vk.sync_bind_sparse = true;
+   if (pdev->syncobj_sync_type.features & VK_SYNC_FEATURE_WAIT_PENDING)
+      vk_device_enable_threaded_submit(&dev->vk);
    dev->may_alias_memory = hk_device_may_alias_memory(dev, instance);
    simple_mtx_init(&dev->host_alias.lock, mtx_plain);
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
@@ -1813,9 +1815,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->qcopy_dst_bind_lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
-   dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
-      ? hk_gpu_waits_copy_sync_payloads
-      : vk_drm_syncobj_copy_payloads;
+   dev->vk.copy_sync_payloads =
+      dev->gpu_waits.enabled || dev->host_qcopy_kernel_signals
+         ? hk_gpu_waits_copy_sync_payloads
+         : vk_drm_syncobj_copy_payloads;
    dev->vk.command_buffer_ops = &hk_cmd_buffer_ops;
    dev->vk.check_status = hk_check_status;
    dev->vk.get_timestamp = hk_get_timestamp;

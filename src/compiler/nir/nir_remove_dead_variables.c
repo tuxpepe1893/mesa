@@ -62,11 +62,11 @@ deref_used_for_not_store(nir_deref_instr *deref)
    return false;
 }
 
-static void
+static bool
 add_var_use_deref(nir_deref_instr *deref, struct set *live)
 {
    if (deref->deref_type != nir_deref_type_var)
-      return;
+      return true;
 
    /* Since these local variables don't escape the shader, writing doesn't
     * make them live.  Only keep them if they are used by some intrinsic.
@@ -74,7 +74,7 @@ add_var_use_deref(nir_deref_instr *deref, struct set *live)
    if ((deref->var->data.mode & (nir_var_function_temp |
                                  nir_var_shader_temp)) &&
        !deref_used_for_not_store(deref))
-      return;
+      return true;
 
    /*
     * Shared memory blocks (interface type) alias each other, so be
@@ -83,27 +83,32 @@ add_var_use_deref(nir_deref_instr *deref, struct set *live)
    if ((deref->var->data.mode & nir_var_mem_shared) &&
        !glsl_type_is_interface(deref->var->type) &&
        !deref_used_for_not_store(deref))
-      return;
+      return true;
 
    nir_variable *var = deref->var;
    do {
-      _mesa_set_add(live, var);
+      if (!_mesa_set_add(live, var))
+         return false;
       /* Also mark the chain of variables used to initialize it. */
       var = var->pointer_initializer;
    } while (var);
+
+   return true;
 }
 
-static void
+static bool
 add_var_use_shader(nir_shader *shader, struct set *live, nir_variable_mode modes)
 {
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_deref)
-               add_var_use_deref(nir_instr_as_deref(instr), live);
+            if (instr->type == nir_instr_type_deref &&
+                !add_var_use_deref(nir_instr_as_deref(instr), live))
+               return false;
          }
       }
    }
+   return true;
 }
 
 static bool
@@ -169,14 +174,24 @@ remove_dead_vars(struct exec_list *var_list, nir_variable_mode modes,
 }
 
 bool
-nir_remove_dead_variables(nir_shader *shader, nir_variable_mode modes,
-                          const nir_remove_dead_variables_options *opts)
+nir_remove_dead_variables_checked(nir_shader *shader, nir_variable_mode modes,
+                                  const nir_remove_dead_variables_options *opts,
+                                  bool *oom)
 {
+   if (oom)
+      *oom = false;
+
    bool progress = false;
    struct set live;
    _mesa_pointer_set_init(&live, NULL);
 
-   add_var_use_shader(shader, &live, modes);
+   if (!add_var_use_shader(shader, &live, modes)) {
+      _mesa_set_fini(&live, NULL);
+      if (oom)
+         *oom = true;
+      nir_shader_preserve_all_metadata(shader);
+      return false;
+   }
 
    if (modes & ~nir_var_function_temp) {
       progress = remove_dead_vars(&shader->variables, modes,
@@ -202,5 +217,16 @@ nir_remove_dead_variables(nir_shader *shader, nir_variable_mode modes,
       nir_shader_preserve_all_metadata(shader);
    }
 
+   return progress;
+}
+
+bool
+nir_remove_dead_variables(nir_shader *shader, nir_variable_mode modes,
+                          const nir_remove_dead_variables_options *opts)
+{
+   bool oom = false;
+   bool progress = nir_remove_dead_variables_checked(shader, modes, opts, &oom);
+   if (unlikely(oom))
+      abort();
    return progress;
 }

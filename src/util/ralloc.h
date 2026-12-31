@@ -515,6 +515,8 @@ gc_ctx *gc_context(const void *parent);
 
 void *gc_alloc_size(gc_ctx *ctx, size_t size, size_t alignment) MALLOCLIKE;
 void *gc_zalloc_size(gc_ctx *ctx, size_t size, size_t alignment) MALLOCLIKE;
+/* Reserve count slab-backed allocations of arbitrary size classes. */
+bool gc_reserve_slab_objects(gc_ctx *ctx, unsigned count);
 void gc_free(void *ptr);
 gc_ctx *gc_get_context(void *ptr);
 

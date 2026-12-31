@@ -38,10 +38,60 @@ extern "C" {
 struct vk_command_buffer;
 struct vk_command_pool;
 struct vk_queue_submit;
+struct vk_queue_query_writes;
 struct vk_sync;
 struct vk_sync_wait;
 struct vk_sync_signal;
 struct vk_sync_timeline_point;
+
+#define VK_QUEUE_QUERY_WRITE_INLINE_RANGES 8
+
+struct vk_queue_query_write_range {
+   uint32_t handle;
+   uint64_t start_B;
+   uint64_t end_B;
+};
+
+/** Immutable submission-owned summary of query writes captured before the
+ * submission is linked onto `vk_queue::submit.submits`.  Safe to inspect
+ * under `submit.mutex` even after `head_waits_completed` is set and the
+ * application has reset or destroyed the submission's command buffers.
+ */
+struct vk_queue_query_writes {
+   bool valid;
+   bool untracked;
+   bool has_non_ts_writes;
+   uint32_t range_count;
+   struct vk_queue_query_write_range ranges[VK_QUEUE_QUERY_WRITE_INLINE_RANGES];
+};
+
+static inline void
+vk_queue_query_writes_add_range(struct vk_queue_query_writes *out,
+                                uint32_t handle, uint64_t start_B,
+                                uint64_t end_B)
+{
+   if (!handle || start_B >= end_B || out->untracked)
+      return;
+   for (uint32_t i = 0; i < out->range_count; i++) {
+      struct vk_queue_query_write_range *r = &out->ranges[i];
+      if (r->handle == handle && r->start_B <= end_B && start_B <= r->end_B) {
+         if (start_B < r->start_B)
+            r->start_B = start_B;
+         if (end_B > r->end_B)
+            r->end_B = end_B;
+         return;
+      }
+   }
+   if (out->range_count < VK_QUEUE_QUERY_WRITE_INLINE_RANGES) {
+      out->ranges[out->range_count++] = (struct vk_queue_query_write_range){
+         .handle = handle,
+         .start_B = start_B,
+         .end_B = end_B,
+      };
+   } else {
+      out->untracked = true;
+   }
+}
 
 struct vk_queue {
    struct vk_object_base base;
@@ -84,6 +134,14 @@ struct vk_queue {
    VkResult (*wait_sparse_bind_inputs)(struct vk_queue *queue,
                                        uint64_t abs_timeout_ns);
 
+   /** Optional hook to capture an immutable query-write summary from
+    * `submit->command_buffers` right before `submit` is linked onto
+    * `queue->submit.submits`, so query-producer scans never dereference
+    * application-owned command buffers that may be retired before `list_del()`.
+    */
+   void (*capture_submit_query_writes)(const struct vk_queue_submit *submit,
+                                       struct vk_queue_query_writes *out);
+
    struct {
       /** Current submit mode
        *
@@ -108,6 +166,7 @@ struct vk_queue {
       struct list_head submits;
 
       uint32_t deferred_count;
+      bool initialized;
       bool flushing;
       bool flush_needed;
 
@@ -256,6 +315,17 @@ bool
 vk_queue_quiesce_pending_sparse_memory(struct vk_queue *queue,
                                        VkDeviceMemory memory);
 
+/** Safely inspect `queue->submit.submits` under `queue->submit.mutex` for any
+ * queued or in-flight submission that may write query range
+ * `(pool_handle, [start_B, end_B))` (or any query when `pool_handle == 0`).
+ * Never dereferences application-owned command buffers after submission.
+ */
+bool
+vk_queue_has_pending_query_write(struct vk_queue *queue,
+                                 uint32_t pool_handle,
+                                 uint64_t start_B,
+                                 uint64_t end_B);
+
 /** Stop host-side submission workers or drop parked deferred submissions
  * during device teardown, before device-wide resources are destroyed.
  * Idempotent and safe to call before vk_queue_finish().
@@ -402,6 +472,7 @@ struct vk_queue_submit {
    struct vk_sync_timeline_point **_signal_points;
    bool is_protected;
    bool is_bind_sparse;
+   struct vk_queue_query_writes _query_writes;
 };
 
 static inline bool

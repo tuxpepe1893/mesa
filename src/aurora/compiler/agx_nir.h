@@ -631,22 +631,39 @@ bool agx_nir_lower_bitfield_u2f(struct nir_shader *shader,
 struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
                                     struct nir_def *c, struct nir_def *z,
                                     struct nir_def *native);
+bool agx_nir_lower_cmat_checked(struct nir_shader *s, bool native_f16_accum8,
+                                bool widen_bf16_inputs, bool gemm16,
+                                bool robust_ssbo, bool *oom);
 bool agx_nir_lower_cmat(struct nir_shader *s, bool native_f16_accum8,
                         bool widen_bf16_inputs, bool gemm16,
                         bool robust_ssbo);
 bool agx_nir_opt_cmat_f16_accum_chain(struct nir_shader *s);
+bool agx_nir_lower_cmat_sw_checked(struct nir_shader *s, bool robust_ssbo,
+                                   bool *oom);
 bool agx_nir_lower_cmat_sw(struct nir_shader *s, bool robust_ssbo);
+bool agx_nir_lower_cmat_calls_checked(struct nir_shader *s, bool use_tiled16,
+                                      bool *oom);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s, bool use_tiled16);
 bool agx_nir_fold_cmat_length(struct nir_shader *s);
 bool agx_nir_cmat_supported(struct nir_shader *s);
 /* One reusable exchange buffer, including the compact reduction path. */
 #define AGX_CMAT_WG_SHARED_BYTES 8192
+bool agx_nir_lower_cmat_dimensions_checked(struct nir_shader *s, unsigned *sg_m,
+                                           unsigned *sg_n, bool *pairing,
+                                           bool allow_pairing, bool robust_ssbo,
+                                           bool *oom);
 bool agx_nir_lower_cmat_dimensions(struct nir_shader *s, unsigned *sg_m,
                                    unsigned *sg_n, bool *pairing,
                                    bool allow_pairing, bool robust_ssbo);
+bool agx_nir_lower_cmat_tensor_checked(struct nir_shader *s, bool pairing,
+                                       unsigned wg_sg_m, unsigned wg_sg_n,
+                                       bool use_tiled16, bool *oom);
 bool agx_nir_lower_cmat_tensor(struct nir_shader *s, bool pairing,
                                unsigned wg_sg_m, unsigned wg_sg_n,
                                bool use_tiled16);
+bool agx_nir_lower_cmat_flexible_checked(struct nir_shader *s, bool *pairing,
+                                         bool allow_pairing, bool robust_ssbo,
+                                         bool *oom);
 bool agx_nir_lower_cmat_flexible(struct nir_shader *s, bool *pairing,
                                  bool allow_pairing, bool robust_ssbo);
 

@@ -104,13 +104,145 @@ renumber_inlined_def(nir_def *def, void *impl)
    return true;
 }
 
-nir_def *
-nir_inline_function_impl(struct nir_builder *b,
-                         const nir_function_impl *impl,
-                         nir_def **params,
-                         struct hash_table *shader_var_remap)
+struct inline_prep {
+   nir_function_impl *copy;
+   nir_cf_block_pool copy_pool;
+   nir_cf_block_pool dst_pool;
+   nir_if *cf;
+   nir_load_const_instr *cond_lc;
+   nir_intrinsic_instr *nop;
+   bool nest_if;
+};
+
+static void
+inline_prep_cleanup(nir_shader *shader, struct inline_prep *prep)
 {
-   nir_function_impl *copy = nir_function_impl_clone(b->shader, impl);
+   nir_if_destroy_detached(prep->cf);
+   if (prep->cond_lc)
+      nir_instr_destroy_detached(&prep->cond_lc->instr);
+   if (prep->nop)
+      nir_instr_destroy_detached(&prep->nop->instr);
+   nir_cf_block_pool_fini(&prep->dst_pool);
+   nir_cf_block_pool_fini(&prep->copy_pool);
+   nir_function_impl_destroy_detached(shader, prep->copy);
+   memset(prep, 0, sizeof(*prep));
+}
+
+static bool
+inline_prep_reserve_blocks(struct nir_builder *b, nir_block *call_block,
+                           struct inline_prep *prep)
+{
+   unsigned num_halts = 0;
+   nir_foreach_block(block, prep->copy) {
+      nir_instr *last = nir_block_last_instr(block);
+      if (last && last->type == nir_instr_type_jump &&
+          nir_instr_as_jump(last)->type == nir_jump_halt)
+         num_halts++;
+   }
+
+   unsigned dst_end_preds = (unsigned)nir_block_num_preds(b->impl->end_block);
+   if (num_halts > 0) {
+      if (num_halts > UINT_MAX - dst_end_preds ||
+          dst_end_preds + num_halts > UINT_MAX / sizeof(nir_block *) ||
+          !util_dynarray_ensure_cap(
+             &b->impl->end_block->predecessors,
+             (dst_end_preds + num_halts) * (unsigned)sizeof(nir_block *)))
+         return false;
+   }
+
+   unsigned copy_end_preds = (unsigned)nir_block_num_preds(prep->copy->end_block);
+   if (copy_end_preds >= UINT_MAX / sizeof(nir_block *) ||
+       !util_dynarray_ensure_cap(
+          &prep->copy->end_block->predecessors,
+          (copy_end_preds + 1) * (unsigned)sizeof(nir_block *)))
+      return false;
+
+   unsigned dst_pred_cap = call_block ? (unsigned)nir_block_num_preds(call_block) : 0;
+   return nir_cf_block_pool_init(&prep->copy_pool, prep->copy, 2, 0) &&
+          nir_cf_block_pool_init(&prep->dst_pool, b->impl,
+                                 prep->nest_if ? 2 : 1, dst_pred_cap);
+}
+
+static bool
+inline_prep_init(struct nir_builder *b, const nir_function_impl *callee_impl,
+                 nir_block *call_block, bool reserve_blocks,
+                 struct inline_prep *prep)
+{
+   memset(prep, 0, sizeof(*prep));
+
+   prep->copy = nir_function_impl_clone_checked(b->shader, callee_impl);
+   if (!prep->copy)
+      return false;
+
+   prep->nest_if = function_ends_in_jump(prep->copy);
+
+   /* Only checked callers need to reserve every split before editing IR.
+    * Keep the original on-demand splits for callers without an OOM channel.
+    */
+   if (reserve_blocks && !inline_prep_reserve_blocks(b, call_block, prep)) {
+      inline_prep_cleanup(b->shader, prep);
+      return false;
+   }
+
+   if (prep->nest_if) {
+      prep->cf = nir_if_create(b->impl);
+      prep->cond_lc = nir_load_const_instr_create(b->shader, 1, 1);
+      if (!prep->cf || !prep->cond_lc) {
+         inline_prep_cleanup(b->shader, prep);
+         return false;
+      }
+      prep->cond_lc->value[0].b = true;
+   } else {
+      prep->nop = nir_intrinsic_instr_create(b->shader, nir_intrinsic_nop);
+      if (!prep->nop) {
+         inline_prep_cleanup(b->shader, prep);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+/* Remap globals while the copy is still detached. Function temporaries
+ * already belong to the copy. All successful map entries remain valid
+ * even if a later variable cannot be cloned.
+ */
+static bool
+inline_remap_globals(nir_shader *shader, nir_function_impl *copy,
+                     struct hash_table *remap)
+{
+   nir_foreach_block(block, copy) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->deref_type != nir_deref_type_var ||
+             deref->var->data.mode == nir_var_function_temp)
+            continue;
+
+         struct hash_entry *entry = _mesa_hash_table_search(remap, deref->var);
+         if (!entry) {
+            nir_variable *var = nir_variable_clone(deref->var, shader);
+            if (!var)
+               return false;
+            entry = _mesa_hash_table_insert(remap, deref->var, var);
+            if (!entry)
+               return false;
+            nir_shader_add_variable(shader, var);
+         }
+         deref->var = entry->data;
+      }
+   }
+   return true;
+}
+
+static nir_def *
+inline_function_impl_prepared(struct nir_builder *b,
+                              const nir_function_impl *impl,
+                              nir_def **params,
+                              struct inline_prep *prep)
+{
+   nir_function_impl *copy = prep->copy;
 
    exec_list_append(&b->impl->locals, &copy->locals);
 
@@ -130,37 +262,8 @@ nir_inline_function_impl(struct nir_builder *b,
              * this switch table. Any incorrect modes should have already been
              * detected by previous nir_vaidate calls.
              */
-            if (deref->deref_type == nir_deref_type_cast) {
+            if (deref->deref_type == nir_deref_type_cast)
                fixup_cast_deref_mode(deref);
-               break;
-            }
-
-            if (deref->deref_type != nir_deref_type_var)
-               break;
-
-            /* We don't need to remap function variables.  We already cloned
-             * them as part of nir_function_impl_clone and appended them to
-             * b->impl->locals.
-             */
-            if (deref->var->data.mode == nir_var_function_temp)
-               break;
-
-            /* If no map is provided, we assume that there are either no
-             * shader variables or they already live b->shader (this is the
-             * case for function inlining within a single shader.
-             */
-            if (shader_var_remap == NULL)
-               break;
-
-            struct hash_entry *entry =
-               _mesa_hash_table_search(shader_var_remap, deref->var);
-            if (entry == NULL) {
-               nir_variable *nvar = nir_variable_clone(deref->var, b->shader);
-               nir_shader_add_variable(b->shader, nvar);
-               entry = _mesa_hash_table_insert(shader_var_remap,
-                                               deref->var, nvar);
-            }
-            deref->var = entry->data;
             break;
          }
 
@@ -189,8 +292,6 @@ nir_inline_function_impl(struct nir_builder *b,
       }
    }
 
-   bool nest_if = function_ends_in_jump(copy);
-
    /* The copy numbered its defs on its own: number them after the caller's,
     * so they stay unique without renumbering the whole caller.
     */
@@ -199,34 +300,107 @@ nir_inline_function_impl(struct nir_builder *b,
          nir_foreach_def(instr, renumber_inlined_def, b->impl);
    }
 
-   /* Pluck the body out of the function and place it here */
+   /* A NULL pool makes the ordinary control-flow helpers allocate on demand. */
+   nir_cf_block_pool *copy_pool = prep->copy_pool.blocks ? &prep->copy_pool : NULL;
+   nir_cf_block_pool *dst_pool = prep->dst_pool.blocks ? &prep->dst_pool : NULL;
    nir_cf_list body;
-   nir_cf_list_extract(&body, &copy->body);
+   nir_cf_extract_with_pool(&body, nir_before_cf_list(&copy->body),
+                            nir_after_cf_list(&copy->body), copy_pool);
 
-   if (nest_if) {
-      nir_if *cf = nir_push_if(b, nir_imm_true(b));
-      nir_cf_reinsert(&body, nir_after_cf_list(&cf->then_list));
+   if (prep->nest_if) {
+      nir_builder_instr_insert(b, &prep->cond_lc->instr);
+      nir_if *cf = nir_push_if_with_pool(b, &prep->cond_lc->def, prep->cf,
+                                         dst_pool);
+      nir_cf_reinsert_with_pool(&body, nir_after_cf_list(&cf->then_list),
+                                dst_pool);
       nir_pop_if(b, cf);
    } else {
-      /* Insert a nop at the cursor so we can keep track of where things are as
-       * we add/remove stuff from the CFG.
+      /* Insert a pre-created nop at the cursor so we can keep track of where
+       * things are as we add/remove stuff from the CFG.
        */
-      nir_intrinsic_instr *nop = nir_nop(b);
-      nir_cf_reinsert(&body, nir_before_instr(&nop->instr));
-      b->cursor = nir_instr_remove(&nop->instr);
+      nir_builder_instr_insert(b, &prep->nop->instr);
+      nir_cf_reinsert_with_pool(&body, nir_before_instr(&prep->nop->instr),
+                                dst_pool);
+      b->cursor = nir_instr_remove(&prep->nop->instr);
    }
 
+   /* Do not free prep->copy itself: spliced blocks remain ralloc children of
+    * copy (which is a child of b->shader). Only release unused pool entries.
+    */
+   nir_cf_block_pool_fini(&prep->dst_pool);
+   nir_cf_block_pool_fini(&prep->copy_pool);
    return ret_val;
 }
 
-static bool inline_function_impl(nir_function_impl *impl, struct set *inlined);
+/* A void function has no return definition, so signal preparation failure
+ * independently of the optional bindgen result.
+ */
+static bool
+inline_function_impl_common(struct nir_builder *b,
+                            const nir_function_impl *impl,
+                            nir_def **params,
+                            struct hash_table *shader_var_remap,
+                            bool reserve_blocks, nir_def **result)
+{
+   struct inline_prep prep;
+   nir_block *cur_block = nir_cursor_current_block(b->cursor);
+   if (unlikely(!inline_prep_init(b, impl, cur_block, reserve_blocks, &prep)))
+      return false;
+
+   if (shader_var_remap &&
+       !inline_remap_globals(b->shader, prep.copy, shader_var_remap)) {
+      inline_prep_cleanup(b->shader, &prep);
+      return false;
+   }
+
+   nir_def *ret = inline_function_impl_prepared(b, impl, params, &prep);
+   if (result)
+      *result = ret;
+   return true;
+}
+
+bool
+nir_inline_function_impl_checked(struct nir_builder *b,
+                                 const nir_function_impl *impl,
+                                 nir_def **params,
+                                 struct hash_table *shader_var_remap,
+                                 nir_def **result)
+{
+   return inline_function_impl_common(b, impl, params, shader_var_remap,
+                                      true, result);
+}
+
+nir_def *
+nir_inline_function_impl(struct nir_builder *b,
+                         const nir_function_impl *impl,
+                         nir_def **params,
+                         struct hash_table *shader_var_remap)
+{
+   nir_def *result;
+   if (unlikely(!inline_function_impl_common(b, impl, params, shader_var_remap,
+                                             false, &result)))
+      abort();
+   return result;
+}
+
+struct inline_functions_state {
+   struct set *inlined;
+   bool reserve_blocks;
+   bool any_progress;
+   bool oom;
+};
+
+static bool inline_function_impl(nir_function_impl *impl,
+                                 struct inline_functions_state *state);
 
 static bool
 inline_functions_pass(nir_builder *b,
                       nir_instr *instr,
                       void *cb_data)
 {
-   struct set *inlined = cb_data;
+   struct inline_functions_state *state = cb_data;
+   if (state->oom)
+      return false;
    if (instr->type != nir_instr_type_call)
       return false;
 
@@ -245,7 +419,32 @@ inline_functions_pass(nir_builder *b,
    }
 
    /* Make sure that the function we're calling is already inlined */
-   inline_function_impl(call->callee->impl, inlined);
+   inline_function_impl(call->callee->impl, state);
+   if (state->oom)
+      return false;
+
+   /* Prepare the call before removing it. The checked pass also reserves
+    * split blocks and predecessor capacity so it can fail with the call intact.
+    */
+   const unsigned num_params = call->num_params;
+   nir_def *stack_params[STACK_ARRAY_SIZE];
+   nir_def **params =
+      num_params <= ARRAY_SIZE(stack_params)
+         ? stack_params
+         : malloc(num_params * sizeof(*params));
+   if (!params) {
+      state->oom = true;
+      return false;
+   }
+
+   struct inline_prep prep;
+   if (!inline_prep_init(b, call->callee->impl, call->instr.block,
+                         state->reserve_blocks, &prep)) {
+      if (params != stack_params)
+         free(params);
+      state->oom = true;
+      return false;
+   }
 
    b->cursor = nir_instr_remove(&call->instr);
 
@@ -254,32 +453,36 @@ inline_functions_pass(nir_builder *b,
     * here and not later (for register sources), we make sure to convert it
     * to an SSA value first.
     */
-   const unsigned num_params = call->num_params;
-   STACK_ARRAY(nir_def *, params, num_params);
    for (unsigned i = 0; i < num_params; i++) {
       params[i] = call->params[i].ssa;
    }
 
-   nir_inline_function_impl(b, call->callee->impl, params, NULL);
-   STACK_ARRAY_FINISH(params);
+   inline_function_impl_prepared(b, call->callee->impl, params, &prep);
+   if (params != stack_params)
+      free(params);
    return true;
 }
 
 static bool
-inline_function_impl(nir_function_impl *impl, struct set *inlined)
+inline_function_impl(nir_function_impl *impl,
+                     struct inline_functions_state *state)
 {
-   if (_mesa_set_search(inlined, impl))
+   if (state->oom)
+      return false;
+   if (_mesa_set_search(state->inlined, impl))
       return false; /* Already inlined */
 
    bool progress;
    progress = nir_function_instructions_pass(impl, inline_functions_pass,
-                                             nir_metadata_none, inlined);
+                                             nir_metadata_none, state);
    if (progress) {
+      state->any_progress = true;
       /* Indices are completely messed up now */
       nir_index_ssa_defs(impl);
    }
 
-   _mesa_set_add(inlined, impl);
+   if (!state->oom && !_mesa_set_add(state->inlined, impl))
+      state->oom = true;
 
    return progress;
 }
@@ -350,18 +553,56 @@ inline_function_impl(nir_function_impl *impl, struct set *inlined)
  *     ever called within another function.  Simply requiring a single-
  *     entrypoint function shader is the best way to make it well-defined.
  */
-bool
-nir_inline_functions(nir_shader *shader)
+static bool
+inline_functions_common(nir_shader *shader, bool reserve_blocks, bool *oom)
 {
+   if (oom)
+      *oom = false;
+
    struct set *inlined = _mesa_pointer_set_create(NULL);
-   bool progress = false;
+   if (!inlined) {
+      if (oom)
+         *oom = true;
+      nir_shader_preserve_all_metadata(shader);
+      return false;
+   }
+
+   struct inline_functions_state state = {
+      .inlined = inlined,
+      .reserve_blocks = reserve_blocks,
+      .any_progress = false,
+      .oom = false,
+   };
 
    nir_foreach_function_impl(impl, shader) {
-      progress = inline_function_impl(impl, inlined) || progress;
+      if (state.oom) {
+         nir_no_progress(impl);
+         continue;
+      }
+      inline_function_impl(impl, &state);
    }
 
    _mesa_set_destroy(inlined, NULL);
 
+   if (state.oom && oom)
+      *oom = true;
+
+   return state.any_progress;
+}
+
+bool
+nir_inline_functions_checked(nir_shader *shader, bool *oom)
+{
+   return inline_functions_common(shader, true, oom);
+}
+
+bool
+nir_inline_functions(nir_shader *shader)
+{
+   bool oom = false;
+   bool progress = inline_functions_common(shader, false, &oom);
+   if (unlikely(oom))
+      abort();
    return progress;
 }
 

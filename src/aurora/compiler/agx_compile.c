@@ -27469,6 +27469,8 @@ static void
 agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
 {
    void *memctx = ralloc_context(NULL);
+   if (!memctx)
+      return;
    const unsigned nalloc = MAX2(ctx->alloc, 1u);
    agx_instr **def_instr = rzalloc_array(memctx, agx_instr *, nalloc);
    uint32_t *uses = rzalloc_array(memctx, uint32_t, nalloc);
@@ -27483,6 +27485,12 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
    float *bias_const = rzalloc_array(memctx, float, nalloc);
    agx_instr **bias_mul255 = rzalloc_array(memctx, agx_instr *, nalloc);
    agx_index *bias_lane = rzalloc_array(memctx, agx_index, nalloc);
+   if (!def_instr || !uses || !sole_use || !is_mov_imm || !mov_imm_val ||
+       !is_normflt_lane || !scale_mul || !scale_lane || !bias_add ||
+       !bias_blk || !bias_const || !bias_mul255 || !bias_lane) {
+      ralloc_free(memctx);
+      return;
+   }
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -27705,7 +27713,13 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
                   .narrows_f16 = narrows_f16,
                   .visited = false,
                };
-               util_dynarray_append(&entries, u);
+               struct normflt_scale_use *slot =
+                  util_dynarray_grow(&entries, struct normflt_scale_use, 1);
+               if (!slot) {
+                  ralloc_free(memctx);
+                  return;
+               }
+               *slot = u;
                matched_direct = true;
                break;
             }
@@ -27750,7 +27764,13 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
                   .narrows_f16 = narrows_f16,
                   .visited = false,
                };
-               util_dynarray_append(&bias_entries, bu);
+               struct normflt_bias_scale_use *bslot = util_dynarray_grow(
+                  &bias_entries, struct normflt_bias_scale_use, 1);
+               if (!bslot) {
+                  ralloc_free(memctx);
+                  return;
+               }
+               *bslot = bu;
                break;
             }
          }
@@ -27930,6 +27950,8 @@ agx_opt_fold_shared_bias_scale(agx_context *ctx)
       return;
 
    void *memctx = ralloc_context(NULL);
+   if (!memctx)
+      return;
    const unsigned nalloc = MAX2(ctx->alloc, 1u);
    agx_instr **def_instr = rzalloc_array(memctx, agx_instr *, nalloc);
    uint32_t *uses = rzalloc_array(memctx, uint32_t, nalloc);
@@ -27940,6 +27962,11 @@ agx_opt_fold_shared_bias_scale(agx_context *ctx)
    agx_block **bias_blk = rzalloc_array(memctx, agx_block *, nalloc);
    agx_index *bias_x = rzalloc_array(memctx, agx_index, nalloc);
    float *bias_const = rzalloc_array(memctx, float, nalloc);
+   if (!def_instr || !uses || !sole_use || !is_mov_imm || !mov_imm_val ||
+       !bias_add || !bias_blk || !bias_x || !bias_const) {
+      ralloc_free(memctx);
+      return;
+   }
 
    bool any_fadd = false;
    agx_foreach_block(ctx, block) {
@@ -28068,7 +28095,13 @@ agx_opt_fold_shared_bias_scale(agx_context *ctx)
                .narrows_f16 = narrows_f16,
                .visited = false,
             };
-            util_dynarray_append(&entries, u);
+            struct shared_bias_use *slot =
+               util_dynarray_grow(&entries, struct shared_bias_use, 1);
+            if (!slot) {
+               ralloc_free(memctx);
+               return;
+            }
+            *slot = u;
             break;
          }
       }
@@ -42866,11 +42899,10 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
       !key->fast_compile &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
       agx_isa_is_agx3(key->dev.encoding) && agx_nir_has_loop(nir);
-   nir_shader *retry_nir = NULL;
+   nir_shader *retry_nir = can_retry_frag_sink ? nir_shader_clone(NULL, nir) : NULL;
    struct agx_shader_part saved_out;
    struct agx_shader_key saved_key;
-   if (can_retry_frag_sink) {
-      retry_nir = nir_shader_clone(NULL, nir);
+   if (retry_nir) {
       retry_nir->options = nir->options;
       saved_out = *out;
       saved_key = *key;
@@ -43087,11 +43119,13 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
    /* Also when the wider unroll did not compile at all, or exceeded half the
     * AGX3B register file (try factor 4 before falling back to factor 1). */
-   if (widest > 4 && agx_unroll_trial_allowed(ok, &out->info) &&
-       (first < full || agx3b_over_half)) {
+   nir_shader *narrow_nir = NULL;
+   if (clone_src && widest > 4 && agx_unroll_trial_allowed(ok, &out->info) &&
+       (first < full || agx3b_over_half))
+      narrow_nir = nir_shader_clone(NULL, clone_src);
+   if (narrow_nir) {
       if (agx_outer_retry_counts_tls)
          agx_outer_retry_counts_tls->unroll_factor4++;
-      nir_shader *narrow_nir = nir_shader_clone(NULL, clone_src);
       struct agx_shader_part narrow = {0};
       struct blob narrow_blob;
       blob_init(&narrow_blob);
@@ -43155,12 +43189,14 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       !agx_compile_should_abort() && allow_compact_retry &&
       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && widest >= 2 &&
       (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0);
-   if (try_compact_agx3b || try_compact_agx3c) {
+   nir_shader *compact_nir = NULL;
+   if (clone_src && (try_compact_agx3b || try_compact_agx3c)) {
+      compact_nir = owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);
+      owned_clone = NULL;
+   }
+   if (compact_nir) {
       if (agx_outer_retry_counts_tls)
          agx_outer_retry_counts_tls->unroll_compact++;
-      nir_shader *compact_nir =
-         owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);
-      owned_clone = NULL;
       struct agx_shader_part compact = {0};
       struct blob compact_blob;
       blob_init(&compact_blob);
@@ -43267,7 +43303,7 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
    const unsigned first =
       ok ? agx_occupancy_for_register_count(out->info.nr_gprs).max_threads : 0;
 
-   if (!cprog_rejected && !agx_compile_should_abort() && fired &&
+   if (clone && !cprog_rejected && !agx_compile_should_abort() && fired &&
        agx_unroll_trial_allowed(ok, &out->info) && first < full) {
       if (agx_outer_retry_counts_tls)
          agx_outer_retry_counts_tls->shifted_index++;

@@ -23,6 +23,7 @@
  */
 
 #include "nir_builder.h"
+#include "nir_phi_builder.h"
 #include "list.h"
 #include "util/list.h"
 #include "util/ralloc.h"
@@ -552,6 +553,26 @@ nir_push_if(nir_builder *build, nir_def *condition)
 }
 
 nir_if *
+nir_push_if_with_pool(nir_builder *build, nir_def *condition,
+                      nir_if *nif, nir_cf_block_pool *pool)
+{
+   assert(nif != NULL);
+   nif->condition = nir_src_for_ssa(condition);
+   nir_cf_node_insert_with_pool(build->cursor, &nif->cf_node, pool);
+   build->cursor = nir_before_cf_list(&nif->then_list);
+   return nif;
+}
+
+nir_if *
+nir_push_if_from_pool(nir_builder *build, nir_def *condition,
+                      nir_cf_if_pool *pool)
+{
+   assert(pool != NULL && pool->used < pool->count);
+   nir_if *nif = pool->ifs[pool->used++];
+   return nir_push_if_with_pool(build, condition, nif, &pool->blocks);
+}
+
+nir_if *
 nir_push_else(nir_builder *build, nir_if *nif)
 {
    if (nif) {
@@ -577,14 +598,19 @@ nir_pop_if(nir_builder *build, nir_if *nif)
 }
 
 nir_def *
-nir_if_phi(nir_builder *build, nir_def *then_def, nir_def *else_def)
+nir_if_phi_checked(nir_builder *build, nir_def *then_def, nir_def *else_def)
 {
    nir_block *block = nir_cursor_current_block(build->cursor);
    nir_if *nif = nir_cf_node_as_if(nir_cf_node_prev(&block->cf_node));
 
    nir_phi_instr *phi = nir_phi_instr_create(build->shader);
-   nir_phi_instr_add_src(phi, nir_if_last_then_block(nif), then_def);
-   nir_phi_instr_add_src(phi, nir_if_last_else_block(nif), else_def);
+   if (unlikely(!phi))
+      return NULL;
+   if (!nir_phi_instr_add_src_checked(phi, nir_if_last_then_block(nif), then_def) ||
+       !nir_phi_instr_add_src_checked(phi, nir_if_last_else_block(nif), else_def)) {
+      nir_instr_destroy_detached(&phi->instr);
+      return NULL;
+   }
 
    assert(then_def->num_components == else_def->num_components);
    assert(then_def->bit_size == else_def->bit_size);
@@ -594,6 +620,21 @@ nir_if_phi(nir_builder *build, nir_def *then_def, nir_def *else_def)
    nir_builder_instr_insert(build, &phi->instr);
 
    return &phi->def;
+}
+
+nir_def *
+nir_if_phi(nir_builder *build, nir_def *then_def, nir_def *else_def)
+{
+   /* The ordinary builder has no error channel. Retry a failed slab refill
+    * once before failing closed, without exposing a partially built PHI.
+    */
+   nir_def *def = nir_if_phi_checked(build, then_def, else_def);
+   if (unlikely(!def)) {
+      def = nir_if_phi_checked(build, then_def, else_def);
+      if (!def)
+         abort();
+   }
+   return def;
 }
 
 nir_loop *
@@ -743,16 +784,26 @@ nir_gen_rect_vertices(nir_builder *b, nir_def *z, nir_def *w)
    return nir_vec(b, comp, 4);
 }
 
-nir_def *
-nir_call_serialized(nir_builder *b, const uint32_t *serialized,
-                    size_t serialized_size_B, nir_def **args)
+static bool
+call_serialized_common(nir_builder *b, const uint32_t *serialized,
+                       size_t serialized_size_B, nir_def **args,
+                       bool checked, nir_def **result)
 {
-   /* Deserialize the NIR. */
-   void *memctx = ralloc_context(NULL);
+   /* Legacy calls need no temporary allocation parent. The deserialized
+    * function belongs to a standalone shader we release after cloning.
+    */
+   void *memctx = checked ? ralloc_context(NULL) : NULL;
+   if (checked && unlikely(!memctx))
+      return false;
+
    struct blob_reader blob;
    blob_reader_init(&blob, (const void *)serialized, serialized_size_B);
    nir_function *func = nir_deserialize_function(memctx, b->shader->options,
                                                  &blob);
+   if (unlikely(!func)) {
+      ralloc_free(memctx);
+      return false;
+   }
 
    /* Validate the arguments, since this won't happen anywhere else */
    for (unsigned i = 0; i < func->num_params; ++i) {
@@ -760,14 +811,40 @@ nir_call_serialized(nir_builder *b, const uint32_t *serialized,
       assert(func->params[i].bit_size == args[i]->bit_size);
    }
 
-   /* Insert the function at the cursor position */
-   nir_def *ret = nir_inline_function_impl(b, func->impl, args, NULL);
+   /* Only checked bindings reserve split blocks before inserting the call. */
+   bool ok = true;
+   if (checked)
+      ok = nir_inline_function_impl_checked(b, func->impl, args, NULL, result);
+   else
+      *result = nir_inline_function_impl(b, func->impl, args, NULL);
+   ralloc_free(memctx ? memctx : func->shader);
+   if (!ok)
+      return false;
 
    /* Metadata is completely messed up now; def indices stay unique
     * (nir_inline_function_impl).
     */
    nir_progress(true, b->impl, nir_metadata_none);
-   ralloc_free(memctx);
+   return true;
+}
+
+bool
+nir_call_serialized_checked(nir_builder *b, const uint32_t *serialized,
+                            size_t serialized_size_B, nir_def **args,
+                            nir_def **result)
+{
+   return call_serialized_common(b, serialized, serialized_size_B, args, true,
+                                 result);
+}
+
+nir_def *
+nir_call_serialized(nir_builder *b, const uint32_t *serialized,
+                    size_t serialized_size_B, nir_def **args)
+{
+   nir_def *ret;
+   if (unlikely(!call_serialized_common(b, serialized, serialized_size_B,
+                                        args, false, &ret)))
+      abort();
    return ret;
 }
 

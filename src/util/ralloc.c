@@ -426,6 +426,8 @@ ralloc_strdup(const void *ctx, const char *str)
 
    n = strlen(str);
    ptr = ralloc_array(ctx, char, n + 1);
+   if (unlikely(!ptr))
+      return NULL;
    memcpy(ptr, str, n);
    ptr[n] = '\0';
    return ptr;
@@ -442,6 +444,8 @@ ralloc_strndup(const void *ctx, const char *str, size_t max)
 
    n = strnlen(str, max);
    ptr = ralloc_array(ctx, char, n + 1);
+   if (unlikely(!ptr))
+      return NULL;
    memcpy(ptr, str, n);
    ptr[n] = '\0';
    return ptr;
@@ -677,6 +681,10 @@ struct gc_ctx {
       alignas(HEADER_ALIGN) struct list_head free_slabs;
    } slabs[NUM_FREELIST_BUCKETS];
 
+   /* Full-size slabs that can still be assigned to any bucket. */
+   struct list_head spare_slabs;
+   unsigned num_spare_slabs;
+
    uint8_t current_gen;
    void *rubbish;
 };
@@ -735,6 +743,9 @@ gc_ctx *
 gc_context(const void *parent)
 {
    gc_ctx *ctx = rzalloc(parent, gc_ctx);
+   if (unlikely(!ctx))
+      return NULL;
+   list_inithead(&ctx->spare_slabs);
    for (unsigned i = 0; i < NUM_FREELIST_BUCKETS; i++) {
       list_inithead(&ctx->slabs[i].slabs);
       list_inithead(&ctx->slabs[i].free_slabs);
@@ -849,9 +860,16 @@ get_slab_size(uint32_t bucket)
 static gc_slab *
 create_slab(gc_ctx *ctx, unsigned bucket)
 {
-   gc_slab *slab = ralloc_size(ctx, get_slab_size(bucket));
-   if (unlikely(!slab))
-      return NULL;
+   gc_slab *slab;
+   if (ctx->num_spare_slabs) {
+      slab = list_first_entry(&ctx->spare_slabs, gc_slab, link);
+      list_del(&slab->link);
+      ctx->num_spare_slabs--;
+   } else {
+      slab = ralloc_size(ctx, get_slab_size(bucket));
+      if (unlikely(!slab))
+         return NULL;
+   }
 
    slab->ctx = ctx;
    slab->freelist = NULL;
@@ -924,6 +942,34 @@ gc_zalloc_size(gc_ctx *ctx, size_t size, size_t alignment)
    return ptr;
 }
 
+bool
+gc_reserve_slab_objects(gc_ctx *ctx, unsigned count)
+{
+   /* Each bucket can have one partially used slab. A full slab holds
+    * at least this many objects, irrespective of its eventual bucket.
+    * Sharing the reserve avoids allocating the full count in every bucket.
+    */
+   const unsigned min_objects = gc_bucket_num_objs(NUM_FREELIST_BUCKETS - 1);
+   const unsigned needed =
+      MIN2(count, NUM_FREELIST_BUCKETS + count / min_objects);
+   const unsigned previous = ctx->num_spare_slabs;
+   while (ctx->num_spare_slabs < needed) {
+      gc_slab *slab = ralloc_size(ctx, SLAB_SIZE);
+      if (unlikely(!slab)) {
+         while (ctx->num_spare_slabs > previous) {
+            slab = list_first_entry(&ctx->spare_slabs, gc_slab, link);
+            list_del(&slab->link);
+            ralloc_free(slab);
+            ctx->num_spare_slabs--;
+         }
+         return false;
+      }
+      list_add(&slab->link, &ctx->spare_slabs);
+      ctx->num_spare_slabs++;
+   }
+   return true;
+}
+
 void
 gc_free(void *ptr)
 {
@@ -952,6 +998,10 @@ gc_ctx *gc_get_context(void *ptr)
 void
 gc_sweep_start(gc_ctx *ctx)
 {
+   /* Unassigned slabs move to rubbish with the other children. No live
+    * object references them, so discard the reserve before the sweep. */
+   list_inithead(&ctx->spare_slabs);
+   ctx->num_spare_slabs = 0;
    ctx->current_gen ^= CURRENT_GENERATION;
 
    ctx->rubbish = ralloc_context(NULL);
