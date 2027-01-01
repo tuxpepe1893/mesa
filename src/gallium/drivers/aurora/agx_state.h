@@ -23,6 +23,7 @@
 #include "aurora/lib/pool.h"
 #include "compiler/shader_enums.h"
 #include "gallium/auxiliary/util/u_blitter.h"
+#include "gallium/auxiliary/util/u_framebuffer.h"
 #include "gallium/auxiliary/util/u_threaded_context.h"
 #include "gallium/include/pipe/p_context.h"
 #include "gallium/include/pipe/p_screen.h"
@@ -473,6 +474,7 @@ struct agx_uncompiled_shader {
       /* Samplers whose LOD bias the shader adds itself (nir_lower_tex's
        * sampler bias lowering), through a direct lod_bias query. */
       uint32_t lod_bias_samplers;
+      uint8_t clip_distance_size;
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_fbfetch;
@@ -636,6 +638,10 @@ struct agx_uncompiled_shader {
       uint8_t nr_patch_outputs;
       bool ccw;
       bool point_mode;
+
+      /* M5: set by the first draw that tessellates on the GPU for this
+       * evaluation shader (agx_context::tess_heap). */
+      bool heap_seen;
    } tess;
 };
 
@@ -708,8 +714,38 @@ uint16_t agx_sampler_heap_add(struct agx_device *dev,
                               struct agx_sampler_heap *heap,
                               struct agx_sampler_packed *sampler);
 
+/* M5: the stages that run as compute ahead of a tessellated draw, in this order
+ * (agx_draw_patches()) */
+enum agx_tess_stage {
+   AGX_TESS_STAGE_NONE,
+   AGX_TESS_STAGE_VS,
+   AGX_TESS_STAGE_TCS,
+   AGX_TESS_STAGE_COUNT,
+   AGX_TESS_STAGE_PREFIX_SUM,
+   AGX_TESS_STAGE_TESSELLATE,
+   AGX_TESS_STAGES,
+};
+
+/* M5: the launch of a dispatch with the barrier after it. */
+struct agx_m5_launch {
+   uint8_t bytes[48];
+   uint32_t size_B;
+
+   /* May run beside the launches next to it that may too, and is the last of
+    * those. */
+   bool overlap, overlap_end;
+
+   /* For the limits of a command (agx_m5_append_dispatch()) */
+   bool loops;
+   uint64_t work;
+};
+
 struct agx_cdm_dispatch {
    uint32_t start, end;
+   /* M5: runs in the command of the dispatch before it, whose stream
+    * continues here (agx_m5_append_dispatch()). Not set on the first dispatch
+    * of a command. */
+   bool joined;
    /* G18G: the command carries DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE. */
    bool texture_state;
    /* Disjoint precompiled launch that may overlap an immediately preceding
@@ -731,10 +767,8 @@ struct agx_encoder {
    uint8_t *end;
 };
 
-/* Primitives per G17G render; see agx_draw_vbo(). 128K tessellated
- * primitives in one render timed out the submission (GLES31
- * primitive_bounding_box.depth.user_defined_depth.per_primitive_bbox_equal,
- * two 64K-primitive draws); 64K passed. Keep a margin below that. */
+/* Primitives per G17G render drawn from the output of a tessellation or
+ * geometry stage on the CPU (agx_swtnl.c); see agx_draw_vbo(). */
 #define AGX_G17G_RENDER_PRIMS (32 * 1024)
 
 /* Primitives per G17G render of draws without a tessellation stage.
@@ -745,6 +779,13 @@ struct agx_encoder {
  * render and 4.1 ms split. 512K is the largest tried, not a measured
  * limit. */
 #define AGX_G17G_RENDER_PRIMS_PLAIN (512 * 1024)
+
+/* M5: most bytes that the vertex or the control shader of one draw with
+ * tessellation outputs; a larger draw is drawn in parts. */
+#define AGX_M5_TESS_MAX_OUTPUT_B (256ull << 20)
+
+/* Draws whose patches one launch counts (libagx_prefix_sum_tess_batch) */
+#define AGX_M5_TESS_PREFIX_SUMS 4096u
 
 struct agx_g17p_graphics_template;
 
@@ -832,6 +873,16 @@ struct agx_batch {
    /* G17G: this render holds the output of a tessellation stage and keeps
     * to AGX_G17G_RENDER_PRIMS. */
    bool g17g_small_budget;
+
+   /* M5: patches tessellated on the GPU in this batch, the bytes of the
+    * geometry heap set aside for them, whether the next draw had to go to
+    * another batch for lack of them, and agx_context::tess_heap.epoch. */
+   struct {
+      uint64_t patches;
+      uint64_t reserved_B;
+      uint32_t epoch;
+      bool full;
+   } tess_heap;
 
    struct agx_tilebuffer_layout tilebuffer_layout;
 
@@ -1052,16 +1103,30 @@ struct agx_batch {
    struct agx_encoder vdm;
    struct agx_encoder cdm;
 
-   /* The native M5 compute profile covers one dispatch per command: its
-    * captured control stream is a single launch, its grid, a barrier and the
-    * terminator, and the descriptor carries one dispatch identity, one
-    * submission index and one pair of dispatch stamps. A geometry-shader or
-    * transform-feedback prepass issues several launches, so on AGX3c each one
-    * is terminated where it ends and submitted as its own command, in order.
-    * Byte offsets into cdm.bo; empty on every other part, where the whole
-    * stream is submitted once. A batch can contain more launches than one
-    * geometry prepass, so retain a record for every emitted dispatch. */
+   /* On HAL300 each dispatch ends in a barrier and a terminator, and has a
+    * record of its byte offsets in cdm.bo. On G18G every one is submitted as
+    * its own command, in order. On the M5 parts a dispatch continues the
+    * stream of the one before it, in place of that one's terminator, until
+    * the command holds enough (agx_m5_append_dispatch()). Empty on every other
+    * part, where the whole stream is submitted once. */
    struct util_dynarray cdm_dispatch; /* struct agx_cdm_dispatch */
+
+   /* Dispatches and estimated work in the last M5 compute command. */
+   struct {
+      unsigned dispatches;
+      uint64_t work;
+      bool loops;
+   } m5_command;
+
+   /* M5: launches of tessellated draws that are not in the stream yet, so that
+    * the draws go through each stage together (agx_m5_flush_tess()): struct
+    * agx_m5_launch for each stage, and the poly_tess_params address of each
+    * draw. stage is the one that launches now belong to. */
+   struct {
+      enum agx_tess_stage stage;
+      struct util_dynarray launches[AGX_TESS_STAGES];
+      struct util_dynarray params;
+   } m5_tess;
 
    /* Scissor and depth-bias descriptors, uploaded at GPU time */
    struct util_dynarray scissor, depth_bias;
@@ -1574,15 +1639,27 @@ struct agx_context {
    bool in_tess;
    bool in_texture_subdata;
 
-   /* M5: the part of a patch draw being drawn, when one render cannot hold
+   /* M5: the part of a patch draw being drawn, when one batch cannot hold
     * all of it (agx_draw_patches_split). Zero otherwise.
     */
    struct {
+      bool active;
       unsigned first_patch;
       unsigned first_instance;
    } tess_split;
 
+   /* M5: what a patch is expected to take from the geometry heap, from the
+    * batches that completed. Zero if unknown. The epoch counts the programs
+    * that tessellated first in this context: a batch from before the last one
+    * says nothing about it. */
+   struct {
+      uint32_t patch_B;
+      uint32_t epoch;
+   } tess_heap;
+
    struct blitter_context *blitter;
+   void *clear_ds_rast;
+   bool force_clear_ds_rast;
    struct asahi_blitter compute_blitter;
 
    /* A multisample resolve the application asked for that has not run yet, see
@@ -1777,6 +1854,10 @@ bool agx_cpu_bind_constant_buffer(struct agx_context *ctx,
                                   mesa_shader_stage s, unsigned i,
                                   struct pipe_transfer **transfer);
 
+bool agx_level_sampleable(struct agx_context *ctx,
+                          struct pipe_resource *prsc,
+                          enum pipe_format format, unsigned level);
+
 bool agx_swtnl_lower_for_draw(nir_shader *nir);
 bool agx_swtnl_can_interpret(nir_shader *nir);
 bool agx_m5_gpu_tess(struct agx_context *ctx);
@@ -1801,12 +1882,29 @@ bool agx_level_renderable(struct agx_context *ctx,
                           struct pipe_resource *prsc,
                           enum pipe_format format, unsigned level,
                           unsigned layer);
+bool agx_surface_renderable(struct agx_context *ctx,
+                            const struct pipe_surface *surf);
 void agx_g17g_split_mrt_clear(struct agx_context *ctx, unsigned buffers,
                               uint32_t color_clear_mask,
                               uint8_t stencil_clear_mask,
                               const union pipe_color_union *color,
                               double depth, unsigned stencil);
 bool agx_g17g_mrt_resident(struct agx_context *ctx);
+
+/* A render loads and stores depth and stencil for each of its layers, also for
+ * the ones that the attachment doesn't have. */
+static inline unsigned
+agx_fb_zs_layers(const struct pipe_framebuffer_state *fb)
+{
+   return fb->zsbuf.last_layer - fb->zsbuf.first_layer + 1;
+}
+
+static inline bool
+agx_fb_zs_has_fewer_layers(const struct pipe_framebuffer_state *fb)
+{
+   return fb->zsbuf.texture &&
+          agx_fb_zs_layers(fb) < util_framebuffer_get_num_layers(fb);
+}
 
 static inline void
 agx_dirty_all(struct agx_context *ctx)
@@ -1864,6 +1962,11 @@ struct agx_query {
    uint64_t reader_generation[AGX_MAX_BATCHES];
    struct agx_bo *bo;
    struct agx_ptr ptr;
+
+   /* What the driver counted itself, on top of what the GPU writes to ptr.
+    * Unlike a CPU write to ptr, adding here needs no wait for the GPU.
+    */
+   uint64_t cpu_value;
 };
 
 enum agx_native_sampler_entry {
@@ -2052,6 +2155,11 @@ struct agx_resource {
     */
    uint64_t last_shared_decompress_seq;
 
+   /* A writable image bind may race a pending upload in another context.
+    * Keep using in-place decompression even after that context exits.
+    */
+   bool cross_context_image;
+
    /* Behavior tracking for small private Gen9 compressed textures: st/mesa
     * attaches PIPE_BIND_RENDER_TARGET to every renderable GL texture (including
     * R8/RGBA8 glyph caches), so track whether this resource has ever been bound
@@ -2063,7 +2171,16 @@ struct agx_resource {
    uint64_t create_context_seq;
    uint8_t subdata_uploads;
    bool rendered_to;
-   /* True if this private Gen9 texture was kept uncompressed at creation or
+   /* Set atomically once any view, framebuffer, shader image, blit, copy,
+    * export, or layout query has observed this resource. While false and
+    * data_valid/invalidated_levels are empty, no descriptor, batch, or
+    * foreign context can have observed the resource's layout or modifier,
+    * so a first full-level CPU upload to a small private 2D texture may
+    * switch its layout in place from GPU_TILED_COMPRESSED to GPU_TILED
+    * without reallocating rsrc->bo or issuing a staging blit.
+    */
+   bool ever_bound;
+   /* True if this private texture was kept uncompressed at creation or
     * converted from compression at runtime by the small/dynamic upload gate.
     * While another context may have seen the resource and this context has an
     * unsignalled server wait (glWaitSync), synchronized CPU uploads route
@@ -2096,6 +2213,13 @@ static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
 {
    return (struct agx_resource *)pctx;
+}
+
+static inline void
+agx_resource_mark_bound(struct agx_resource *rsrc)
+{
+   if (rsrc && !p_atomic_read_relaxed(&rsrc->ever_bound))
+      p_atomic_set(&rsrc->ever_bound, true);
 }
 
 static inline void
@@ -2246,21 +2370,26 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
  * through it.
  *
  * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 only
- * colour. Gen10 has no in-place decompression in Gallium.
+ * colour. M5 does it for shared colour images only: a private one is still
+ * reallocated. G18G has no in-place decompression in Gallium.
  */
 static inline bool
 agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
 {
-   if (!agx_resource_is_shared(rsrc) || !rsrc->layout.compressed ||
-       rsrc->layout.tiling != AIL_TILING_GPU)
+   if (!rsrc->layout.compressed || rsrc->layout.tiling != AIL_TILING_GPU ||
+       (!agx_resource_is_shared(rsrc) && !p_atomic_read(&rsrc->cross_context_image)))
       return false;
 
-   const enum agx_descriptor_generation generation =
-      agx_chip_descriptor_generation(agx_device(rsrc->base.b.screen)->chip);
+   const enum agx_chip chip = agx_device(rsrc->base.b.screen)->chip;
 
-   return agx_gallium_shared_compression_supported(generation) ||
-          (generation == AGX_DESCRIPTOR_GENERATION_9 &&
-           !util_format_is_depth_or_stencil(rsrc->layout.format));
+   if (agx_gallium_shared_compression_supported(
+          agx_chip_descriptor_generation(chip)))
+      return true;
+
+   return agx_gallium_shared_color_decompress_supported(chip) &&
+          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
+          (agx_chip_gen9_color_compression(chip) ||
+           agx_resource_is_shared(rsrc));
 }
 
 static inline bool
@@ -2659,6 +2788,8 @@ agx_cdm_dispatch_upper_bound(void)
           (1 + PIPE_MAX_SHADER_SAMPLER_VIEWS + PIPE_MAX_SHADER_IMAGES);
 }
 
+void agx_m5_flush_tess(struct agx_batch *batch);
+
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch_with_cdm_space(struct agx_context *ctx,
@@ -2697,6 +2828,14 @@ void agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q);
 
 void agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
                              uint64_t increment);
+
+/* Counts without waiting for the GPU, see agx_query::cpu_value */
+static inline void
+agx_query_count_cpu(struct agx_query *query, uint64_t increment)
+{
+   if (query)
+      query->cpu_value += increment;
+}
 
 enum asahi_blitter_op /* bitmask */
 {

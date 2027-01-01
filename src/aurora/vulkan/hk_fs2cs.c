@@ -3391,6 +3391,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          goto out;
       }
    }
+   key.no_compute_cprog = !hk_compute_preamble_enabled(&dev->dev) ? 1 : 0;
    if (use_block_store) {
       if (rt_count == 2 && (rt_ws[0] != rt_ws[1] || rt_hs[0] != rt_hs[1])) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
@@ -3399,8 +3400,6 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       key.block_fmt = (uint8_t)rt_block_fmts[0];
       key.block_fmt1 =
          (uint8_t)(rt_count > 1 ? rt_block_fmts[1] : HK_FS2CS_BLOCK_NONE);
-      key.no_compute_cprog =
-         !agx_dev_native_compute_preamble(&dev->dev) ? 1 : 0;
       if (!hk_fs2cs_block_layout(&key, NULL, NULL)) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
          goto out;
@@ -3750,7 +3749,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       goto out;
    }
 
-   const uint32_t wg_sz = (use_block_store || any_dst_read) ? 16u : 8u;
+   const uint32_t wg_sz = hk_fs2cs_wg_size(&key);
    const uint32_t tile_px = use_block_store ? 32u : wg_sz;
    const int32_t orig_x = use_block_store ? (disp_x0 & ~31)
                         : any_dst_read    ? (disp_x0 & ~15)

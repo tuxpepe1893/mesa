@@ -704,7 +704,7 @@ agx3c_fold_constant_lods(agx_context *ctx)
    if (!has_candidate)
       return;
 
-   agx_instr *stack_defs[1024];
+   agx_instr *stack_defs[128];
    agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                          ? stack_defs
                          : calloc(ctx->alloc, sizeof(*defs));
@@ -772,7 +772,7 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
    agx_compute_liveness(ctx);
 
    const unsigned alloc = ctx->alloc;
-   unsigned stack_uses[1024];
+   unsigned stack_uses[128];
    unsigned *uses = alloc <= ARRAY_SIZE(stack_uses)
                        ? stack_uses
                        : calloc(alloc, sizeof(*uses));
@@ -2332,7 +2332,7 @@ agx_lower_uniform_sources(agx_context *ctx)
    }
 
    const unsigned nr_widened = ctx->alloc;
-   agx_index stack_widened[1024];
+   agx_index stack_widened[64];
    agx_index *widened = NULL;
    if (agx_isa_is_agx3(ctx->key->dev.encoding) && nr_widened) {
       if (nr_widened <= ARRAY_SIZE(stack_widened)) {
@@ -2345,9 +2345,9 @@ agx_lower_uniform_sources(agx_context *ctx)
    const bool m5_widen_fsel =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !ctx->is_preamble && nr_widened > 0;
-   agx_instr *stack_defs[1024];
-   uint32_t stack_uses[1024];
-   bool stack_need_wide[1024];
+   agx_instr *stack_defs[64];
+   uint32_t stack_uses[64];
+   bool stack_need_wide[64];
    agx_instr **defs = NULL;
    uint32_t *uses = NULL;
    bool *need_wide = NULL;
@@ -2426,6 +2426,27 @@ agx_lower_uniform_sources(agx_context *ctx)
                                         nr_widened);
          if (I != orig_I)
             agx3c_uni_diff_uses_replace(&uni_diff_uses, orig_I, I);
+      }
+
+      /* On G18G (AGX3D), zero-extending a 16-bit uniform into a 32-bit GPR
+       * encodes directly as `iadd32 d32, u16.abs, #0` (1 instruction, 0 temp
+       * GPRs) instead of materializing the uniform and zero-extending it. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+          I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
+          !I->saturate && I->dest[0].type == AGX_INDEX_NORMAL &&
+          !I->dest[0].memory && I->dest[0].size == AGX_SIZE_32 &&
+          agx_channels(I->dest[0]) == 1 &&
+          I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
+          !I->src[0].abs && !I->src[0].neg && I->src[0].size == AGX_SIZE_16 &&
+          agx_channels(I->src[0]) == 1 && I->src[0].value < 512) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *add =
+            agx_iadd_to(&b, I->dest[0], agx_abs(I->src[0]), agx_zero(), 0);
+         agx_remove_instruction(I);
+         if (defs && add->dest[0].value < nr_widened)
+            defs[add->dest[0].value] = add;
+         continue;
       }
 
       agx_instr *at = I;

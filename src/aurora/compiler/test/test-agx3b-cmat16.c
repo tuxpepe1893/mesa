@@ -270,6 +270,97 @@ cmat_type(unsigned rows, unsigned cols, enum glsl_base_type elem,
    return glsl_cmat_type(&desc);
 }
 
+/* OpCooperativeMatrixMulAddKHR has value semantics: a second product may
+ * reuse the original C even when splitting the first product in K. */
+static bool
+check_split_muladd_preserves_c(unsigned k, bool alias)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "split muladd preserves C");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *a = nir_local_variable_create(b.impl,
+      cmat_type(16, k, GLSL_TYPE_FLOAT16, SCOPE_SUBGROUP, GLSL_CMAT_USE_A), "a");
+   nir_variable *v = nir_local_variable_create(b.impl,
+      cmat_type(k, 16, GLSL_TYPE_FLOAT16, SCOPE_SUBGROUP, GLSL_CMAT_USE_B), "b");
+   nir_variable *c = nir_local_variable_create(b.impl,
+      cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR), "c");
+   nir_variable *d = alias ? c : nir_local_variable_create(b.impl,
+      c->type, "d");
+   nir_variable *e = alias ? NULL : nir_local_variable_create(b.impl,
+      c->type, "e");
+   nir_deref_instr *ad = nir_build_deref_var(&b, a);
+   nir_deref_instr *vd = nir_build_deref_var(&b, v);
+   nir_deref_instr *cd = nir_build_deref_var(&b, c);
+   nir_deref_instr *dd = nir_build_deref_var(&b, d);
+   nir_deref_instr *ed = alias ? NULL : nir_build_deref_var(&b, e);
+   nir_cmat_construct(&b, &ad->def, nir_imm_float16(&b, 1.0));
+   nir_cmat_construct(&b, &vd->def, nir_imm_float16(&b, 2.0));
+   nir_cmat_construct(&b, &cd->def, nir_imm_float(&b, 7.0));
+   nir_cmat_muladd(&b, &dd->def, &ad->def, &vd->def, &cd->def);
+   if (!alias)
+      nir_cmat_muladd(&b, &ed->def, &ad->def, &vd->def, &cd->def);
+
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_def *stride = nir_imm_int(&b, 16);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 0, GLSL_TYPE_FLOAT)->def,
+                  &cd->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   if (!alias) {
+      nir_cmat_store(&b, &global_ptr(&b, addr, 1024, GLSL_TYPE_FLOAT)->def,
+                     &dd->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_store(&b, &global_ptr(&b, addr, 2048, GLSL_TYPE_FLOAT)->def,
+                     &ed->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   }
+
+   const struct nir_lower_coopmat_args args = {
+      .m_gran = 16, .n_gran = 16, .k_gran = 16,
+   };
+   bool progress = nir_lower_cooperative_matrix_flexible_dimensions(b.shader,
+                                                                    &args);
+   nir_validate_shader(b.shader, "split muladd C liveness");
+   bool ok = progress == (k > 16);
+   unsigned products = 0, stores = 0;
+   const unsigned splits = k / 16;
+   nir_variable *partial = NULL;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
+            unsigned tile = products % splits;
+            nir_variable *out = products < splits ? d : e;
+            nir_variable *dst = nir_intrinsic_get_var(intr, 0);
+            nir_variable *src = nir_intrinsic_get_var(intr, 3);
+            ok &= src == (tile == 0 ? c : partial);
+            if (tile == splits - 1) {
+               ok &= dst == out;
+            } else if (tile == 0) {
+               partial = dst;
+               ok &= partial && (alias ||
+                  (partial != c && partial != d && partial != e));
+            } else {
+               ok &= dst == partial;
+            }
+            products++;
+         } else if (intr->intrinsic == nir_intrinsic_cmat_store) {
+            nir_variable *src = nir_intrinsic_get_var(intr, 1);
+            ok &= src == (stores == 0 ? c : stores == 1 ? d : e);
+            stores++;
+         }
+      }
+   }
+   ok &= products == splits * (alias ? 1 : 2);
+   ok &= stores == (alias ? 1 : 3);
+   if (!ok)
+      fprintf(stderr, "FAIL split muladd C liveness K=%u alias=%d\n", k, alias);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 static nir_function *
 make_add_combine_fn(nir_shader *nir, enum glsl_base_type elem)
 {
@@ -627,6 +718,138 @@ run_cmat2_workgroup_muladd(unsigned threads, unsigned n, unsigned k,
    /* Each subgroup computes its share of the product in 8x8x8 tiles. */
    unsigned count = (32 / 8) * (n / 8) * (k / 8) / (threads / 32);
    bool ok = compile_g18g_cmat2(b.shader, name, AGX3_MN_f32matmad8x8, count);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static unsigned
+count_agx3c_mn(const struct agx_shader_part *part,
+               enum agx3_mnemonic expected_mn)
+{
+   unsigned matches = 0;
+   uint64_t f[AGX3_MAX_FIELDS];
+   const uint8_t *bin = (const uint8_t *)part->binary;
+   for (unsigned off = 0; off + 2 <= part->info.binary_size;) {
+      const signed len =
+         agx3c_instr_length(bin + off, part->info.binary_size - off, NULL);
+      if (len <= 0)
+         break;
+      if (agx3_decode(&agx3c_table, bin + off, (unsigned)len, expected_mn, f) >=
+          0)
+         matches++;
+      off += (unsigned)len;
+   }
+   return matches;
+}
+
+static bool
+run_m5_workgroup_gemm16(unsigned threads, unsigned m, unsigned n, unsigned k,
+                        unsigned want_sg_m, unsigned want_sg_n,
+                        enum glsl_base_type a_type, enum glsl_base_type b_type,
+                        enum glsl_base_type c_type, nir_cmat_signed signed_mask,
+                        bool saturate, enum agx3_mnemonic expected_mn,
+                        bool expect_supported, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = threads;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_deref_instr *da = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat_type(m, k, a_type, SCOPE_WORKGROUP, GLSL_CMAT_USE_A),
+             "a"));
+   nir_deref_instr *db = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat_type(k, n, b_type, SCOPE_WORKGROUP, GLSL_CMAT_USE_B),
+             "b"));
+   nir_deref_instr *dc = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl,
+             cmat_type(m, n, c_type, SCOPE_WORKGROUP, GLSL_CMAT_USE_ACCUMULATOR),
+             "c"));
+   nir_deref_instr *dd = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl,
+             cmat_type(m, n, c_type, SCOPE_WORKGROUP, GLSL_CMAT_USE_ACCUMULATOR),
+             "d"));
+
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_def *stride = nir_imm_int(&b, n);
+   nir_cmat_load(&b, &da->def, &global_ptr(&b, addr, 0, a_type)->def,
+                 nir_imm_int(&b, k),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &db->def, &global_ptr(&b, addr, 4096, b_type)->def, stride,
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &dc->def, &global_ptr(&b, addr, 8192, c_type)->def, stride,
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_muladd(&b, &dd->def, &da->def, &db->def, &dc->def,
+                   .saturate = saturate, .cmat_signed_mask = signed_mask);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 16384, c_type)->def, &dd->def,
+                  stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   unsigned wg_sg_m = 1, wg_sg_n = 1;
+   bool pairing = false;
+   bool split = agx_nir_lower_cmat_dimensions(b.shader, &wg_sg_m, &wg_sg_n,
+                                              &pairing, true, false);
+   if (split) {
+      NIR_PASS(_, b.shader, nir_opt_deref);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, nir_remove_dead_variables,
+               nir_var_function_temp | nir_var_shader_temp, NULL);
+   }
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat_tensor, pairing, wg_sg_m, wg_sg_n,
+            false);
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat_calls, false);
+   bool supported = agx_nir_cmat_supported(b.shader);
+   if (supported != expect_supported) {
+      fprintf(stderr, "%s: supported=%d expected %d (grid %ux%u)\n", name,
+              supported, expect_supported, wg_sg_m, wg_sg_n);
+      ralloc_free(b.shader);
+      return false;
+   }
+   if (!expect_supported) {
+      printf("PASS %s (M5 rejected)\n", name);
+      ralloc_free(b.shader);
+      return true;
+   }
+
+   bool ok = wg_sg_m == want_sg_m && wg_sg_n == want_sg_n;
+   if (!ok) {
+      fprintf(stderr, "%s: grid %ux%u expected %ux%u\n", name, wg_sg_m, wg_sg_n,
+              want_sg_m, want_sg_n);
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   ok = agx_nir_lower_cmat(b.shader, true, false, true, false);
+   nir_validate_shader(b.shader, "after M5 workgroup gemm16 lowering");
+   if (ok) {
+      NIR_PASS(_, b.shader, nir_lower_compute_system_values, NULL);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_global,
+               nir_address_format_64bit_global);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {0};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+      key.no_preamble = true;
+      struct agx_shader_part part = {0};
+      ok = agx_compile_shader_nir(b.shader, &key, &part) && part.binary;
+      if (ok) {
+         unsigned want = (m / 16) * (n / 16) * (k / 16) / (threads / 32);
+         unsigned got = count_agx3c_mn(&part, expected_mn);
+         unsigned fallback8 = count_agx3c_mn(&part, AGX3_MN_f32matmad8x8);
+         if (got != want || fallback8 != 0) {
+            fprintf(stderr, "%s: got %u GEMM16 (want %u), %u matmad8\n", name,
+                    got, want, fallback8);
+            ok = false;
+         }
+      }
+      free(part.binary);
+   }
+   printf("%s %s (G17G)\n", ok ? "PASS" : "FAIL", name);
    ralloc_free(b.shader);
    return ok;
 }
@@ -1738,6 +1961,10 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    bool pass = true;
+   for (unsigned k = 16; k <= 48; k += 16) {
+      pass &= check_split_muladd_preserves_c(k, false);
+      pass &= check_split_muladd_preserves_c(k, true);
+   }
    pass &= check_e4m3_columns(false);
    pass &= check_e4m3_columns(true);
    pass &= run(GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT, true, 32,
@@ -1767,6 +1994,43 @@ main(void)
       pass &= run_cmat2_workgroup_muladd(wg, n, 16, GLSL_TYPE_FLOAT_E5M2,
                                          GLSL_TYPE_FLOAT_E4M3FN, "cmat2 e5m2 x e4m3");
    }
+   /* M5 (AGX3C) workgroup-scope 16x16 GEMM: 32x16@64, 32x32@128, 64x32@256
+    * lower to native fGeMM16x16x16 and iGeMM16x16x16 without 8x8 fallback. */
+   const nir_cmat_signed all_signed =
+      NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED | NIR_CMAT_C_SIGNED |
+      NIR_CMAT_RESULT_SIGNED;
+   const nir_cmat_signed a_signed =
+      NIR_CMAT_A_SIGNED | NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
+   pass &= run_m5_workgroup_gemm16(64, 32, 16, 16, 2, 1, GLSL_TYPE_FLOAT16,
+                                   GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT, 0, false,
+                                   AGX3_MN_fGeMM16x16x16, true,
+                                   "m5 wg 32x16@64 f16");
+   pass &= run_m5_workgroup_gemm16(128, 32, 32, 16, 2, 2, GLSL_TYPE_FLOAT16,
+                                   GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT, 0, false,
+                                   AGX3_MN_fGeMM16x16x16, true,
+                                   "m5 wg 32x32@128 f16");
+   pass &= run_m5_workgroup_gemm16(256, 64, 32, 16, 4, 2, GLSL_TYPE_FLOAT16,
+                                   GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT, 0, false,
+                                   AGX3_MN_fGeMM16x16x16, true,
+                                   "m5 wg 64x32@256 f16");
+   pass &= run_m5_workgroup_gemm16(64, 32, 16, 16, 2, 1, GLSL_TYPE_INT8,
+                                   GLSL_TYPE_INT8, GLSL_TYPE_INT, all_signed,
+                                   false, AGX3_MN_iGeMM16x16x16, true,
+                                   "m5 wg 32x16@64 s8");
+   pass &= run_m5_workgroup_gemm16(128, 32, 32, 16, 2, 2, GLSL_TYPE_INT8,
+                                   GLSL_TYPE_UINT8, GLSL_TYPE_INT, a_signed,
+                                   true, AGX3_MN_iGeMM16x16x16, true,
+                                   "m5 wg 32x32@128 s8xu8 sat");
+   pass &= run_m5_workgroup_gemm16(256, 64, 32, 16, 4, 2, GLSL_TYPE_UINT8,
+                                   GLSL_TYPE_UINT8, GLSL_TYPE_UINT, 0, false,
+                                   AGX3_MN_iGeMM16x16x16, true,
+                                   "m5 wg 64x32@256 u8");
+   /* 32x16@128 cannot fit 16x16 subgroup tiles and must refuse INT8 rather
+    * than falling back to 8x8. */
+   pass &= run_m5_workgroup_gemm16(128, 32, 16, 16, 1, 1, GLSL_TYPE_INT8,
+                                   GLSL_TYPE_INT8, GLSL_TYPE_INT, all_signed,
+                                   false, AGX3_MN_iGeMM16x16x16, false,
+                                   "m5 wg 32x16@128 s8 refused");
    pass &= check_workgroup_scratch();
    const nir_cmat_reduce all = NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN;
    for (unsigned t = 0; t < 2; ++t) {

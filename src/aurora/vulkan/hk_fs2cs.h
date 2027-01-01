@@ -558,6 +558,27 @@ hk_fs2cs_key_uses_block_store(const struct hk_fs2cs_key *key)
           key->block_fmt1 != HK_FS2CS_BLOCK_NONE;
 }
 
+/* On AGX3 devices without native compute CProg preambles (e.g. G18G), hoist
+ * the dispatch-uniform vertex shader, triangle setup, full-cover test, and
+ * affine varying planes into thread-0 workgroup shared memory using 16x16
+ * workgroups so the remaining 7 of 8 warps skip setup ALU and avoid carrying
+ * setup/slow-path values in GPRs across the fast shading path. */
+static inline bool
+hk_fs2cs_wg_hoist_setup(const struct hk_fs2cs_key *key)
+{
+   return key->no_compute_cprog && !hk_fs2cs_key_uses_block_store(key) &&
+          key->num_verts != HK_FS2CS_NUM_VERTS_MULTI_TRI;
+}
+
+static inline uint32_t
+hk_fs2cs_wg_size(const struct hk_fs2cs_key *key)
+{
+   return (hk_fs2cs_key_uses_block_store(key) || key->needs_dst_read ||
+           hk_fs2cs_wg_hoist_setup(key))
+             ? 16u
+             : 8u;
+}
+
 /* Compute per-RT byte offsets within a 32x32 AGX3B compute imageblock tile
  * and total per-pixel imageblock stride (<= HK_FS2CS_BLOCK_STORE_MAX_STRIDE_B
  * so 4 concurrent workgroups fit within the 64 KiB core SRAM budget). */

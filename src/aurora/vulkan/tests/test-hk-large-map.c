@@ -63,7 +63,7 @@ __typeof__(agx_bo_bind) __real_agx_bo_bind;
 __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
-__typeof__(hk_get_free_swap_memory) __wrap_hk_get_free_swap_memory;
+__typeof__(hk_get_free_memory) __wrap_hk_get_free_memory;
 
 static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
 static uint64_t fake_total = UINT64_C(32) * 1024 * MIB;
@@ -83,8 +83,9 @@ __wrap_os_get_total_physical_memory(uint64_t *size)
 }
 
 bool
-__wrap_hk_get_free_swap_memory(uint64_t *swap_free)
+__wrap_hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
 {
+   *free_ram = 0;
    *swap_free = 0;
    return true;
 }

@@ -7905,6 +7905,96 @@ test_image_barrier_execution_scope(void)
    }
 }
 
+/* The latest command on a subqueue that a half of a render waits for, by its
+ * ordinal on the queue; 0 for none. base: those submitted before it. */
+static uint64_t
+wait_ordinal(const struct hk_cs *cs, unsigned sq, bool vertex, uint64_t base)
+{
+   const uint16_t barrier = vertex ? cs->sync.resolved.barrier_ta[sq]
+                                   : cs->sync.resolved.barrier[sq];
+   const uint64_t prior = vertex ? cs->sync.resolved.prior_ta[sq]
+                                 : cs->sync.resolved.prior[sq];
+   return MAX2(prior,
+               barrier == DRM_ASAHI_BARRIER_NONE ? 0 : base + barrier);
+}
+
+/* A fill that replaces a deferred clear-only render pass is recorded after the
+ * barriers that followed the pass, so it gets a dependency of its own. */
+static void
+test_flushed_fills_barrier(void)
+{
+   const VkRect2D area = {{0, 0}, {256, 128}};
+   int first = 1, cleared = 2, unrelated = 3;
+
+   enum { UNRELATED, ATTACHES, LATER_BARRIER, NUM_NEXT };
+   static const char *const names[NUM_NEXT] = {
+      "unrelated attachment", "cleared attachment", "later barrier"};
+
+   for (unsigned i = 0; i < 2 * 2 * NUM_NEXT; ++i) {
+      const bool attachment_only = i & 1, same_cmd = i & 2;
+      const unsigned next = i / 4;
+      struct hk_queue *q = new_queue(true);
+      q->sync.load_hazard_frag = true;
+      q->drm.timeline_value = 1;
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &first, 0, 0, 1, 256, 128, area, false, true);
+      hk_sync_pass_footprints_done(cmd);
+      add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Nothing orders later work after this dispatch, but the fill follows it
+       * on the compute subqueue. */
+      add(cmd, true);
+
+      const struct list_head *before = cmd->control_streams.prev;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      add(cmd, true);
+      hk_sync_flushed_fill(cmd, before, &cleared, 256, 128);
+      cmd->sync.kind_override = 0;
+      hk_sync_flushed_fills_barrier(cmd, attachment_only);
+
+      struct hk_cmd_buffer *cmd2 = same_cmd ? cmd : color_att_cmd();
+      if (next == LATER_BARRIER) {
+         const VkMemoryBarrier2 b = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &b,
+         };
+         hk_sync_pipeline_barrier_info(cmd2, &dep, true);
+      }
+      hk_sync_begin_rendering(cmd2, false);
+      hk_sync_pass_footprint(cmd2, next == ATTACHES ? &cleared : &unrelated, 0,
+                             0, 1, 256, 128, area, false, true);
+      hk_sync_pass_footprints_done(cmd2);
+      struct hk_cs *render = add(cmd2, false);
+      hk_sync_end_rendering(cmd2, false);
+
+      bool resolved = submit(q, cmd);
+      if (!same_cmd) {
+         q->drm.timeline_value = 2;
+         resolved &= submit(q, cmd2);
+      }
+      const uint64_t base = same_cmd ? 0 : 2;
+      const uint64_t whole = wait_ordinal(render, HK_SYNC_CDM, false, base);
+      const uint64_t vertex = wait_ordinal(render, HK_SYNC_CDM, true, base);
+      const bool tiles_first = attachment_only && next == UNRELATED;
+      char name[128];
+      snprintf(name, sizeof(name), "flushed fill, %s, %s, %s", names[next],
+               attachment_only ? "attachment-only" : "visible to shaders",
+               same_cmd ? "same command buffer" : "next submission");
+      T(name, resolved && whole == 2 && vertex == (tiles_first ? 0 : 2));
+   }
+}
+
 static void
 test_explicit_barrier_narrowing(void)
 {
@@ -23702,6 +23792,179 @@ test_uab_set_mask_and_cdm_write_bloom_ta(void)
    }
 }
 
+static void
+test_forget_stream_cross_sq_masks(void)
+{
+   /* 1. dep_forget_stream() forgetting a VDM stream must populate
+    * req_mask[HK_SYNC_CDM] when a transitive CDM dependency is merged into
+    * st->req[k][HK_SYNC_CDM] under masks_tracked == true. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      T("forget_stream VDM->CDM starts with masks_tracked",
+        cmd->sync.masks_tracked);
+
+      cmd->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x0 = add(cmd, true);
+      cmd->sync.kind_override = 0;
+
+      /* Render r1 waits on CDM stream x0 via pass_pre_gfx_wait, leaving
+       * st->req and req_mask[CDM] completely empty. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_note_pass_pre_gfx_wait(cmd, x0);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("VDM r1 records CDM cut on x0 with empty req_mask[CDM]",
+        r1->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           cmd->sync.req_mask[HK_SYNC_CDM] == 0);
+
+      hk_sync_after_stream(cmd, r1, HK_SYNC_COMPUTE);
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("pre-forget req[COMPUTE][VDM] points at r1 while req_mask[CDM] lacks COMPUTE",
+        cmd->sync.req[comp_k][HK_SYNC_VDM].cut == r1 &&
+           cmd->sync.req[comp_k][HK_SYNC_CDM].cut == NULL &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) == 0);
+
+      hk_sync_forget_stream(cmd, r1);
+      list_del(&r1->node);
+
+      T("forget_stream VDM->CDM sets req_mask[CDM] for COMPUTE",
+        cmd->sync.req[comp_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) != 0);
+
+      /* Chaining barrier with last[COMPUTE][CDM] == NULL relies solely on
+       * barrier_source_dependencies_from_req() / req_mask[CDM]. */
+      mem_bar_ta(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
+      T("chained barrier sees transitive CDM cut after VDM forget",
+        cmd->sync.req[frag_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_GFX_FRAG) != 0);
+
+      /* Direct consumers via req_collect_mask() also see x0. */
+      struct hk_cs *c2 = add(cmd, true);
+      struct hk_cs *r2 = add(cmd, false);
+      T("req_collect_mask sees transitive CDM cut on COMPUTE and FRAG",
+        c2->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           r2->sync.dep[HK_SYNC_CDM].cut == x0);
+   }
+
+   /* 2. dep_forget_stream() forgetting a CDM stream must populate
+    * req_mask[HK_SYNC_VDM] when a transitive VDM dependency is merged into
+    * st->req[k][HK_SYNC_VDM] under masks_tracked == true. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      T("forget_stream CDM->VDM starts with masks_tracked",
+        cmd->sync.masks_tracked);
+
+      /* Render r0 followed by a post_gfx CDM stream c1 waiting on r0 leaves
+       * req_mask[VDM] == 0. */
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *r0 = test_alloc(sizeof(*r0));
+      r0->type = HK_CS_VDM;
+      list_addtail(&r0->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, r0, &cmd->current_cs.gfx, false);
+      cmd->current_cs.gfx = r0;
+
+      cmd->sync.kind_override = HK_SYNC_STAMP;
+      struct hk_cs *c1 = test_alloc(sizeof(*c1));
+      c1->type = HK_CS_CDM;
+      list_addtail(&c1->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, c1, &cmd->current_cs.post_gfx, true);
+      cmd->sync.kind_override = 0;
+      cmd->current_cs.post_gfx = NULL;
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+      T("post_gfx CDM c1 records VDM cut on r0 with empty req_mask[VDM]",
+        c1->sync.dep[HK_SYNC_VDM].cut == r0 &&
+           cmd->sync.req_mask[HK_SYNC_VDM] == 0);
+
+      hk_sync_after_stream(cmd, c1, HK_SYNC_XFER);
+      const unsigned xfer_k = util_logbase2(HK_SYNC_XFER);
+      T("pre-forget req[XFER][CDM] points at c1 while req_mask[VDM] lacks XFER",
+        cmd->sync.req[xfer_k][HK_SYNC_CDM].cut == c1 &&
+           cmd->sync.req[xfer_k][HK_SYNC_VDM].cut == NULL &&
+           (cmd->sync.req_mask[HK_SYNC_VDM] & HK_SYNC_XFER) == 0);
+
+      hk_sync_forget_stream(cmd, c1);
+      list_del(&c1->node);
+
+      T("forget_stream CDM->VDM sets req_mask[VDM] for XFER",
+        cmd->sync.req[xfer_k][HK_SYNC_VDM].cut == r0 &&
+           (cmd->sync.req_mask[HK_SYNC_VDM] & HK_SYNC_XFER) != 0);
+
+      /* Chaining barrier with last[XFER][VDM] == NULL relies on req_mask[VDM]. */
+      mem_bar_ta(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("chained barrier sees transitive VDM cut after CDM forget",
+        cmd->sync.req[comp_k][HK_SYNC_VDM].cut == r0 &&
+           (cmd->sync.req_mask[HK_SYNC_VDM] & HK_SYNC_COMPUTE) != 0);
+
+      struct hk_cs *c2 = add(cmd, true);
+      T("req_collect_mask sees transitive VDM cut after CDM forget",
+        c2->sync.dep[HK_SYNC_VDM].cut == r0);
+   }
+
+   /* 3. dep_vdm_ta_forget_stream() (sq == HK_SYNC_VDM) must set
+    * req_mask[HK_SYNC_CDM] |= HK_SYNC_COMPUTE when forgetting the VDM stream
+    * named by req_cdm_vdm_ta merges a transitive CDM cut into
+    * st->req[COMPUTE][HK_SYNC_CDM]. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      T("forget_stream req_cdm_vdm_ta starts with masks_tracked",
+        cmd->sync.masks_tracked);
+
+      cmd->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x0 = add(cmd, true);
+      cmd->sync.kind_override = 0;
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_note_pass_pre_gfx_wait(cmd, x0);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("TA render r1 records CDM cut on x0 with empty req_mask[CDM]",
+        r1->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           cmd->sync.req_mask[HK_SYNC_CDM] == 0);
+
+      cmd->sync.req_cdm_vdm_ta.cut = r1;
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("pre-forget req_cdm_vdm_ta points at r1 while req_mask[CDM] lacks COMPUTE",
+        cmd->sync.req_cdm_vdm_ta.cut == r1 &&
+           cmd->sync.req[comp_k][HK_SYNC_CDM].cut == NULL &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) == 0);
+
+      hk_sync_forget_stream(cmd, r1);
+      list_del(&r1->node);
+
+      T("dep_vdm_ta_forget_stream populates req[COMPUTE][CDM] and req_mask[CDM]",
+        cmd->sync.req[comp_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) != 0);
+
+      /* Chaining barrier with last[COMPUTE][CDM] == NULL must observe x0. */
+      mem_bar_ta(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
+      T("chained barrier sees transitive CDM cut from req_cdm_vdm_ta forget",
+        cmd->sync.req[frag_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_GFX_FRAG) != 0);
+
+      struct hk_cs *c2 = add(cmd, true);
+      struct hk_cs *r2 = add(cmd, false);
+      T("req_collect_mask sees transitive CDM cut from req_cdm_vdm_ta forget",
+        c2->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           r2->sync.dep[HK_SYNC_CDM].cut == x0);
+   }
+}
+
 int
 main(void)
 {
@@ -25759,6 +26022,7 @@ main(void)
    }
    run_test(test_color_att_only_barrier_narrowing);
    run_test(test_explicit_barrier_narrowing);
+   run_test(test_flushed_fills_barrier);
    run_test(test_barrier_chain_stages);
    run_test(test_vertex_half_chains);
    run_test(test_chain_after_left_out_work);
@@ -25799,6 +26063,7 @@ main(void)
    run_test(test_general_cdm_ro_and_att_vdm_narrowing);
    run_test(test_compute_ta_barriers);
    run_test(test_uab_set_mask_and_cdm_write_bloom_ta);
+   run_test(test_forget_stream_cross_sq_masks);
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

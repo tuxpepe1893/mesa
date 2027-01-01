@@ -49,8 +49,9 @@
  * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
  * anonymous pages that kswapd has not yet reclaimed under default
  * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
- * with conservative SwapFree credit (capped for ~2:1 zram compression and
- * withheld below the reserve / 8 physical RAM floor) so allocations are not
+ * with conservative SwapFree credit (capped at two-thirds for zram/wkdm
+ * compression, tapered smoothly between reserve / 64 and reserve / 256, and
+ * withheld completely at or below reserve / 256) so allocations are not
  * rejected prematurely while swap remains unused.
  */
 #define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)
@@ -106,13 +107,13 @@ hk_system_memory_fits(uint64_t size)
    }
 
    const bool ram_fits =
-      hk_system_memory_budget_allows(size, available, 0, total_ram);
+      hk_system_memory_budget_allows(size, available, 0, 0, total_ram);
    bool fits = ram_fits;
    if (!ram_fits) {
-      uint64_t swap_free;
-      if (hk_get_free_swap_memory(&swap_free) && swap_free > 0)
-         fits = hk_system_memory_budget_allows(size, available, swap_free,
-                                               total_ram);
+      uint64_t free_ram, swap_free;
+      if (hk_get_free_memory(&free_ram, &swap_free) && swap_free > 0)
+         fits = hk_system_memory_budget_allows(size, available, free_ram,
+                                               swap_free, total_ram);
    }
 
    simple_mtx_lock(&hk_meminfo_cache_lock);
@@ -122,8 +123,8 @@ hk_system_memory_fits(uint64_t size)
       hk_meminfo_cache_valid = true;
    } else {
       /* Never cache swap-backed or refused admissions: re-check live
-       * MemAvailable and SwapFree on the next allocation so drops below the
-       * physical RAM floor and BO-cache eviction retries stay accurate. */
+       * MemAvailable, MemFree and SwapFree on the next allocation so drops
+       * below the physical floor and BO-cache eviction retries stay accurate. */
       hk_meminfo_cache_valid = false;
    }
    simple_mtx_unlock(&hk_meminfo_cache_lock);
@@ -969,6 +970,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    rb_tree_init(&mem->buffer_va_binds);
    list_inithead(&mem->sparse_direct_binds);
    hk_device_memory_init_linear_alias(mem);
+   rb_tree_init(&mem->g17p_storage_mem_binds);
    if (dedicated_info)
       mem->dedicated_buffer = dedicated_info->buffer;
 
@@ -1552,7 +1554,7 @@ hk_cover_addressable_rejected(const struct hk_device *dev)
    return p_atomic_read(&dev->cover_physical_writes) && !dev->cover_notes;
 }
 
-void
+ATTRIBUTE_NOINLINE void
 hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                     uint64_t size, enum hk_cover_write_cause cause)
 {
@@ -1617,6 +1619,12 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
       mem->cover_writes_gen++;
    }
    ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
+   const uint64_t fseq = __atomic_load_n(&mem->cover_fast_seq, __ATOMIC_RELAXED);
+   __atomic_store_n(&mem->cover_fast_seq, fseq + UINT64_C(1), __ATOMIC_RELAXED);
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+   __atomic_store_n(&mem->cover_fast_lo, offset, __ATOMIC_RELAXED);
+   __atomic_store_n(&mem->cover_fast_hi, hi, __ATOMIC_RELAXED);
+   __atomic_store_n(&mem->cover_fast_seq, fseq + UINT64_C(2), __ATOMIC_RELEASE);
    simple_mtx_unlock(&mem->shader_reach.lock);
 }
 

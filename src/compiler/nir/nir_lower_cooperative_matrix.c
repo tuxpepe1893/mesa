@@ -26,8 +26,8 @@ struct split_info {
    struct hash_table *split_mats;
    nir_deref_instr **reduce_temp_derefs;
    nir_deref_instr **deref_scratch;
-   struct util_dynarray reduce_temp_vars;
-   unsigned reduce_temp_idx;
+   struct util_dynarray split_temp_vars;
+   unsigned split_temp_idx;
    struct util_dynarray per_elem_calls;
    unsigned per_elem_call_idx;
    nir_cf_if_pool robust_if_pool;
@@ -534,6 +534,19 @@ split_cmat_scalar_op(nir_builder *b,
    return true;
 }
 
+static nir_deref_instr *
+attach_split_temp(nir_builder *b, nir_function_impl *impl,
+                  struct split_info *info, const struct glsl_type *type)
+{
+   assert(info->split_temp_idx <
+          util_dynarray_num_elements(&info->split_temp_vars, nir_variable *));
+   nir_variable *var = *util_dynarray_element(
+      &info->split_temp_vars, nir_variable *, info->split_temp_idx++);
+   assert(var->type == type);
+   nir_function_impl_add_variable(impl, var);
+   return nir_build_deref_var(b, var);
+}
+
 static bool
 split_cmat_muladd(nir_builder *b,
                   nir_function_impl *impl,
@@ -579,15 +592,24 @@ split_cmat_muladd(nir_builder *b,
          nir_deref_instr *dst_deref = result_split ? recreate_derefs(b, &intr->src[0], result_split->split_vars[idx], info) : nir_src_as_deref(intr->src[0]);
          nir_deref_instr *c_deref = c_split ? recreate_derefs(b, &intr->src[3], c_split->split_vars[idx], info) : nir_src_as_deref(intr->src[3]);
 
+         /* Intermediate products must not overwrite the input accumulator.
+          * C may remain live after this operation, even when K is split. */
+         nir_deref_instr *partial = NULL;
+         if (k_splits > 1) {
+            b->cursor = nir_before_instr(instr);
+            partial = attach_split_temp(b, impl, info, c_deref->type);
+         }
+
          for (unsigned k = 0; k < k_splits; k++) {
             unsigned a_idx = m * k_splits + k;
             unsigned b_idx = k * n_splits + n;
             nir_deref_instr *a_deref = a_split ? recreate_derefs(b, &intr->src[1], a_split->split_vars[a_idx], info) : nir_src_as_deref(intr->src[1]);
             nir_deref_instr *b_deref = b_split ? recreate_derefs(b, &intr->src[2], b_split->split_vars[b_idx], info) : nir_src_as_deref(intr->src[2]);
-            nir_deref_instr *k_dst_deref = k == k_splits - 1 ? dst_deref : c_deref;
+            nir_deref_instr *k_dst_deref = k == k_splits - 1 ? dst_deref : partial;
+            nir_deref_instr *k_c_deref = k == 0 ? c_deref : partial;
             b->cursor = nir_before_instr(instr);
 
-            nir_cmat_muladd(b, &k_dst_deref->def, &a_deref->def, &b_deref->def, &c_deref->def,
+            nir_cmat_muladd(b, &k_dst_deref->def, &a_deref->def, &b_deref->def, &k_c_deref->def,
                             .saturate = nir_intrinsic_saturate(intr),
                             .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
          }
@@ -802,14 +824,7 @@ split_cmat_call_reduce(nir_builder *b,
       if (dst_split)
          temp_type = glsl_without_array(dst_split->split_vars[0]->type);
       for (unsigned i = 0; i < src_splits; i++) {
-         assert(info->reduce_temp_idx <
-                util_dynarray_num_elements(&info->reduce_temp_vars,
-                                           nir_variable *));
-         nir_variable *temp_var = *util_dynarray_element(
-            &info->reduce_temp_vars, nir_variable *, info->reduce_temp_idx++);
-         assert(temp_var->type == temp_type);
-         nir_function_impl_add_variable(impl, temp_var);
-         temp_derefs[i] = nir_build_deref_var(b, temp_var);
+         temp_derefs[i] = attach_split_temp(b, impl, info, temp_type);
       }
 
       /* reduce each individual src matrix */
@@ -1264,6 +1279,26 @@ add_est_instrs(uint64_t *est, uint64_t add)
 }
 
 static bool
+prepare_split_temps(nir_shader *shader, struct split_info *info,
+                    const struct glsl_type *type, const char *name,
+                    unsigned count)
+{
+   for (unsigned i = 0; i < count; i++) {
+      nir_variable *var = nir_local_variable_create_detached(shader, type, name);
+      if (!var)
+         return false;
+      nir_variable **slot =
+         util_dynarray_grow(&info->split_temp_vars, nir_variable *, 1);
+      if (!slot) {
+         nir_variable_destroy_detached(shader, var);
+         return false;
+      }
+      *slot = var;
+   }
+   return true;
+}
+
+static bool
 plan_split_impl(nir_shader *shader, nir_function_impl *impl,
                 struct split_info *info, unsigned *num_robust_ifs_out,
                 unsigned *est_instrs_out)
@@ -1273,7 +1308,7 @@ plan_split_impl(nir_shader *shader, nir_function_impl *impl,
    const uint64_t depth = MAX2(info->max_deref_depth, 1u);
 
    /* Walk in the exact same reverse order as split_matrix_impl() so
-    * pre-created reduction temporaries and per-element call instructions line
+    * pre-created split temporaries and per-element call instructions line
     * up 1:1 with consumption.
     */
    nir_foreach_block_reverse(block, impl) {
@@ -1381,6 +1416,17 @@ plan_split_impl(nir_shader *shader, nir_function_impl *impl,
                   uint64_t mn = (uint64_t)m_splits * n_splits;
                   if (!add_est_instrs(&est, mn * (2 * depth + (uint64_t)k_splits * (2 * depth + 2))))
                      return false;
+                  /* Reserve a detached accumulator and its deref per output
+                   * tile before publishing any changes to the shader. */
+                  if (k_splits > 1) {
+                     const struct glsl_type *type =
+                        c ? glsl_without_array(c->new_type)
+                          : nir_src_as_deref(intr->src[3])->type;
+                     if (!add_est_instrs(&est, mn) ||
+                         !prepare_split_temps(shader, info, type,
+                                              "cmat_muladd_partial", (unsigned)mn))
+                        return false;
+                  }
                }
                break;
             }
@@ -1434,20 +1480,9 @@ plan_split_impl(nir_shader *shader, nir_function_impl *impl,
                   const struct glsl_type *temp_type =
                      dst ? glsl_without_array(dst->new_type)
                          : nir_src_as_deref(call->params[0])->type;
-                  for (unsigned i = 0; i < src_splits; i++) {
-                     nir_variable *tv = nir_local_variable_create_detached(
-                        shader, temp_type, "reduce_split_srcs");
-                     if (!tv)
-                        return false;
-                     nir_variable **slot =
-                        util_dynarray_grow(&info->reduce_temp_vars,
-                                           nir_variable *, 1);
-                     if (!slot) {
-                        nir_variable_destroy_detached(shader, tv);
-                        return false;
-                     }
-                     *slot = tv;
-                  }
+                  if (!prepare_split_temps(shader, info, temp_type,
+                                           "reduce_split_srcs", src_splits))
+                     return false;
                   if (!add_est_instrs(&est, (uint64_t)src_splits * (depth + 5) +
                                             (uint64_t)dst_splits * (depth + 2)))
                      return false;
@@ -1579,7 +1614,7 @@ destroy_detached_split_vars(nir_shader *shader, struct split_info *info)
          }
       }
    }
-   util_dynarray_foreach(&info->reduce_temp_vars, nir_variable *, vp)
+   util_dynarray_foreach(&info->split_temp_vars, nir_variable *, vp)
       nir_variable_destroy_detached(shader, *vp);
    util_dynarray_foreach(&info->per_elem_calls, nir_cmat_call_instr *, cp)
       nir_instr_destroy_detached(&(*cp)->instr);
@@ -1632,7 +1667,7 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
 
    struct split_info split_info = {
       .split_mats = split_mats,
-      .reduce_temp_vars = UTIL_DYNARRAY_INIT,
+      .split_temp_vars = UTIL_DYNARRAY_INIT,
       .per_elem_calls = UTIL_DYNARRAY_INIT,
       .m_gran = args->m_gran,
       .n_gran = args->n_gran,
@@ -1710,14 +1745,14 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
    }
 
    progress = split_matrix_impl(impl, &split_info);
-   assert(split_info.reduce_temp_idx ==
-          util_dynarray_num_elements(&split_info.reduce_temp_vars,
+   assert(split_info.split_temp_idx ==
+          util_dynarray_num_elements(&split_info.split_temp_vars,
                                      nir_variable *));
    assert(split_info.per_elem_call_idx ==
           util_dynarray_num_elements(&split_info.per_elem_calls,
                                      nir_cmat_call_instr *));
    nir_cf_if_pool_fini(&split_info.robust_if_pool);
-   util_dynarray_fini(&split_info.reduce_temp_vars);
+   util_dynarray_fini(&split_info.split_temp_vars);
    util_dynarray_fini(&split_info.per_elem_calls);
    ralloc_free(mem_ctx);
    return progress;
@@ -1725,7 +1760,7 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
 fail_oom:
    destroy_detached_split_vars(shader, &split_info);
    nir_cf_if_pool_fini(&split_info.robust_if_pool);
-   util_dynarray_fini(&split_info.reduce_temp_vars);
+   util_dynarray_fini(&split_info.split_temp_vars);
    util_dynarray_fini(&split_info.per_elem_calls);
    ralloc_free(mem_ctx);
    if (oom)

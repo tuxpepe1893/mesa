@@ -513,9 +513,11 @@ if with_tests
     'tests/u_dl_test.cpp',
     'tests/u_idalloc_test.cpp',
     'tests/u_idalloc_sparse_rollover_test.cpp',
+    'tests/u_job_queue_accounting_test.cpp',
     'tests/u_memstream_test.cpp',
     'tests/u_printf_test.cpp',
     'tests/u_qsort_test.cpp',
+    'tests/u_queue_test.cpp',
     'tests/u_ycbcr_test.cpp',
     'tests/vector_test.cpp',
   )
@@ -536,6 +538,16 @@ if with_tests
   if host_machine.system() == 'linux'
     files_util_tests += files(
       'tests/u_thread_util_clamp_test.cpp',
+    )
+    test(
+      'os_file_notify',
+      executable(
+        'os_file_notify_test',
+        files('tests/os_file_notify_test.c'),
+        dependencies : idep_mesautil,
+      ),
+      suite : ['util'],
+      timeout : 30,
     )
   endif
 
@@ -587,6 +599,18 @@ if with_tests
       'MESA_PROCESS_NAME=hello',
     ]
   )
+
+  if host_machine.system() == 'linux'
+    test(
+      'os_read_file',
+      executable(
+        'os_read_file_test',
+        files('tests/os_read_file_test.c'),
+        dependencies : idep_mesautil,
+      ),
+      suite : ['util'],
+    )
+  endif
 
   subdir('tests/hash_table')
   subdir('tests/vma')

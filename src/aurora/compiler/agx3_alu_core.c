@@ -4309,6 +4309,48 @@ agx3_alu_shift_imm32(enum agx_isa_encoding enc, bool left,
 }
 
 bool
+agx3_alu_sll_imm16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
+                   unsigned shift, enum agx3_alu_hint hint, bool dest_cache,
+                   uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                   uint8_t *len)
+{
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned max_reg = m5 ? 256 : 192;
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || out == NULL || len == NULL ||
+       dest >= max_reg || src >= max_reg || shift < 1 || shift > 15 ||
+       (unsigned)hint > AGX3_ALU_HINT_CACHE ||
+       (wait_mask & ~(m5 ? 0xffu : 0x3fu)))
+      return false;
+
+   /* applegpu_g17p emits native `sll` with half destination/source (f10=1,
+    * f24=1) and immediate count f30 for constant 16-bit left shifts beyond the
+    * two shift-add range (e.g. agx3_rt_gen1_triangle_ops.h `sll $h11, ^h2, #10`).
+    * AGX3C and AGX3D share the same field vector with GPR dispatch f58=3 and
+    * sll op tag f59=162, matching agx3_alu_srl_imm16() and
+    * agx3b_alu_uniform_shift(). */
+   const struct agx3_field_kv base[] = {
+      {9, 2}, {10, 1}, {23, 2}, {24, 1},
+      {38, 1}, {39, 2}, {52, 1}, {53, 2}, {58, 3}, {59, 162},
+   };
+   struct agx3_field_kv fields[14] = {
+      {2, dest},
+      {11, dest_cache},
+      {16, src},
+      {25, hint == AGX3_ALU_HINT_CACHE},
+      {27, hint == AGX3_ALU_HINT_DISCARD},
+      {30, shift},
+   };
+   unsigned n = 6;
+   for (unsigned i = 0; i < (m5 ? 8 : 6); ++i) {
+      if (wait_mask & (1u << i))
+         fields[n++] = (struct agx3_field_kv){60 + i, 1};
+   }
+
+   return agx3_bind_compose(enc, AGX3_MN_sll, 0, base, m5 ? 10 : 8, fields, n,
+                            out, len);
+}
+
+bool
 agx3_alu_srl_imm16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                    unsigned shift, enum agx3_alu_hint hint, bool dest_cache,
                    uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],

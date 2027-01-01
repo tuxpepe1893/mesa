@@ -7191,6 +7191,9 @@ bool nir_repair_ssa(nir_shader *shader);
 
 void nir_convert_loop_to_lcssa(nir_loop *loop);
 bool nir_convert_to_lcssa(nir_shader *shader, bool skip_invariants, bool skip_bool_invariants);
+nir_component_mask_t
+nir_uniform_local_invocation_id_components(const nir_shader *shader,
+                                           nir_divergence_options options);
 void nir_divergence_analysis_impl(nir_function_impl *impl, nir_divergence_options options);
 void nir_divergence_analysis(nir_shader *shader);
 void nir_custom_divergence_analysis(nir_shader *shader, nir_divergence_options options);
@@ -7372,6 +7375,8 @@ bool nir_opt_licm(nir_shader *shader,
 bool nir_opt_loop(nir_shader *shader);
 bool nir_opt_loop_rotate(nir_shader *shader, bool uniform_only);
 
+/* Requires current loop analysis. Checks the unroll policy, not loop shape. */
+bool nir_loop_meets_unroll_restrictions(nir_shader *shader, nir_loop *loop);
 bool nir_opt_loop_unroll(nir_shader *shader);
 
 typedef enum {

@@ -2434,6 +2434,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       list_inithead(&cs->node);
       cs->cmd = packet;
       hk_sync_reset(packet);
+      packet->sync.masks_tracked = false;
       packet->qcopy_record_gen = 0;
       packet->qcopy_xfer_mem_barrier_gen = 0;
       packet->qcopy_xfer_exec_barrier_gen = 0;
@@ -2672,6 +2673,9 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       !first->m5_continued_pass || first->zclear_continued_ok;
 
    hk_sync_reset(packet);
+   /* Render-pack helpers write packet->sync.last/req directly without
+    * maintaining last_mask/req_mask. */
+   packet->sync.masks_tracked = false;
    list_inithead(&packet->control_streams);
    list_addtail(&cs->node, &packet->control_streams);
 }
@@ -5635,9 +5639,8 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
    /* Repoint any late-descriptor lazy-twin sites recorded on `c` to `a` before
     * recycling `c` so patching never dereferences a recycled control stream
     * and updates `a`'s scratch and resource state. */
-   if (cmd->lazy_twin_sites.size) {
-      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
-                            site) {
+   if (hk_lazy_twin_site_count(&cmd->lazy_twin_sites)) {
+      hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, site) {
          if (site->cs == c)
             site->cs = a;
       }

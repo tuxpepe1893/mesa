@@ -85,6 +85,7 @@ agx_opt_compact_constants(agx_context *ctx)
                   I->op == AGX_OPCODE_UNIFORM_FADD_AGX3 ||
                   I->op == AGX_OPCODE_UNIFORM_FMUL_AGX3 ||
                   I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3 ||
+                  I->op == AGX_OPCODE_RSQRT ||
                   (I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
                    (I->src[0].abs || I->src[0].neg)));
       const bool agx3c_wide_fcmp =
@@ -104,8 +105,10 @@ agx_opt_compact_constants(agx_context *ctx)
 
       agx_foreach_ssa_src(I, s) {
          const bool half_pair =
-            agx3 && I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 &&
-            I->dest[0].size == AGX_SIZE_32 && s < 2 &&
+            agx3 &&
+            (I->op == AGX_OPCODE_FADD ||
+             (agx3d && I->op == AGX_OPCODE_FMUL)) &&
+            I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32 && s < 2 &&
             I->src[1 - s].type == AGX_INDEX_NORMAL &&
             I->src[1 - s].size == AGX_SIZE_16;
          const bool wide_cmp_src =

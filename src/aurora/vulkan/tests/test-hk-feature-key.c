@@ -263,10 +263,10 @@ check_tier1_fs_key_canonical(struct hk_device *dev)
    cache_key base, padded;
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0u, false, false, false, false, base));
+      2, 0x1, false, 0u, false, false, false, false, 0u, base));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_b, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0u, false, false, false, false, padded));
+      2, 0x1, false, 0u, false, false, false, false, 0u, padded));
    CHECK(!memcmp(base, padded, sizeof(base)));
 
    /* Every codegen-relevant field must change the cache key. */
@@ -278,7 +278,7 @@ check_tier1_fs_key_canonical(struct hk_device *dev)
       CHECK(hk_tier1_variant_cache_key_bytes(                                  \
          dev, nir_a, sizeof(nir_a), 0, &rs, &k, 0, hints,                      \
          MESA_SHADER_FRAGMENT, 2, 0x1, false, 0u, false, false, false, false,  \
-         mod));                                                                \
+         0u, mod));                                                                \
       CHECK(memcmp(base, mod, sizeof(base)));                                  \
    } while (0)
 
@@ -302,45 +302,175 @@ check_tier1_fs_key_canonical(struct hk_device *dev)
 
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_b, sizeof(nir_b), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0u, false, false, false, false, mod));
+      2, 0x1, false, 0u, false, false, false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), VK_SHADER_CREATE_LINK_STAGE_BIT_EXT, &rs,
       &key_a, 0, hints, MESA_SHADER_FRAGMENT, 2, 0x1, false, 0u, false, false,
-      false, false, mod));
+      false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      3, 0x1, false, 0u, false, false, false, false, mod));
+      3, 0x1, false, 0u, false, false, false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x3, false, 0u, false, false, false, false, mod));
+      2, 0x3, false, 0u, false, false, false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, true, 0u, false, false, false, false, mod));
+      2, 0x1, true, 0u, false, false, false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0x2u, false, false, false, false, mod));
+      2, 0x1, false, 0x2u, false, false, false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0u, true, false, false, false, mod));
+      2, 0x1, false, 0u, true, false, false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0u, false, true, false, false, mod));
+      2, 0x1, false, 0u, false, true, false, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0u, false, false, true, false, mod));
+      2, 0x1, false, 0u, false, false, true, false, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
    CHECK(hk_tier1_variant_cache_key_bytes(
       dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
-      2, 0x1, false, 0u, false, false, false, true, mod));
+      2, 0x1, false, 0u, false, false, false, true, 0u, mod));
    CHECK(memcmp(base, mod, sizeof(base)));
+   CHECK(hk_tier1_variant_cache_key_bytes(
+      dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_FRAGMENT,
+      2, 0x1, false, 0u, false, false, false, false, 1u, mod));
+   CHECK(memcmp(base, mod, sizeof(base)));
+}
+
+static void
+check_tier1_vs_key_canonical(struct hk_device *dev)
+{
+   static const uint8_t nir_a[32] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+   const struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+   const uint32_t hints = no_query | no_image;
+
+   /* Dirty tail, padding, and attribute bytes must not perturb the VS key. */
+   union hk_key key_a, key_b;
+   memset(&key_a, 0xaa, sizeof(key_a));
+   memset(&key_b, 0x55, sizeof(key_b));
+   key_a.vs.skip_prolog = key_b.vs.skip_prolog = false;
+   key_a.vs.static_strides = key_b.vs.static_strides = false;
+   key_a.vs.points = key_b.vs.points = HK_VS_POINTS_UNKNOWN;
+   key_a.vs.no_default_layer = key_b.vs.no_default_layer = false;
+
+   cache_key base, padded;
+   CHECK(hk_tier1_variant_cache_key_bytes(
+      dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_VERTEX,
+      2, 0x1, false, 0u, false, false, false, false, 1u, base));
+   CHECK(hk_tier1_variant_cache_key_bytes(
+      dev, nir_a, sizeof(nir_a), 0, &rs, &key_b, 0, hints, MESA_SHADER_VERTEX,
+      2, 0x1, false, 0u, false, false, false, false, 1u, padded));
+   CHECK(!memcmp(base, padded, sizeof(base)));
+
+   /* Every canonical VS key field and vs_nr_vbos must change the cache key. */
+   cache_key mod;
+#define CHECK_VS_FIELD_CHANGES(mutate_stmt)                                    \
+   do {                                                                        \
+      union hk_key k = key_a;                                                  \
+      mutate_stmt;                                                             \
+      CHECK(hk_tier1_variant_cache_key_bytes(                                  \
+         dev, nir_a, sizeof(nir_a), 0, &rs, &k, 0, hints, MESA_SHADER_VERTEX,  \
+         2, 0x1, false, 0u, false, false, false, false, 1u, mod));             \
+      CHECK(memcmp(base, mod, sizeof(base)));                                  \
+   } while (0)
+
+   CHECK_VS_FIELD_CHANGES(k.vs.skip_prolog = true);
+   CHECK_VS_FIELD_CHANGES(k.vs.static_strides = true);
+   CHECK_VS_FIELD_CHANGES(k.vs.points = HK_VS_POINTS_NEVER);
+   CHECK_VS_FIELD_CHANGES(k.vs.points = HK_VS_POINTS_EXPECTED);
+   CHECK_VS_FIELD_CHANGES(k.vs.no_default_layer = true);
+#undef CHECK_VS_FIELD_CHANGES
+
+   CHECK(hk_tier1_variant_cache_key_bytes(
+      dev, nir_a, sizeof(nir_a), 0, &rs, &key_a, 0, hints, MESA_SHADER_VERTEX,
+      2, 0x1, false, 0u, false, false, false, false, 2u, mod));
+   CHECK(memcmp(base, mod, sizeof(base)));
+}
+
+/* Fragment shaders use the M5 intersector only when the kernel takes a render's
+ * ray-query state and the device has its tables. Every cache of fragment
+ * variants keeps the two forms apart, on the M5 alone. */
+static void
+check_fragment_rq_keys(enum agx_chip chip, struct hk_device *dev)
+{
+   static const uint8_t nir[16] = {5, 6, 7, 8};
+   struct hk_fs_sample_source sample_src = {
+      .nir = (void *)nir, .nir_size = sizeof(nir),
+   };
+   struct hk_first_fan_source fan_src = {
+      .nir = (void *)nir, .nir_size = sizeof(nir),
+   };
+   struct hk_border_source twin_src = {0};
+   struct vk_pipeline_robustness_state rs = {0};
+   const union hk_key key = {0};
+   struct {
+      struct hk_api_shader s;
+      struct hk_shader v[4];
+   } *fs = calloc(1, sizeof(*fs)), *cs = calloc(1, sizeof(*cs));
+   struct hk_shader *main_fs = calloc(1, sizeof(*main_fs));
+   CHECK(fs && cs && main_fs);
+   fs->s.vk.stage = MESA_SHADER_FRAGMENT;
+   cs->s.vk.stage = MESA_SHADER_COMPUTE;
+
+   const struct vk_features features = dev->vk.enabled_features;
+   const uint64_t kernel = dev->dev.params.features;
+   dev->vk.enabled_features = (struct vk_features){.rayQuery = true};
+   dev->dev.params.features = UINT64_MAX;
+   dev->m5_rt.enabled = true;
+   dev->m5_rt.as_table_uniform = (struct agx_bo *)&rs;
+
+   cache_key sample[2], fan[2], twin[2], cs_twin[2], tier1[2], no_rq[2], cs1[2];
+   for (unsigned on = 0; on < 2; ++on) {
+      dev->m5_as_table_va = on ? (struct agx_va *)&rs : NULL;
+      CHECK(hk_m5_fragment_rq(dev) == (on && chip == AGX_CHIP_G17S));
+      CHECK(hk_fs_sample_variant_cache_key(dev, &sample_src, 4, sample[on]));
+      CHECK(hk_first_fan_variant_cache_key(dev, main_fs, &fan_src, fan[on]));
+      CHECK(hk_emulation_twin_cache_key(dev, &fs->s, &twin_src, HK_TWIN_BORDER,
+                                        true, false, 0, false, false, 0,
+                                        twin[on]));
+      CHECK(hk_emulation_twin_cache_key(dev, &cs->s, &twin_src, HK_TWIN_BORDER,
+                                        true, false, 0, false, false, 0,
+                                        cs_twin[on]));
+      CHECK(hk_tier1_variant_cache_key_bytes(
+         dev, nir, sizeof(nir), 0, &rs, &key, 0, 0, MESA_SHADER_FRAGMENT, 1, 0,
+         false, 0u, false, false, false, false, 0u,
+         tier1[on]));
+      CHECK(hk_tier1_variant_cache_key_bytes(
+         dev, nir, sizeof(nir), 0, &rs, &key, 0, no_query, MESA_SHADER_FRAGMENT,
+         1, 0, false, 0u, false, false, false, false, 0u,
+         no_rq[on]));
+      CHECK(hk_tier1_variant_cache_key_bytes(
+         dev, nir, sizeof(nir), 0, &rs, &key, 0, 0, MESA_SHADER_COMPUTE, 1, 0,
+         false, 0u, false, false, false, false, 0u,
+         cs1[on]));
+   }
+   const bool apart = chip == AGX_CHIP_G17S;
+   CHECK(!!memcmp(sample[0], sample[1], sizeof(sample[0])) == apart);
+   CHECK(!!memcmp(fan[0], fan[1], sizeof(fan[0])) == apart);
+   CHECK(!!memcmp(twin[0], twin[1], sizeof(twin[0])) == apart);
+   CHECK(!!memcmp(tier1[0], tier1[1], sizeof(tier1[0])) == apart);
+   CHECK(!memcmp(no_rq[0], no_rq[1], sizeof(no_rq[0])));
+   CHECK(!memcmp(cs1[0], cs1[1], sizeof(cs1[0])));
+   CHECK(!memcmp(cs_twin[0], cs_twin[1], sizeof(cs_twin[0])));
+
+   dev->vk.enabled_features = features;
+   dev->dev.params.features = kernel;
+   dev->m5_rt.enabled = false;
+   dev->m5_rt.as_table_uniform = NULL;
+   dev->m5_as_table_va = NULL;
+   free(main_fs);
+   free(cs);
+   free(fs);
 }
 
 int
@@ -364,6 +494,8 @@ main(void)
       check_cache(pdev, a, b, MESA_SHADER_FRAGMENT);
       check_cache(pdev, a, b, MESA_SHADER_COMPUTE);
       check_tier1_fs_key_canonical(a);
+      check_tier1_vs_key_canonical(a);
+      check_fragment_rq_keys(chips[i], b);
 
       /* Graphics state hash and emulation twin cache key both separate
        * legacyVertexAttributes (VS) and rayTracingPositionFetch. */

@@ -62,9 +62,6 @@
 #include <xf86drm.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
-#if DETECT_OS_LINUX
-#include <sys/sysinfo.h>
-#endif
 
 static uint32_t
 hk_get_vk_version()
@@ -1329,24 +1326,6 @@ hk_sparse_address_space_size(const struct agx_device *dev)
    return size;
 }
 
-/* Share the workgroup sizes between the property and the shape query. */
-static const struct {
-   uint32_t wg_invocations;
-   uint32_t m_gran, n_gran, k_gran;
-} cmat_wg_shapes[] = {
-   {128, 32, 16, 16},
-   {256, 32, 32, 16},
-};
-
-static uint32_t
-hk_cmat_max_workgroup_size(void)
-{
-   uint32_t max_size = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(cmat_wg_shapes); ++i)
-      max_size = MAX2(max_size, cmat_wg_shapes[i].wg_invocations);
-   return max_size;
-}
-
 void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -1510,7 +1489,7 @@ hk_get_device_properties(const struct agx_device *dev,
           hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) ?
             HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
-      .shaderGroupBaseAlignment = 64,
+      .shaderGroupBaseAlignment = HK_MIN_SBT_ALIGNMENT,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
       .maxRayDispatchInvocationCount = 1u << 30,
       .shaderGroupHandleAlignment = 32,
@@ -2201,6 +2180,11 @@ hk_codegen_env_hash(void)
       /* Offline prelinking only requests additional normal link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
+      /* hktrace only logs queue packing and alias decisions. Keep mixed
+       * debug strings conservative: they may contain codegen flags. */
+      if (!strcmp(*e, "AURORA_MESA_DEBUG=hktrace") ||
+          !strcmp(*e, "ASAHI_MESA_DEBUG=hktrace"))
+         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);
@@ -2484,12 +2468,22 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
 #endif
 }
 
-static bool
+bool
 hk_system_is_swapless(void)
 {
 #if DETECT_OS_LINUX
-   struct sysinfo info;
-   return sysinfo(&info) == 0 && info.totalswap == 0;
+   uint64_t swap_total = 0;
+   if (!hk_get_total_swap_memory(&swap_total) || swap_total > 0)
+      return false;
+
+   /* Dynamic on-demand swap daemons (such as aurora-pagerd.service) tear down
+    * idle swapfiles so SwapTotal == 0 at rest, then activate gigabytes of swap
+    * immediately under pressure. Avoid permanently clamping VkMemoryHeap::size
+    * to half of RAM when an active dynamic pager is present; live admission
+    * and VK_EXT_memory_budget still enforce physical RAM reserves whenever
+    * SwapFree is zero. */
+   return !hk_dynamic_swap_daemon_active(HK_DYNAMIC_SWAP_SOCKET_PATH,
+                                         HK_PROC_NET_UNIX_PATH);
 #else
    return false;
 #endif
@@ -3151,12 +3145,12 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
          if (!os_get_total_physical_memory(&total_ram))
             total_ram = 0;
 
-         uint64_t swap_free;
-         if (!hk_get_free_swap_memory(&swap_free))
-            swap_free = 0;
+         uint64_t free_ram, swap_free;
+         if (!hk_get_free_memory(&free_ram, &swap_free))
+            free_ram = swap_free = 0;
 
-         *available = hk_effective_available_memory(avail_ram, swap_free,
-                                                    total_ram);
+         *available = hk_effective_available_memory(avail_ram, free_ram,
+                                                    swap_free, total_ram);
          if (!pdev->dev.is_virtio) {
             uint64_t cgroup_avail;
             if (hk_get_cgroup_memory_available("/proc/self/cgroup",
@@ -3619,34 +3613,40 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       }
    }
    if (pdev->vk.supported_features.cooperativeMatrixWorkgroupScope) {
-      for (unsigned w = 0; w < ARRAY_SIZE(cmat_wg_shapes); ++w) {
-         for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-            if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
-         continue;
-      if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
-                          configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
-               continue;
-            if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                         configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
-                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
-               continue;
-            /* 32x16@128 and 32x32@256 split to 8x8 subgroup tiles; iGeMM16x16x16 is 16x16 only. */
-            if (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-                configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR)
-               continue;
+      for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
+         /* These shapes allow K >= 32. A larger K is split into products of 16,
+          * each of which would saturate, instead of the final sum only.
+          */
+         if (configs[i].sat)
+            continue;
+         const bool is_int8 =
+            configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+            configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR ||
+            configs[i].b == VK_COMPONENT_TYPE_SINT8_KHR ||
+            configs[i].b == VK_COMPONENT_TYPE_UINT8_KHR;
+         if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+                       configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
+            continue;
+         if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                      configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
+                      configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                      configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
+            continue;
+         unsigned wg_count = 0;
+         const struct hk_cmat_wg_shape *wg_shapes =
+            hk_cmat_wg_shape_table(gemm16, is_int8, &wg_count);
+         for (unsigned w = 0; w < wg_count; ++w) {
             vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
                *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
                   .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
-                  .MGranularity = cmat_wg_shapes[w].m_gran,
-                  .NGranularity = cmat_wg_shapes[w].n_gran,
-                  .KGranularity = cmat_wg_shapes[w].k_gran,
+                  .MGranularity = wg_shapes[w].m_gran,
+                  .NGranularity = wg_shapes[w].n_gran,
+                  .KGranularity = wg_shapes[w].k_gran,
                   .AType = configs[i].a, .BType = configs[i].b,
                   .CType = configs[i].c, .ResultType = configs[i].c,
                   .saturatingAccumulation = VK_FALSE,
                   .scope = VK_SCOPE_WORKGROUP_KHR,
-                  .workgroupInvocations = cmat_wg_shapes[w].wg_invocations,
+                  .workgroupInvocations = wg_shapes[w].wg_invocations,
                };
             }
          }

@@ -381,10 +381,20 @@ agx_append_m5_compute_resources(struct agx_device *dev,
    return true;
 }
 
-/* Compute commands for the recorded dispatches first..end-1 of the batch's
- * count, one command each (see agx_batch_submit()). Each waits on the one
- * before it in its submission, the first on the queue's earlier submissions
- * or an earlier command of a coalesced submission. Only an independent first
+/* The number of M5 compute commands that the batch's dispatches make. */
+static unsigned
+agx_m5_compute_command_count(const struct agx_batch *batch)
+{
+   unsigned count = 0;
+   util_dynarray_foreach(&batch->cdm_dispatch, struct agx_cdm_dispatch, it)
+      count += !it->joined;
+   return count;
+}
+
+/* Compute commands first..end-1 of the batch's count, each with a dispatch and
+ * those joined to it (see agx_batch_submit()). Each waits on the one before it
+ * in its submission, the first on the queue's earlier submissions or an
+ * earlier command of a coalesced submission. Only an independent first
  * dispatch can omit both waits. The timestamps bracket the entire batch. */
 static void
 agx_append_m5_compute_commands(struct agx_batch *batch,
@@ -393,16 +403,27 @@ agx_append_m5_compute_commands(struct agx_batch *batch,
                                uint16_t vdm_barrier, uint16_t cdm_barrier,
                                uint16_t nr_cdm, struct util_dynarray *cmdbuf)
 {
-   const struct agx_cdm_dispatch *cdm_dispatch = batch->cdm_dispatch.data;
+   const struct agx_cdm_dispatch *next = batch->cdm_dispatch.data;
+   const struct agx_cdm_dispatch *const stop =
+      next + util_dynarray_num_elements(&batch->cdm_dispatch,
+                                        struct agx_cdm_dispatch);
    const uint64_t cdm_base = batch->cdm.bo->va->addr;
 
    uint16_t cur_vdm_barrier = vdm_barrier;
    uint16_t cur_cdm_barrier = cdm_barrier;
 
-   for (unsigned i = first; i < end; ++i) {
+   for (unsigned i = 0; i < end; ++i) {
+      const struct agx_cdm_dispatch *const head = next++;
+      while (next < stop && next->joined)
+         ++next;
+      if (i < first)
+         continue;
+
+      /* Two commands may only overlap if each is a single dispatch: in a longer
+       * one there can be work that waits, or that has to be waited for. */
       if (i > first &&
-          !(cdm_dispatch[i].overlap && cdm_dispatch[i - 1].overlap &&
-            !cdm_dispatch[i - 1].overlap_end)) {
+          !(head->overlap && next == head + 1 && head[-1].overlap &&
+            !head[-1].overlap_end && !head[-1].joined)) {
          /* Earlier dispatches in this batch already waited on vdm_barrier;
           * chaining on cur_cdm_barrier preserves that ordering without
           * re-stalling behind unrelated prior renders. */
@@ -412,8 +433,8 @@ agx_append_m5_compute_commands(struct agx_batch *batch,
       struct drm_asahi_cmd_header header =
          agx_cmd_header(true, cur_vdm_barrier, cur_cdm_barrier);
       struct drm_asahi_cmd_compute one = *compute;
-      one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[i].start;
-      one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[i].end;
+      one.cdm_ctrl_stream_base = cdm_base + head->start;
+      one.cdm_ctrl_stream_end = cdm_base + next[-1].end;
       if (i != 0)
          memset(&one.ts.start, 0, sizeof(one.ts.start));
       if (i + 1 != count)
@@ -619,6 +640,10 @@ agx_batch_init(struct agx_context *ctx,
    }
 
    util_dynarray_init(&batch->cdm_dispatch, ctx);
+   batch->m5_tess.stage = AGX_TESS_STAGE_NONE;
+   util_dynarray_init(&batch->m5_tess.params, ctx);
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      util_dynarray_init(&batch->m5_tess.launches[i], ctx);
    util_dynarray_init(&batch->scissor, ctx);
    util_dynarray_init(&batch->depth_bias, ctx);
    util_dynarray_init(&batch->timestamps, ctx);
@@ -627,6 +652,7 @@ agx_batch_init(struct agx_context *ctx,
    util_dynarray_init(&batch->m5_render_programs, ctx);
    util_dynarray_init(&batch->m5_compute_programs, ctx);
    memset(&batch->m5_tile_program, 0, sizeof(batch->m5_tile_program));
+   memset(&batch->m5_command, 0, sizeof(batch->m5_command));
    batch->m5_shader_writes = false;
    batch->prims_unknown = false;
    batch->known_prims = 0;
@@ -658,6 +684,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->draws = 0;
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
+   memset(&batch->tess_heap, 0, sizeof(batch->tess_heap));
    batch->incoherent_writes = false;
    batch->cdm_barrier_end = NULL;
    batch->cdm_strong_barrier_end = NULL;
@@ -747,6 +774,39 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
    }
 }
 
+/* M5 sets heap memory aside for a patch before it knows the levels
+ * (agx_tess_heap_per_patch_B()). Expect of the next batches what this one used.
+ *
+ * Four times as much leaves room for levels that double until the next batch
+ * completes, and no patch counts for less than one at level 4 or so. Another
+ * batch may have had finer patches: forget what it used only slowly. A heap
+ * that was too small for one render and is in fact being used may grow, as it
+ * does when it overflows.
+ */
+static void
+agx_batch_learn_tess_heap(struct agx_context *ctx,
+                          const struct agx_batch *batch, uint32_t used_B,
+                          uint32_t size_B, uint32_t max_B, bool overflowed)
+{
+   if (!batch->tess_heap.patches ||
+       batch->tess_heap.epoch != ctx->tess_heap.epoch)
+      return;
+
+   if (overflowed) {
+      ctx->tess_heap.patch_B = 0;
+      return;
+   }
+
+   const uint64_t patch_B =
+      DIV_ROUND_UP((uint64_t)used_B * 4, batch->tess_heap.patches);
+   const uint32_t last_B = ctx->tess_heap.patch_B;
+   ctx->tess_heap.patch_B =
+      MAX3(MIN2(patch_B, UINT32_MAX), last_B - last_B / 8, 512);
+
+   if (batch->tess_heap.full && used_B >= size_B / 8 && size_B < max_B)
+      ctx->heap_size_B = MAX2(ctx->heap_size_B, MIN2(size_B * 2u, max_B));
+}
+
 static void
 agx_batch_check_geometry_heap(struct agx_context *ctx, struct agx_batch *batch,
                               bool reset)
@@ -766,6 +826,10 @@ agx_batch_check_geometry_heap(struct agx_context *ctx, struct agx_batch *batch,
       const bool overflowed =
          h.bottom > capacity || h.large_demand > max_large ||
          (h.refused & POLY_HEAP_REFUSED_ROOM) != 0;
+
+      agx_batch_learn_tess_heap(ctx, batch,
+                                MIN2(h.bottom, capacity) * POLY_HEAP_UNIT_B,
+                                size_B, max_B, overflowed);
 
       if (overflowed) {
          const uint32_t cur_B = MAX2(ctx->heap_size_B, size_B);
@@ -970,6 +1034,9 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    batch->waited_flush_seqid = 0;
    batch->waited_flush_gen = 0;
    util_dynarray_fini(&batch->cdm_dispatch);
+   util_dynarray_fini(&batch->m5_tess.params);
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      util_dynarray_fini(&batch->m5_tess.launches[i]);
    util_dynarray_fini(&batch->scissor);
    util_dynarray_fini(&batch->depth_bias);
    agx_batch_clear_timestamps(dev, batch);
@@ -1007,6 +1074,16 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    int fd = -1;
+
+   /* drm/aurora returns from a submission before the GPU executes it without
+    * advertising DRM_ASAHI_FEATURE_ASYNC_SUBMIT, and records VM failures on
+    * the mapped status page before signalling the fence. Check it here (one
+    * atomic load, no ioctl) so retiring a cancelled batch marks the context
+    * faulted even before the next submit. */
+   if (dev->aurora_v2 && agx_device_vm_failed(dev)) {
+      agx_batch_mark_context_fault(ctx);
+      return;
+   }
 
    if (!ctx->async_submit)
       return;
@@ -2498,18 +2575,20 @@ agx_submit_refused_untouched(const struct agx_device *dev, int error)
           (dev->params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
 }
 
-/* Bounded wait for this context's own in-flight batches when the kernel
- * refuses a submission untouched with ENOMEM or ENOSPC. Waiting on
- * already-submitted batches releases their firmware scratch and kernel
- * capacity, and retiring them moves their encoders, pools, and unreferenced
- * resources into the BO cache so agx_bo_cache_evict_all() can hand that memory
- * back before the retry. Never touches active or queued batches (including the
- * unsent submission being retried) and never recurses into submit. */
+/* Wait until `abs_timeout` for this context's own in-flight batches when the
+ * kernel refuses a submission. After an untouched ENOMEM or ENOSPC the wait is
+ * bounded and precedes a retry: waiting on already-submitted batches releases
+ * their firmware scratch and kernel capacity, and retiring them moves their
+ * encoders, pools, and unreferenced resources into the BO cache so
+ * agx_bo_cache_evict_all() can hand that memory back before the retry. Never
+ * touches active or queued batches (including the unsent submission being
+ * retried) and never recurses into submit. Returns whether all of that work
+ * has completed. */
 #define AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS (2ull * 1000 * 1000 * 1000)
 
-static void
-agx_drain_submitted_for_retry(struct agx_context *ctx,
-                              uint32_t accepted_syncobj)
+static bool
+agx_drain_submitted(struct agx_context *ctx, uint32_t accepted_syncobj,
+                    int64_t abs_timeout)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
 
@@ -2546,14 +2625,14 @@ agx_drain_submitted_for_retry(struct agx_context *ctx,
    if (accepted_syncobj)
       syncobjs[wait_count++] = accepted_syncobj;
 
+   bool complete = true;
    if (wait_count) {
-      const int64_t abs_timeout =
-         os_time_get_absolute_timeout(AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS);
       const int wait_ret = agx_syncobj_wait_retry(
          dev->fd, syncobjs, wait_count, abs_timeout,
          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
-      if (wait_ret == 0) {
+      complete = wait_ret == 0;
+      if (complete) {
          for (unsigned j = 0; j < batch_count; ++j) {
             if (agx_batch_is_submitted(batches[j]))
                agx_retire_batch_group(ctx, batches[j], true);
@@ -2567,6 +2646,24 @@ agx_drain_submitted_for_retry(struct agx_context *ctx,
 
    /* Release any cached geometry heap no longer pinned by a live batch. */
    agx_context_trim_heap_if_idle(ctx, 0, 0);
+   return complete;
+}
+
+/* E2BIG from SUBMIT: a command needs more than the hardware's fixed limits,
+ * such as a framebuffer whose tiles outgrow the tilemap. The kernel runs the
+ * commands before it in the same submission and nothing after, and the VM and
+ * queue stay healthy. Sending the same submission again cannot work, so its
+ * batches are dropped.
+ *
+ * A dropped batch may have replaced an earlier one as the writer of a resource
+ * (agx_batch_writes()), and a CPU access after the drop would not wait for that
+ * one. Let the earlier work complete first, or else give up on the context. */
+static bool
+agx_submit_refused_too_big(struct agx_context *ctx, int error,
+                           uint32_t accepted_syncobj)
+{
+   return error == E2BIG &&
+          agx_drain_submitted(ctx, accepted_syncobj, INT64_MAX);
 }
 
 /* Submit; on an untouched refusal, drain this context's own in-flight work,
@@ -2581,7 +2678,9 @@ agx_submit_ioctl(struct agx_context *ctx, struct drm_asahi_submit *submit,
    int ret = dev->ops.submit(dev, submit, virt);
    if (unlikely(ret) &&
        agx_submit_refused_untouched(dev, agx_drm_error(ret))) {
-      agx_drain_submitted_for_retry(ctx, accepted_syncobj);
+      agx_drain_submitted(
+         ctx, accepted_syncobj,
+         os_time_get_absolute_timeout(AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS));
       if (unlikely(p_atomic_read(&ctx->any_faults))) {
          errno = EIO;
          return -EIO;
@@ -2753,6 +2852,10 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
     * lost. */
    const bool untouched = agx_submit_refused_untouched(dev, error);
 
+   /* Lost work on a healthy VM, reported the same way */
+   const bool too_big =
+      agx_submit_refused_too_big(ctx, error, accepted_syncobj);
+
    /* An ioctl error does not cancel accepted commands. Wait for both the
     * failed ioctl's aggregate (if published) and any earlier split/chunked
     * compute submission (even when the subsequent ioctl was refused).
@@ -2760,7 +2863,8 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
     */
    bool complete = refused || agx_wait_failed_submit(dev, error_syncobj, false);
    complete &= agx_wait_failed_submit(dev, accepted_syncobj, true);
-   if (complete && anchor_point && (refused || g17_refused || untouched))
+   if (complete && anchor_point &&
+       (refused || g17_refused || untouched || too_big))
       complete = agx_reset_sibling_anchor(dev, ctx);
 
    /* Never put resources in the BO cache on an inconclusive wait. Keep the
@@ -2776,11 +2880,11 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
          drmSyncobjDestroy(dev->fd, accepted_syncobj);
       if (error_syncobj)
          drmSyncobjDestroy(dev->fd, error_syncobj);
-      /* A G17 refusal signals an error fence into every output, and
+      /* A G17 or E2BIG refusal signals an error fence into every output, and
        * ctx->syncobj may name this one. A later wait on it would fail as a
        * cancelled dependency, so replace it with a clean signalled fence:
        * the slot's earlier work has completed and this batch ran nothing. */
-      if ((g17 && (refused || g17_refused)) || untouched)
+      if ((g17 && (refused || g17_refused)) || untouched || too_big)
          drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
       agx_batch_cleanup(ctx, batch, false);
    } else {
@@ -2799,6 +2903,11 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
     * without setting ctx->any_faults. */
    if (untouched && complete) {
       mesa_loge("aurora: the kernel refused batch %u twice (%s); its work is "
+                "dropped, reporting unknown context reset",
+                agx_batch_idx(batch), strerror(error));
+      agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
+   } else if (too_big && complete) {
+      mesa_loge("aurora: batch %u exceeds the GPU's limits (%s); its work is "
                 "dropped, reporting unknown context reset",
                 agx_batch_idx(batch), strerror(error));
       agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
@@ -3088,8 +3197,7 @@ agx_storage_only(const struct agx_device *dev, const struct agx_batch *batch)
    if (agx_chip_m5_paths(dev->chip) &&
        (!agx_m5_render_resources(dev) || !batch->ctx->sib.anchor ||
         !agx_kernel_compute_overlap_supported(dev) ||
-        util_dynarray_num_elements(&batch->cdm_dispatch,
-                                   struct agx_cdm_dispatch) >
+        agx_m5_compute_command_count(batch) >
            MAX2(dev->params.max_commands_per_submission, 2)))
       return false;
 
@@ -3240,8 +3348,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
     * whenever layers != 1 or samples != 1. Private attachments are
     * pre-decompressed in agx_set_framebuffer_state() and unsupported
     * compressed Z/S imports are rejected at import; fail closed here if an
-    * un-decompressable resource still reaches render submission (e.g. a
-    * single-layer depth import bound into a layered framebuffer). */
+    * un-decompressable resource still reaches render submission. */
    if (render && !batch->native_rejected &&
        agx_dev_g15_legacy_zls_compression_restricted(dev) &&
        (render->stencil.comp_base || render->stencil.comp_stride ||
@@ -3292,7 +3399,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
          batch->native_rejected = true;
    }
 
-   /* M5 (G17G/G17S/G17C/G17D) records each dispatch as its own command, so a
+   /* M5 (G17G/G17S/G17C/G17D) submits the dispatches it recorded, so a
     * compute batch with none (its shader was empty) has no work, and the G17
     * runtime refuses a submission without a command. Leave compute out; a
     * render still goes. With no render, retire the batch: nothing waits on its
@@ -3794,7 +3901,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     *
     * The G17 runtime that runs G17S and G17C has none of that restriction:
     * it takes a mixed command array and orders it with barriers, so the
-    * recorded dispatches go as separate commands of this one submission. So
+    * recorded dispatches go as commands of this one submission. So
     * does G17G where it runs on that runtime (agx_m5_render_resources); only
     * on the M5 runtime of older kernels does it take one dispatch per
     * submission. */
@@ -3818,25 +3925,24 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    /* Submit! */
    if (compute && !split_compute && m5_compute_commands) {
       /* The G17 runtime (M5 Pro, M5 Max, and M5 on it) takes a mixed
-       * command array, so each recorded dispatch is its own compute command
-       * here, the single-dispatch stream the Gallium M5 compute path builds
-       * and the M5 runtime takes one ioctl at a time. Command i waits on the
+       * command array. Recording has put the dispatches into as few compute
+       * commands as it may (agx_m5_append_dispatch()). Command i waits on the
        * i before it and on all earlier work; the storage list precedes them
        * all.
        *
        * The kernel takes at most max_commands_per_submission render and
        * compute commands in one submission (64) and refuses a longer one
-       * with EINVAL, and a batch records a command per dispatch. The
-       * leading dispatches then go in submissions of their own, as many as
-       * fit in each, each with the storage list. Barrier 0 on their first
-       * command keeps the chain in order, and this submission keeps the
-       * last dispatches and the render. */
+       * with EINVAL. The leading commands then go in submissions of their
+       * own, as many as fit in each, each with the storage list. Barrier 0 on
+       * their first command keeps the chain in order, and this submission
+       * keeps the last commands and the render. */
       const unsigned limit = MAX2(dev->params.max_commands_per_submission, 2);
       const unsigned tail = limit - (render ? 1 : 0);
+      const unsigned count = agx_m5_compute_command_count(batch);
       unsigned first = 0;
 
-      while (cdm_dispatch_count - first > tail) {
-         const unsigned n = MIN2(limit, cdm_dispatch_count - first - tail);
+      while (count - first > tail) {
+         const unsigned n = MIN2(limit, count - first - tail);
          struct util_dynarray chunk = UTIL_DYNARRAY_INIT;
          struct drm_asahi_sync *chunk_syncs =
             malloc((in_sync_count + 1) * sizeof(*chunk_syncs));
@@ -3859,8 +3965,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             const uint16_t chunk_cdm =
                first ? 0 : (m5_unordered ? DRM_ASAHI_BARRIER_NONE : cdm_barrier);
             agx_append_m5_compute_commands(batch, compute, first, first + n,
-                                           cdm_dispatch_count, chunk_vdm,
-                                           chunk_cdm, 0, &chunk);
+                                           count, chunk_vdm, chunk_cdm, 0,
+                                           &chunk);
 
             struct drm_asahi_submit chunk_submit = {
                .flags = 0,
@@ -3908,10 +4014,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          first || m5_unordered ? DRM_ASAHI_BARRIER_NONE : vdm_barrier;
       const uint16_t tail_cdm =
          first ? 0 : (m5_unordered ? DRM_ASAHI_BARRIER_NONE : cdm_barrier);
-      agx_append_m5_compute_commands(batch, compute, first, cdm_dispatch_count,
-                                     cdm_dispatch_count, tail_vdm, tail_cdm, 0,
-                                     &cmdbuf);
-      compute_commands = cdm_dispatch_count - first;
+      agx_append_m5_compute_commands(batch, compute, first, count, count,
+                                     tail_vdm, tail_cdm, 0, &cmdbuf);
+      compute_commands = count - first;
    } else if (compute && !split_compute) {
       /* Barrier on prior dependent submissions (NONE when disjoint on AGX3). */
       struct drm_asahi_cmd_header header =
@@ -4553,6 +4658,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
    const bool g17 = agx_m5_render_resources(dev);
    const bool g17_refused = g17 && error == EINVAL;
    const bool untouched = agx_submit_refused_untouched(dev, error);
+   const bool too_big = agx_submit_refused_too_big(ctx, error, 0);
    const bool complete =
       refused || agx_wait_failed_submit(dev, error_syncobj, false);
 
@@ -4563,7 +4669,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
       agx_batch_mark_submitted(batch);
 
       if (complete) {
-         if ((g17 && (refused || g17_refused)) || untouched)
+         if ((g17 && (refused || g17_refused)) || untouched || too_big)
             drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
          agx_batch_cleanup(ctx, batch, false);
       } else {
@@ -4586,6 +4692,11 @@ agx_retire_failed_pending(struct agx_context *ctx,
    if (untouched && complete) {
       mesa_loge("aurora: the kernel refused %u batches twice (%s); their work "
                 "is dropped, reporting unknown context reset",
+                count, strerror(error));
+      agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
+   } else if (too_big && complete) {
+      mesa_loge("aurora: one of %u batches exceeds the GPU's limits (%s); their "
+                "work is dropped, reporting unknown context reset",
                 count, strerror(error));
       agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
    } else if (!refused && !(g17_refused && complete)) {
@@ -4814,17 +4925,15 @@ agx_submit_pending(struct agx_context *ctx)
 
       if (entry->has_compute) {
          if (agx_m5_render_resources(dev)) {
-            const unsigned cdm_dispatch_count = util_dynarray_num_elements(
-               &batch->cdm_dispatch, struct agx_cdm_dispatch);
+            batch_compute_cmds = agx_m5_compute_command_count(batch);
             ASSERTED bool encoded = agx_append_m5_compute_resources(
                dev, batch, &cmdbuf, prev_m5_comp_res);
             assert(encoded);
             prev_m5_comp_res = batch->m5_compute_programs.size > 0;
             agx_append_m5_compute_commands(
-               batch, &entry->compute, 0, cdm_dispatch_count,
-               cdm_dispatch_count, vdm, cdm, nr_cdm, &cmdbuf);
-            batch_compute_cmds = cdm_dispatch_count;
-            nr_cdm += cdm_dispatch_count;
+               batch, &entry->compute, 0, batch_compute_cmds,
+               batch_compute_cmds, vdm, cdm, nr_cdm, &cmdbuf);
+            nr_cdm += batch_compute_cmds;
          } else {
             struct drm_asahi_cmd_header header = agx_cmd_header(true, vdm, cdm);
             util_dynarray_append(&cmdbuf, header);
@@ -5113,10 +5222,9 @@ agx_batch_queue_or_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (!agx_validate_batch_for_submit(ctx, batch, &compute, &render))
       return;
 
-   const unsigned cdm_dispatch_count =
-      util_dynarray_num_elements(&batch->cdm_dispatch, struct agx_cdm_dispatch);
    const unsigned compute_cmds =
-      !compute ? 0 : (agx_m5_render_resources(dev) ? cdm_dispatch_count : 1);
+      !compute ? 0
+      : agx_m5_render_resources(dev) ? agx_m5_compute_command_count(batch) : 1;
    const unsigned batch_cmds = compute_cmds + (render ? 1 : 0);
    const unsigned limit = dev->params.max_commands_per_submission;
 

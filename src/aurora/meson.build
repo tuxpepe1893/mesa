@@ -300,15 +300,32 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # The line width of lines and of triangles drawn as lines. Only the chips whose
-  # draw record hk_cs.m5_ppp_emitted_state keeps.
-  foreach chip : ['g17s', 'g17d', 'g18g']
+  # The line width of lines and of triangles drawn as lines, and the size of the
+  # corners of triangles drawn as points.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g17d', 'g18g']
     test(
       'hk-' + chip + '-line-width',
       prog_python,
       args : [
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_line_width_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Geometry and tessellation shaders that make points, lines or triangles. Only
+  # M1 and M2 have to be told when this changes; the packers of the other chips
+  # compare the type itself.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'hk-' + chip + '-object-type',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_object_type_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
@@ -787,6 +804,20 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     endforeach
   endif
 
+  # Lazy compilation of first_fan_variant on AGX3 and AGX2 invariance.
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-lazy-first-fan',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_lazy_first_fan_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Descriptors written on the GPU are flushed before a dispatch fetches them,
   # also when the barriers in between go through graphics stages, and also where
   # ordering records have memory scope (g17d).
@@ -867,6 +898,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     ['g16g', 'inline', ['ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
                         'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1']],
     ['g17p', 'calls', []],
+    ['g18g', 'inline', ['ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
   ]
     test(
       'hk-' + chip[0] + '-rt-multi-raygen',

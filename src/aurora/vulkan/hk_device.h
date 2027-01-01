@@ -45,6 +45,7 @@
 #include "vk_meta.h"
 #include "vk_queue.h"
 
+struct hk_bvh_prewarm_job;
 struct hk_physical_device;
 struct hk_shader_binary_cache_entry;
 struct hk_v4l2_ops;
@@ -151,16 +152,17 @@ struct hk_sampler_heap {
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
- * from progressively grown chunks. A chunk lives while anything allocated
- * from it does (or until the next slow-path sweep after its last user drops
- * its reference). Identical immutable uploads are deduplicated via dedup_ht. */
+ * from progressively grown chunks. All hash shards share one allocator.
+ * Refills gradually reclaim chunks after their last user drops its reference.
+ * USC pressure triggers a full sweep before allocation can fail. */
 struct hk_code_heap {
    simple_mtx_t lock;
+   simple_mtx_t refill_lock;
    struct agx_bo *chunk;
    uint32_t offset;
    uint32_t next_chunk_size;
    uint32_t max_chunk_size;
-   struct hash_table *dedup_ht;
+   struct hk_code_dedup *dedup;
    struct hash_table *dedup_bo_ht;
    struct list_head dedup_bos;
 };
@@ -695,7 +697,7 @@ struct hk_device {
       uint64_t gen;
    } gen1_as_patch;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
-   /* Immutable generated user images, shared by candidate (304 B/thread) and
+   /* Immutable generated user images, shared by candidate (256 B/thread) and
     * compact (88 B/thread) query launches. */
    struct agx_bo *gen1_rq_state;
    struct agx_bo *gen1_rq_compact_state;
@@ -826,6 +828,17 @@ struct hk_device {
       bool stopping;
       bool ok;
    } twin_prebuild;
+
+   /* Fixed internal BVH build meta-pipelines are pre-warmed here at device
+    * creation when ray tracing / acceleration structures are enabled, off the
+    * application's threads (hk_bvh_prewarm_start()). */
+   struct {
+      struct util_queue queue;
+      bool queue_ok;
+      uint32_t stopping;
+      struct hk_bvh_prewarm_job *jobs;
+      unsigned job_count;
+   } bvh_prewarm;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 
@@ -1672,6 +1685,18 @@ hk_device_bg_compile_note_submit(struct hk_device *dev)
       __atomic_store_n(&dev->bg_compile.last_submit_ns, now, __ATOMIC_RELAXED);
 }
 
+/* Whether fragment shaders drive the M5 intersector: the kernel takes a render
+ * stage's ray-query state on M5 and sizes the render's pool for its scratch.
+ * Without it they traverse in software. */
+static inline bool
+hk_m5_fragment_rq(const struct hk_device *dev)
+{
+   return dev->m5_rt.enabled && dev->m5_as_table_va &&
+          dev->m5_rt.as_table_uniform &&
+          agx_chip_g17_m5(dev->dev.chip) && !agx_chip_is_agx3d(dev->dev.chip) &&
+          hk_gen1_rq_resources(&dev->dev);
+}
+
 static inline bool
 hk_device_bg_compile_is_active(const struct hk_device *dev)
 {
@@ -1694,3 +1719,9 @@ bool hk_device_bg_compile_acquire(struct hk_device *dev,
                                   bool (*cancel_fn)(void *),
                                   void *cancel_data);
 void hk_device_bg_compile_release(struct hk_device *dev);
+bool hk_bg_compile_build_small_cpu_mask(const uint64_t *caps, unsigned num_cpus,
+                                        const uint32_t *initial_mask,
+                                        unsigned mask_bits,
+                                        uint32_t *out_mask);
+void hk_device_bg_compile_apply_thread_placement(void);
+void hk_device_bg_compile_apply_low_priority(void);

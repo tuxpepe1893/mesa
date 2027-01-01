@@ -1098,6 +1098,261 @@ test_g17p_bind_tail_cache_multi_pso_and_invalidation(void)
    printf("PASS test_g17p_bind_tail_cache_multi_pso_and_invalidation\n");
 }
 
+static uint32_t
+tail_pair_offset(const uint8_t *tail_bytes, unsigned pair_idx)
+{
+   uint32_t le_val = 0;
+   memcpy(&le_val, tail_bytes + 4 + 8 * pair_idx, sizeof(le_val));
+   return util_le32_to_cpu(le_val);
+}
+
+static void
+test_zero_clone_bind_tail_and_depth_bias_decoupling(void)
+{
+   struct bind_tail_fixture f;
+   fixture_init(&f, 4096, 0);
+   f.dev.dev.shader_base = UINT64_C(0x100000000);
+   f.dev.dev.params.num_clusters_total = 1;
+   f.cmd.uploader.vdm.map = f.main_mem;
+   f.cmd.uploader.vdm.base = UINT64_C(0x00800000);
+   f.cmd.uploader.vdm.vdm_alias = AGX_G17P_VDM_ALIAS_BASE + 0x1000;
+   f.cmd.uploader.vdm.capacity = 256 * 1024;
+   f.cmd.uploader.vdm.offset = 0;
+
+   uint8_t *ioto_mem = calloc(1, 64 * 1024);
+   CHECK(ioto_mem != NULL);
+   struct agx_va arena_va = {.addr = f.dev.dev.shader_base + 0x20000,
+                             .size_B = 64 * 1024};
+   struct agx_bo arena_bo = {
+      .dev = &f.dev.dev, .va = &arena_va, .size = 64 * 1024, .refcnt = 1};
+   struct agx_va shader_va = {.addr = f.dev.dev.shader_base + 0x40000,
+                              .size_B = 4096};
+   struct agx_bo shader_bo = {
+      .dev = &f.dev.dev, .va = &shader_va, .size = 4096, .refcnt = 1};
+   f.cmd.ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo,
+      .map = ioto_mem,
+      .base = arena_va.addr,
+      .capacity = 64 * 1024,
+   };
+
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f.cmd.vk.dynamic_graphics_state;
+   gfx->g17p_bind_tail.valid = false;
+   gfx->g17p_bind_tail_memo.valid = false;
+   f.cs.g17p_bind_tail.valid = false;
+
+   struct hk_api_shader *vs_a =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   struct hk_api_shader *fs_a =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   CHECK(vs_a && fs_a);
+   vs_a->vk.stage = MESA_SHADER_VERTEX;
+   vs_a->variants[HK_VS_VARIANT_HW].compiled = true;
+   vs_a->variants[HK_VS_VARIANT_HW].info.stage = MESA_SHADER_VERTEX;
+   vs_a->variants[HK_VS_VARIANT_HW].b.info.stage = MESA_SHADER_VERTEX;
+   vs_a->variants[HK_VS_VARIANT_HW].info.uvs.size = 4;
+
+   fs_a->vk.stage = MESA_SHADER_FRAGMENT;
+   fs_a->variants[0].compiled = true;
+   fs_a->variants[0].info.stage = MESA_SHADER_FRAGMENT;
+   fs_a->variants[0].b.info.stage = MESA_SHADER_FRAGMENT;
+   fs_a->variants[0].b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+   fs_a->variants[0].b.info.agx3_uniform_halfs_valid = true;
+
+   struct hk_linked_shader linked_fs_a = {0};
+   linked_fs_a.b.bo = &shader_bo;
+   linked_fs_a.b.entry_offset = 0x80;
+   linked_fs_a.b.size = 256;
+   linked_fs_a.b.nr_gprs = 16;
+   linked_fs_a.b.g17p_compiler_d_valid = true;
+   linked_fs_a.b.g17p_compiler_d = 16;
+
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_a;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_a;
+   gfx->linked[MESA_SHADER_FRAGMENT] = &linked_fs_a;
+   gfx->render.cr.width = 128;
+   gfx->render.cr.height = 128;
+   gfx->render.area = (VkRect2D){.extent = {128, 128}};
+   gfx->render.layer_count = 1;
+   gfx->render.depth_att.vk_format = VK_FORMAT_D32_SFLOAT;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){
+      .width = 128.0f, .height = 128.0f, .minDepth = 0.0f, .maxDepth = 1.0f,
+   };
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){.extent = {128, 128}};
+   dyn->rs.line.width = 1.0f;
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   dyn->rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   dyn->rs.depth_bias.enable = true;
+   dyn->rs.depth_bias.constant_factor = 1.0f;
+   dyn->rs.depth_bias.slope_factor = 1.0f;
+   dyn->rs.depth_bias.clamp = 0.0f;
+   dyn->ms.rasterization_samples = 1;
+
+   uint8_t tail0[128], tail1[128], tail2[128];
+   uint8_t *out = tail0;
+   bool tail_emitted = false;
+
+   /* Initial build populates g17p_bind_tail_cache with contiguous state block. */
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted);
+   const uint32_t base_state_compact = gfx->g17p_bind_tail_memo.state_compact;
+   const uint8_t *base_state_cpu = gfx->g17p_bind_tail_memo.state_cpu;
+   const uint32_t base_state_size = gfx->g17p_bind_tail_memo.state_size;
+   const uint64_t base_fs_prog = gfx->g17p_bind_tail.fragment_program;
+   const uint32_t vdm_after_init = f.cmd.uploader.vdm.offset;
+   CHECK(base_state_size >= 128);
+
+   /* 1. Numeric depth_bias factor decoupling: changing constant/slope/clamp on
+    * the same depth format hits g17p_bind_tail_cache with ZERO VDM alloc,
+    * appends updated 12B depth_bias to cs->depth_bias, and updates
+    * g17p_bind_tail_dyn. */
+   dyn->rs.depth_bias.constant_factor = 2.5f;
+   dyn->rs.depth_bias.slope_factor = 1.75f;
+   dyn->rs.depth_bias.clamp = 0.25f;
+   dyn->generation++;
+   const size_t dbias_size_before = f.cs.depth_bias.size;
+   out = tail1;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted);
+   CHECK(f.cmd.uploader.vdm.offset == vdm_after_init);
+   CHECK(memcmp(tail0, tail1, AGX_VDM_HAL200_BIND_TAIL_LENGTH) == 0);
+   CHECK(f.cs.depth_bias.size == dbias_size_before + AGX_DEPTH_BIAS_LENGTH);
+   CHECK(gfx->g17p_bind_tail_dyn.depth_bias_constant_raw == fui(2.5f));
+   CHECK(gfx->g17p_bind_tail_dyn.depth_bias_slope_raw == fui(1.75f));
+   CHECK(gfx->g17p_bind_tail_dyn.depth_bias_clamp_raw == fui(0.25f));
+   const uint32_t expect_db[3] = {
+      util_cpu_to_le32(fui(2.5f / hk_depth_bias_factor(
+                                     VK_FORMAT_D32_SFLOAT, false,
+                                     VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT))),
+      util_cpu_to_le32(fui(1.75f)),
+      util_cpu_to_le32(fui(0.25f)),
+   };
+   CHECK(memcmp(gfx->g17p_bind_tail.depth_bias[0], expect_db,
+                sizeof(expect_db)) == 0);
+
+   /* 2. Zero-clone structural patch on cull_mode change: allocates ONLY a
+    * 64B-aligned standalone cull record (< base_state_size), keeps pairs 0..6
+    * and state_compact/state_cpu unchanged, and patches only pair 7. */
+   dyn->rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+   dyn->generation++;
+   gfx->g17p_bind_tail.valid = false;
+   out = tail1;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted);
+   const uint32_t vdm_after_cull = f.cmd.uploader.vdm.offset;
+   CHECK(vdm_after_cull > vdm_after_init);
+   CHECK(vdm_after_cull - vdm_after_init < base_state_size);
+   CHECK(gfx->g17p_bind_tail_memo.state_compact == base_state_compact);
+   CHECK(gfx->g17p_bind_tail_memo.state_cpu == base_state_cpu);
+   for (unsigned p = 0; p < 7; ++p)
+      CHECK(tail_pair_offset(tail1, p) == tail_pair_offset(tail0, p));
+   CHECK(tail_pair_offset(tail1, 7) != tail_pair_offset(tail0, 7));
+
+   /* 3. Streaming 8 distinct FS programs via zero-clone memo path: each
+    * allocates < base_state_size, patches only pair 1, and skips 4-way cache
+    * re-insert so revisiting original base_fs_prog still hits Case A exact
+    * with ZERO VDM bytes allocated! */
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   dyn->generation++;
+   for (unsigned i = 0; i < 8; ++i) {
+      const uint32_t vdm_before = f.cmd.uploader.vdm.offset;
+      const uint64_t stream_fs = base_fs_prog + (uint64_t)(i + 1) * 0x40u;
+      CHECK(hk_g17p_build_native_bind_tail(&f.cmd, &f.cs, &gfx->g17p_bind_tail,
+                                           stream_fs));
+      const uint32_t vdm_delta = f.cmd.uploader.vdm.offset - vdm_before;
+      CHECK(vdm_delta > 0 && vdm_delta < base_state_size);
+      CHECK(gfx->g17p_bind_tail_memo.state_compact == base_state_compact);
+      CHECK(gfx->g17p_bind_tail.fragment_program == stream_fs);
+   }
+
+   /* Revisit original PSO with base_fs_prog and BACK_BIT: Case A exact hit! */
+   gfx->g17p_bind_tail.valid = false;
+   const uint32_t vdm_before_revisit = f.cmd.uploader.vdm.offset;
+   out = tail2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(tail_emitted);
+   CHECK(f.cmd.uploader.vdm.offset == vdm_before_revisit);
+   CHECK(memcmp(tail0, tail2, AGX_VDM_HAL200_BIND_TAIL_LENGTH) == 0);
+
+   /* 4. Full-clone fallback after zero-clone patch: first patch pair 7 via
+    * zero-clone, then enable m5_superset.tracking and rebuild via memo path ->
+    * allocates full base_state_size and reconstructs all 8 contiguous pairs
+    * relative to the new state_compact (never stale delta on standalone pair 7). */
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+   dyn->generation++;
+   CHECK(hk_g17p_build_native_bind_tail(&f.cmd, &f.cs, &gfx->g17p_bind_tail,
+                                        base_fs_prog));
+   CHECK(gfx->g17p_bind_tail_memo.state_compact == base_state_compact);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 7) !=
+         base_state_compact + 0x6cu);
+
+   f.cmd.m5_superset.tracking = true;
+   f.cmd.m5_superset.cs = &f.cs;
+   const uint32_t vdm_before_clone = f.cmd.uploader.vdm.offset;
+   CHECK(hk_g17p_build_native_bind_tail(&f.cmd, &f.cs, &gfx->g17p_bind_tail,
+                                        base_fs_prog + 0x400u));
+   f.cmd.m5_superset.tracking = false;
+   f.cmd.m5_superset.cs = NULL;
+   CHECK(f.cmd.uploader.vdm.offset - vdm_before_clone >= base_state_size);
+   const uint32_t cloned_group = gfx->g17p_bind_tail_memo.state_compact;
+   CHECK(cloned_group != base_state_compact);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 0) ==
+         cloned_group + AGX_G17P_BIND_GROUP_BYTES +
+            (uint32_t)gfx->g17p_bind_tail_memo.viewport_length);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 1) ==
+         cloned_group + 0x00u);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 2) ==
+         cloned_group + 0x1cu);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 3) ==
+         cloned_group + 0x30u);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 4) ==
+         cloned_group + 0x4cu);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 5) ==
+         cloned_group + AGX_G17P_BIND_GROUP_BYTES);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 6) ==
+         cloned_group + 0x60u);
+   CHECK(tail_pair_offset(gfx->g17p_bind_tail.tail.bytes, 7) ==
+         cloned_group + 0x6cu);
+
+   /* 5. Negative: disabling depth_bias_enable MUST miss bind-tail cache. */
+   dyn->rs.depth_bias.enable = false;
+   dyn->generation++;
+   gfx->g17p_bind_tail.valid = false;
+   gfx->g17p_bind_tail_memo.valid = false;
+   const uint32_t vdm_before_db_off = f.cmd.uploader.vdm.offset;
+   out = tail2;
+   CHECK(hk_g17p_emit_native_bind_tail(&f.cmd, &f.cs, &out, false, false,
+                                       &tail_emitted));
+   CHECK(f.cmd.uploader.vdm.offset - vdm_before_db_off >= base_state_size);
+
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked_fs_a);
+   free(vs_a);
+   free(fs_a);
+   free(ioto_mem);
+   fixture_fini(&f);
+   printf("PASS test_zero_clone_bind_tail_and_depth_bias_decoupling\n");
+}
+
 int
 main(void)
 {
@@ -1112,5 +1367,6 @@ main(void)
    test_ppp_record_cache_single_hash_slot();
    test_emit_native_bind_tail_dyn_gen_match();
    test_g17p_bind_tail_cache_multi_pso_and_invalidation();
+   test_zero_clone_bind_tail_and_depth_bias_decoupling();
    return 0;
 }

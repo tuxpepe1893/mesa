@@ -17,6 +17,7 @@
 #include "agx_compiler.h"
 #include "agx_shader_profile.h"
 #include "agx3_fixed_dependencies.h"
+#include "agx3_pack.h"
 #include "agx_opcodes.h"
 
 struct sched_use_entry {
@@ -28,6 +29,11 @@ struct sched_use_entry {
 struct sched_ctx {
    /* Dependency graph */
    struct dag *dag;
+
+   /* Heap of ready instructions for large blocks. */
+   struct sched_node **ready;
+   unsigned nr_ready, next_ready;
+   bool lifo_collect, tex_slice, slice_batch_loads;
 
    /* Dense live set for the current block */
    BITSET_WORD *live;
@@ -48,17 +54,43 @@ struct sched_node {
    /* Instruction this node represents */
    agx_instr *instr;
 
-   /* Original position within the block (ILP scheduler only) */
+   /* Original block position, reused for head insertion order in the heap. */
    unsigned index;
 
-   /* Cached pressure delta for the current live set */
-   int32_t delta;
+   /* Pressure and ILP build separate, zero-initialized DAGs. */
+   union {
+      struct {
+         int32_t delta;
+         unsigned heap_pos; /* one-based, zero outside the heap */
+      };
+      struct {
+         signed ilp_grow;
+         unsigned ilp_dest_plus_one; /* zero until growth is fixed */
+      };
+   };
 
-   /* Whether this node roots a net live-in-shrinking chain */
-   bool defers_live_in;
+   enum {
+      READY_WAIT,
+      READY_NORMAL,
+      READY_DEFER_LIVE_IN,
+      READY_HOIST,
+      READY_VARY,
+   } priority;
 
-   /* Texture-slice rank for topological texture-slice pressure scheduling */
+   /* Slice rank for topological texture/load-slice pressure scheduling */
    int32_t tex_slice;
+   bool slice_anchor;
+};
+
+enum pressure_slice_mode {
+   PRESSURE_SLICE_NONE = 0,
+   PRESSURE_SLICE_TEX,
+   PRESSURE_SLICE_DEV_LOAD_BATCH,
+   PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+   PRESSURE_SLICE_DEV_LOAD_K_COL4,
+   PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE,
+   PRESSURE_SLICE_DEV_LOAD_K_SINGLE,
+   PRESSURE_SLICE_DEV_LOAD,
 };
 
 static inline bool
@@ -69,11 +101,59 @@ is_pressure_tex_read(const agx_instr *I)
           I->op == AGX_OPCODE_IMAGE_LOAD;
 }
 
+static inline bool
+is_pressure_wide_dev_load(const agx_instr *I, unsigned min_width16)
+{
+   return I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
+          I->nr_dests == 1 && !agx_is_null(I->dest[0]) &&
+          agx_index_size_16(I->dest[0]) >= min_width16;
+}
+
 struct tex_slice_key {
    uint32_t max_sink;
    uint32_t dist;
    uint32_t node_index;
 };
+
+static void
+dev_load_k_order_key(const agx_instr *I, uint64_t *base_out, int64_t *off_out,
+                     uint32_t *ssa_out)
+{
+   uint64_t base = 0;
+   int64_t off = I->memory_byte_offset;
+   if (I->src[1].type == AGX_INDEX_IMMEDIATE) {
+      unsigned elem_shift = 0;
+      if (!I->memory_index_is_bytes) {
+         if (I->format == AGX_FORMAT_I16)
+            elem_shift = 1;
+         else if (I->format == AGX_FORMAT_I32)
+            elem_shift = 2;
+      }
+      unsigned shift = (unsigned)I->shift + elem_shift;
+      if (shift < 32)
+         off += (int64_t)((uint64_t)I->src[1].value << shift);
+   } else {
+      base = ((uint64_t)I->src[1].type << 32) | I->src[1].value;
+   }
+   *base_out = base;
+   *off_out = off;
+   *ssa_out = I->nr_dests > 0 ? I->dest[0].value : 0;
+}
+
+static bool
+dev_load_k_order_less(const agx_instr *a, const agx_instr *b)
+{
+   uint64_t ba, bb;
+   int64_t oa, ob;
+   uint32_t sa, sb;
+   dev_load_k_order_key(a, &ba, &oa, &sa);
+   dev_load_k_order_key(b, &bb, &ob, &sb);
+   if (ba != bb)
+      return ba < bb;
+   if (oa != ob)
+      return oa < ob;
+   return sa < sb;
+}
 
 static int
 cmp_tex_slice_key(const void *pa, const void *pb)
@@ -296,9 +376,10 @@ is_early_vary_block(const agx_context *ctx, const agx_block *block)
 }
 
 static struct dag *
-create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
-           struct util_dynarray *all_nodes, struct sched_dag_state *state,
-           bool reorder_loads, bool reorder_indep_loads)
+create_dag_ex(agx_context *ctx, agx_block *block, void *memctx,
+              bool native_uniforms, struct util_dynarray *all_nodes,
+              struct sched_dag_state *state, bool reorder_loads,
+              bool reorder_indep_loads, bool cross_subgroup_shared)
 {
    /* Only the current block's current scheduling attempt needs its DAG.
     * last_write and the pressure scheduler's def/use tables clear touched
@@ -337,10 +418,13 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
     * serialize all spaces. */
    struct sched_node *memory_load[SCHED_MEM_NUM] = {NULL};
    struct sched_node *memory_store[SCHED_MEM_NUM] = {NULL};
+   struct sched_node *real_device_barrier = NULL;
    struct util_dynarray pending_loads[SCHED_MEM_NUM];
+   struct util_dynarray pending_reorder_dev_loads;
    if (reorder_indep_loads) {
       for (unsigned sp = 0; sp < SCHED_MEM_NUM; ++sp)
          util_dynarray_init(&pending_loads[sp], memctx);
+      util_dynarray_init(&pending_reorder_dev_loads, memctx);
    }
 
    /* Last unified-vertex-store write, to keep UVS writeout in program order.
@@ -427,6 +511,18 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
          dep = AGX_SCHEDULE_CLASS_NONE;
 
       bool barrier = dep == AGX_SCHEDULE_CLASS_BARRIER;
+      /* Compiler-only subgroup shared-memory barrier orders local memory
+       * accesses without emitting a hardware rendezvous or touching device
+       * memory. Non-reorderable device loads stay ordered across it, while
+       * memory_can_reorder non-coherent device loads may cross it when
+       * spill-rescue load reordering is enabled. Ordering against real
+       * barriers and ordered SCHED_MEM_DEVICE ops (DEVICE_STORE, ATOMIC,
+       * IMAGE_WRITE, coherent loads, etc.) is still tracked via
+       * real_device_barrier and pending_reorder_dev_loads. */
+      const bool subgroup_shared_barrier =
+         cross_subgroup_shared &&
+         I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3 &&
+         I->imm == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED;
       bool discards =
          I->op == AGX_OPCODE_SAMPLE_MASK || I->op == AGX_OPCODE_ZS_EMIT ||
          I->op == AGX_OPCODE_SAMPLE_MASK_AGX3 ||
@@ -442,6 +538,14 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
             serialize(node, &memory_load[sp]);
             serialize(node, &memory_store[sp]);
          }
+         if (reorder_indep_loads && cross_subgroup_shared &&
+             !subgroup_shared_barrier) {
+            util_dynarray_foreach(&pending_reorder_dev_loads,
+                                  struct sched_node *, l)
+               add_dep(node, *l);
+            util_dynarray_clear(&pending_reorder_dev_loads);
+            real_device_barrier = node;
+         }
       } else {
          const enum sched_mem_space sp = instr_mem_space(I);
 
@@ -450,8 +554,14 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
           * while allowing outer loads in two-level indirect chains to issue
           * ahead of inner dependent loads. Stores, atomics, barriers, and
           * coherent loads still flush pending_loads to preserve WAR/RAW. */
-         if (reorder_indep_loads && dep == AGX_SCHEDULE_CLASS_LOAD &&
-             independent_load_candidate(I)) {
+         if (reorder_indep_loads && cross_subgroup_shared &&
+             dep == AGX_SCHEDULE_CLASS_LOAD &&
+             I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_can_reorder &&
+             !I->coherent) {
+            add_dep(node, real_device_barrier);
+            util_dynarray_append(&pending_reorder_dev_loads, node);
+         } else if (reorder_indep_loads && dep == AGX_SCHEDULE_CLASS_LOAD &&
+                    independent_load_candidate(I)) {
             add_dep(node, memory_store[sp]);
             util_dynarray_append(&pending_loads[sp], node);
          } else {
@@ -462,6 +572,13 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
                util_dynarray_foreach(&pending_loads[sp], struct sched_node *, l)
                   add_dep(node, *l);
                util_dynarray_clear(&pending_loads[sp]);
+               if (cross_subgroup_shared && sp == SCHED_MEM_DEVICE) {
+                  util_dynarray_foreach(&pending_reorder_dev_loads,
+                                        struct sched_node *, l)
+                     add_dep(node, *l);
+                  util_dynarray_clear(&pending_reorder_dev_loads);
+                  real_device_barrier = node;
+               }
             }
 
             if (dep == AGX_SCHEDULE_CLASS_STORE)
@@ -529,6 +646,16 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    return dag;
 }
 
+static struct dag *
+create_dag(agx_context *ctx, agx_block *block, void *memctx,
+           bool native_uniforms, struct util_dynarray *all_nodes,
+           struct sched_dag_state *state, bool reorder_loads,
+           bool reorder_indep_loads)
+{
+   return create_dag_ex(ctx, block, memctx, native_uniforms, all_nodes, state,
+                        reorder_loads, reorder_indep_loads, false);
+}
+
 /*
  * Calculate the change in register pressure from scheduling a given
  * instruction. Equivalently, calculate the difference in the number of live
@@ -577,16 +704,194 @@ sched_liveness_update_dense(BITSET_WORD *live, const agx_instr *I)
       BITSET_SET(live, I->src[s].value);
 }
 
+/* Pick bottom-up. A non-positive collect beats even a more negative ALU
+ * instruction in LIFO mode. Prefer a wide read only when all deltas are
+ * positive. Within each class use the smallest delta.
+ */
+static inline unsigned
+ready_class(const struct sched_node *n)
+{
+   if (n->delta <= 0)
+      return n->instr->op == AGX_OPCODE_COLLECT ? 0 : 1;
+
+   return is_pressure_tex_read(n->instr) && n->instr->nr_dests == 1 &&
+          agx_index_size_16(n->instr->dest[0]) >= 4 ? 2 : 3;
+}
+
+static inline int32_t
+vary_producer_delta(const struct sched_ctx *s, const struct sched_node *n)
+{
+   if (n->instr->nr_srcs >= 2 && n->instr->src[1].type == AGX_INDEX_NORMAL) {
+      const struct sched_node *def = s->def_node[n->instr->src[1].value];
+      if (def)
+         return def->delta;
+   }
+   return INT32_MAX;
+}
+
+/* In a scan, a is always newer than b. In the heap, index records the
+ * order in which nodes became heads (including the initial heads).
+ */
+static inline bool
+ready_before(const struct sched_ctx *s, const struct sched_node *a,
+             const struct sched_node *b, bool heap)
+{
+   const bool newer = !heap || a->index > b->index;
+   if (a->priority != b->priority)
+      return a->priority < b->priority;
+
+   /* Sink the first WAIT_PIX and hoist pixel tests and releases, in FIFO
+    * order, to release locks and discard quads as early as possible.
+    */
+   if (a->priority == READY_WAIT || a->priority == READY_HOIST)
+      return !newer;
+
+   /* These stores also depend on the delta of a possibly unready producer.
+    * Keep this uncommon vertex mode on the direct scan.
+    */
+   if (a->priority == READY_VARY) {
+      if (a->delta != b->delta)
+         return a->delta < b->delta;
+      int32_t da = vary_producer_delta(s, a);
+      int32_t db = vary_producer_delta(s, b);
+      return da != db ? da < db : a->index > b->index;
+   }
+
+   if (s->tex_slice) {
+      /* Drain pressure reductions across all slices first, newest on ties.
+       * When batching anchor device loads per slice, hold anchor loads until
+       * their slice's consumers finish so all loads in one slice issue
+       * back-to-back in forward order (preserving MLP) before the next slice
+       * opens. */
+      const bool a_drain = a->delta < 0 && !(s->slice_batch_loads && a->slice_anchor);
+      const bool b_drain = b->delta < 0 && !(s->slice_batch_loads && b->slice_anchor);
+      if (a_drain || b_drain) {
+         if (a_drain != b_drain)
+            return a_drain;
+         return a->delta != b->delta ? a->delta < b->delta : newer;
+      }
+      if (a->tex_slice != b->tex_slice)
+         return a->tex_slice > b->tex_slice;
+      if (s->slice_batch_loads && a->slice_anchor != b->slice_anchor)
+         return !a->slice_anchor;
+   }
+
+   if (s->lifo_collect) {
+      unsigned ca = ready_class(a), cb = ready_class(b);
+      if (ca != cb)
+         return ca < cb;
+   }
+
+   if (a->delta != b->delta)
+      return a->delta < b->delta;
+   return s->lifo_collect ? newer : !newer;
+}
+
+static inline void
+ready_put(struct sched_ctx *s, unsigned pos, struct sched_node *n)
+{
+   s->ready[pos] = n;
+   n->heap_pos = pos + 1;
+}
+
+static void
+ready_up(struct sched_ctx *s, unsigned pos, struct sched_node *n)
+{
+   while (pos) {
+      unsigned parent = (pos - 1) / 2;
+      if (!ready_before(s, n, s->ready[parent], true))
+         break;
+      ready_put(s, pos, s->ready[parent]);
+      pos = parent;
+   }
+   ready_put(s, pos, n);
+}
+
+static void
+ready_down(struct sched_ctx *s, unsigned pos, struct sched_node *n)
+{
+   while (pos < s->nr_ready / 2) {
+      unsigned child = 2 * pos + 1;
+      if (child + 1 < s->nr_ready &&
+          ready_before(s, s->ready[child + 1], s->ready[child], true))
+         child++;
+      if (!ready_before(s, s->ready[child], n, true))
+         break;
+      ready_put(s, pos, s->ready[child]);
+      pos = child;
+   }
+   ready_put(s, pos, n);
+}
+
+static inline void
+adjust_delta(struct sched_ctx *s, struct sched_node *n, int32_t change)
+{
+   n->delta += change;
+   if (n->heap_pos) {
+      if (change < 0)
+         ready_up(s, n->heap_pos - 1, n);
+      else
+         ready_down(s, n->heap_pos - 1, n);
+   }
+}
+
+static struct sched_node *
+choose_instr(struct sched_ctx *s)
+{
+   if (!s->next_ready) {
+      unsigned count = 0;
+      struct sched_node *best = NULL;
+      struct sched_node *vary = NULL;
+      list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+         if (s->ready && ++count == 32)
+            goto build_heap;
+
+         if (n->priority == READY_WAIT)
+            return n;
+
+         if (n->priority == READY_VARY) {
+            if (!vary || ready_before(s, n, vary, false))
+               vary = n;
+         } else if (!best || ready_before(s, n, best, false)) {
+            best = n;
+         }
+      }
+
+      /* A ready store counts as non-deferred for live-in scheduling. */
+      if (vary && (!best || best->priority == READY_DEFER_LIVE_IN))
+         return vary;
+      return best;
+   }
+
+build_heap:
+
+   /* dag_prune_head appends newly unblocked children in edge order. Move
+    * each head into the heap exactly once. A self-linked node can still
+    * be pruned normally.
+    */
+   list_for_each_entry_safe(struct sched_node, n, &s->dag->heads, dag.link) {
+      list_delinit(&n->dag.link);
+      n->index = s->next_ready++;
+      ready_up(s, s->nr_ready++, n);
+   }
+
+   struct sched_node *best = s->ready[0];
+   best->heap_pos = 0;
+   if (--s->nr_ready)
+      ready_down(s, 0, s->ready[s->nr_ready]);
+   return best;
+}
+
 static inline void
 sched_adjust_deltas(struct sched_ctx *s, unsigned v, int32_t sign)
 {
    struct sched_node *def = s->def_node[v];
    if (def)
-      def->delta += sign * (int32_t)s->def_size[v];
+      adjust_delta(s, def, sign * (int32_t)s->def_size[v]);
 
    const struct sched_use_entry *entries = s->use_pool->data;
    for (int32_t idx = s->use_head[v]; idx >= 0; idx = entries[idx].next)
-      entries[idx].node->delta += sign * (int32_t)entries[idx].size16;
+      adjust_delta(s, entries[idx].node, sign * (int32_t)entries[idx].size16);
 }
 
 static inline void
@@ -609,171 +914,16 @@ sched_apply_instr(struct sched_ctx *s, const agx_instr *I)
    }
 }
 
-/*
- * Choose the next instruction, bottom-up. For now we use a simple greedy
- * heuristic: choose the instruction that has the best effect on liveness, while
- * hoisting sample_mask.
- */
-static struct sched_node *
-choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
-             bool tex_slice, bool defer_vary_store, bool hoist_signal_pix)
-{
-   int32_t min_delta = INT32_MAX;
-   struct sched_node *best = NULL;
-   int32_t min_collect_delta = 1;
-   struct sched_node *best_collect = NULL;
-   int32_t min_load_delta = INT32_MAX;
-   struct sched_node *best_load = NULL;
-   int32_t min_neg_delta = 0;
-   struct sched_node *best_neg = NULL;
-   int32_t max_slice = INT32_MIN;
-   struct sched_node *sample_mask_fallback = NULL;
-   struct sched_node *vary_store_fallback = NULL;
-   int32_t best_vary_delta = INT32_MAX;
-   int32_t best_vary_prod_delta = INT32_MAX;
-   bool have_non_deferred = false;
-
-   if (defer_live_in) {
-      list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
-         if (!n->defers_live_in &&
-             n->instr->op != AGX_OPCODE_SAMPLE_MASK &&
-             n->instr->op != AGX_OPCODE_SAMPLE_MASK_AGX3 &&
-             n->instr->op != AGX_OPCODE_ZS_EMIT &&
-             n->instr->op != AGX_OPCODE_ZS_EMIT_AGX3 &&
-             !(hoist_signal_pix && n->instr->op == AGX_OPCODE_SIGNAL_PIX)) {
-            have_non_deferred = true;
-            break;
-         }
-      }
-   }
-
-   list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
-      if (have_non_deferred && n->defers_live_in)
-         continue;
-      /* Heuristic: hoist sample_mask/zs_emit/signal_pix. This allows
-       * depth/stencil tests to run earlier, potentially discarding the entire
-       * quad invocation earlier, and releases pixel locks immediately after
-       * the guarded operation instead of holding them across later independent
-       * work.
-       *
-       * Since we schedule backwards, we make that happen by only choosing
-       * these instructions when all other instructions have been exhausted.
-       */
-      if (n->instr->op == AGX_OPCODE_SAMPLE_MASK ||
-          n->instr->op == AGX_OPCODE_SAMPLE_MASK_AGX3 ||
-          n->instr->op == AGX_OPCODE_ZS_EMIT ||
-          n->instr->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
-          (hoist_signal_pix && n->instr->op == AGX_OPCODE_SIGNAL_PIX)) {
-
-         if (tex_slice) {
-            if (!sample_mask_fallback)
-               sample_mask_fallback = n;
-         } else if (!best) {
-            best = n;
-            assert(min_delta == INT32_MAX);
-         }
-
-         continue;
-      }
-
-      /* Heuristic: sink wait_pix to increase parallelism. Since wait_pix does
-       * not read or write registers, this has no effect on pressure.
-       */
-      if (n->instr->op == AGX_OPCODE_WAIT_PIX)
-         return n;
-
-      /* In spilling or pressure-aware early-writeout vertex-output blocks,
-       * defer opening the next ST_VARY until the ready producers of
-       * already-scheduled ST_VARYs have drained, so live output values retire
-       * per varying instead of accumulating until STOP. Prefer zero-delta
-       * stores (immediates, uniforms, or already-live sources), then stores
-       * whose producer introduces the fewest new live registers (closing
-       * shared intermediates promptly), tie-broken by highest block index to
-       * preserve contiguous vector batches in forward order. */
-      if (defer_vary_store && n->instr->op == AGX_OPCODE_ST_VARY) {
-         const int32_t vdelta = n->delta;
-         int32_t pdelta = INT32_MAX;
-         if (n->instr->nr_srcs >= 2 &&
-             n->instr->src[1].type == AGX_INDEX_NORMAL) {
-            struct sched_node *def = s->def_node[n->instr->src[1].value];
-            if (def)
-               pdelta = def->delta;
-         }
-         if (!vary_store_fallback || vdelta < best_vary_delta ||
-             (vdelta == best_vary_delta &&
-              (pdelta < best_vary_prod_delta ||
-               (pdelta == best_vary_prod_delta &&
-                n->index > vary_store_fallback->index)))) {
-            vary_store_fallback = n;
-            best_vary_delta = vdelta;
-            best_vary_prod_delta = pdelta;
-         }
-         continue;
-      }
-
-      assert(n->delta == calculate_pressure_delta_dense(n->instr, s->live));
-      int32_t delta = n->delta;
-
-      if (tex_slice) {
-         /* Immediately drain any instruction that strictly reduces live
-          * pressure (e.g. MOV_IMM weights, ready texture reads whose consumers
-          * are all scheduled, narrowing converts) before picking within the
-          * highest active texture slice. */
-         if (delta < 0 && delta <= min_neg_delta) {
-            best_neg = n;
-            min_neg_delta = delta;
-         }
-
-         if (n->tex_slice < max_slice)
-            continue;
-         if (n->tex_slice > max_slice) {
-            max_slice = n->tex_slice;
-            min_delta = INT32_MAX;
-            best = NULL;
-            min_collect_delta = 1;
-            best_collect = NULL;
-            min_load_delta = INT32_MAX;
-            best_load = NULL;
-         }
-      }
-
-      if (lifo_collect && n->instr->op == AGX_OPCODE_COLLECT &&
-          delta <= 0 && delta <= min_collect_delta) {
-         best_collect = n;
-         min_collect_delta = delta;
-      }
-
-      if (lifo_collect && is_pressure_tex_read(n->instr) &&
-          n->instr->nr_dests == 1 &&
-          agx_index_size_16(n->instr->dest[0]) >= 4 &&
-          delta <= min_load_delta) {
-         best_load = n;
-         min_load_delta = delta;
-      }
-
-      if (lifo_collect ? (delta <= min_delta) : (delta < min_delta)) {
-         best = n;
-         min_delta = delta;
-      }
-   }
-
-   if (best_neg)
-      return best_neg;
-   if (best_collect)
-      return best_collect;
-   if (best_load && min_delta > 0)
-      return best_load;
-   if (best)
-      return best;
-   return vary_store_fallback ? vary_store_fallback : sample_mask_fallback;
-}
-
 static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
 static unsigned agx_remat_register_budget(agx_context *ctx);
 static signed ilp_ra_reserved_halves(const agx_context *ctx);
 static signed ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
                                        const uint8_t *ra_size16,
                                        BITSET_WORD *live);
+static signed ilp_block_ra_demand_live_ex(agx_context *ctx, agx_block *block,
+                                          const uint8_t *ra_size16,
+                                          BITSET_WORD *live,
+                                          bool coalesce_killed_splits);
 static signed ilp_block_ra_demand(agx_context *ctx, agx_block *block,
                                   const uint8_t *ra_size16, void *memctx);
 static signed agx_prev_occupancy_tier_max(signed peak);
@@ -935,7 +1085,8 @@ static enum pressure_result
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
                         signed spill_budget, bool lifo_collect,
-                        bool defer_live_in, bool tex_slice,
+                        bool defer_live_in,
+                        enum pressure_slice_mode slice_mode,
                         bool defer_vary_store, signed *out_peak)
 {
    const unsigned nr_dag =
@@ -1042,6 +1193,17 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       }
 
       node->delta = delta;
+      if (I->op == AGX_OPCODE_WAIT_PIX)
+         node->priority = READY_WAIT;
+      else if (I->op == AGX_OPCODE_SAMPLE_MASK ||
+               I->op == AGX_OPCODE_SAMPLE_MASK_AGX3 ||
+               I->op == AGX_OPCODE_ZS_EMIT || I->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
+               (!ctx->any_interlock && I->op == AGX_OPCODE_SIGNAL_PIX))
+         node->priority = READY_HOIST;
+      else if (defer_vary_store && I->op == AGX_OPCODE_ST_VARY)
+         node->priority = READY_VARY;
+      else
+         node->priority = READY_NORMAL;
    }
 
    bool complete = true;
@@ -1098,7 +1260,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                }
                kill_in[u] = (uint16_t)MIN2(kh, 65535u);
                const unsigned dsz = agx_index_size_16(I->dest[0]);
-               nu->defers_live_in = kill_in[u] > dsz;
+               if (kill_in[u] > dsz && nu->priority == READY_NORMAL)
+                  nu->priority = READY_DEFER_LIVE_IN;
             }
          }
          util_dynarray_foreach(all_nodes, struct sched_node *, np) {
@@ -1110,30 +1273,64 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       free(kill_in);
    }
 
+   bool tex_slice = slice_mode != PRESSURE_SLICE_NONE;
+   const bool k_dist_mode =
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_COL4 ||
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE;
+   bool slice_batch_loads = slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH ||
+                            slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                            slice_mode == PRESSURE_SLICE_DEV_LOAD_K_COL4;
+   const bool k_slice_mode =
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+      k_dist_mode ||
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_SINGLE;
+   const bool dev_load_slice =
+      slice_mode == PRESSURE_SLICE_DEV_LOAD ||
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH ||
+      k_slice_mode;
    if (tex_slice) {
-      /* Topological texture-slice assignment (zero reassociation):
-       * 1. Walk SSA edges in reverse to compute each texture read's deepest
+      /* Topological texture/wide-load slice assignment (zero reassociation):
+       * 1. Walk SSA edges in reverse to compute each anchor read's deepest
        *    distance from a sink (`dist`) and latest reachable SSA sink
-       *    (`max_sink`). Sorting textures by (max_sink ASC, dist DESC,
-       *    index ASC) recovers the true reduction order even when texture
-       *    reads were hoisted out of order, while keeping disjoint store
-       *    phases from interleaving.
-       * 2. Propagate the highest reachable texture rank forward across all DAG
+       *    (`max_sink`). Sorting anchors by (max_sink ASC, dist DESC,
+       *    index ASC) recovers the true reduction order even when reads were
+       *    hoisted out of order, while keeping disjoint store phases from
+       *    interleaving. For wide device loads, exclude high-fanout broadcast
+       *    loads (e.g. A-row weights feeding all columns) so per-column wide
+       *    loads (e.g. B-tile vectors) form the slices.
+       * 2. Propagate the highest reachable anchor rank forward across all DAG
        *    edges so every consumer slice finishes all parallel output chains
-       *    for texture k (and kills texture k) before opening texture k - 1.
-       * 3. Pull pure non-texture producers (coords, weights) into the lowest
+       *    for slice k (and kills anchor k) before opening slice k - 1.
+       * 3. Pull pure non-anchor producers (coords, weights) into the lowest
        *    slice of their consumers so they schedule right before their use. */
       struct sched_node **nodes = all_nodes->data;
       unsigned nr_tex = 0;
-      for (unsigned u = 0; u < nr_dag; ++u) {
-         nodes[u]->tex_slice = -1;
-         if (is_pressure_tex_read(nodes[u]->instr))
-            nr_tex++;
+      unsigned min_dev_width16 = 0;
+      if (slice_mode == PRESSURE_SLICE_TEX) {
+         for (unsigned u = 0; u < nr_dag; ++u) {
+            nodes[u]->tex_slice = -1;
+            nodes[u]->slice_anchor = false;
+            if (is_pressure_tex_read(nodes[u]->instr))
+               nr_tex++;
+         }
+      } else {
+         unsigned nr_w8 = 0, nr_w4 = 0;
+         for (unsigned u = 0; u < nr_dag; ++u) {
+            nodes[u]->tex_slice = -1;
+            nodes[u]->slice_anchor = false;
+            if (is_pressure_wide_dev_load(nodes[u]->instr, 8))
+               nr_w8++;
+            if (is_pressure_wide_dev_load(nodes[u]->instr, 4))
+               nr_w4++;
+         }
+         min_dev_width16 = nr_w8 >= 4 ? 8 : (nr_w4 >= 4 ? 4 : 0);
+         nr_tex = min_dev_width16 == 8 ? nr_w8 : (min_dev_width16 == 4 ? nr_w4 : 0);
       }
 
       if (nr_tex >= 4) {
          uint32_t stack_dist[256];
          uint32_t stack_sink[256];
+         uint64_t stack_sink_bits[256];
          struct tex_slice_key stack_keys[64];
          bool stack_nontex[256];
          uint32_t *dist =
@@ -1144,6 +1341,12 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             nr_dag <= ARRAY_SIZE(stack_sink)
                ? stack_sink
                : malloc(nr_dag * sizeof(*max_sink));
+         uint64_t *sink_bits =
+            dev_load_slice
+               ? (nr_dag <= ARRAY_SIZE(stack_sink_bits)
+                     ? stack_sink_bits
+                     : calloc(nr_dag, sizeof(*stack_sink_bits)))
+               : NULL;
          struct tex_slice_key *keys =
             nr_tex <= ARRAY_SIZE(stack_keys)
                ? stack_keys
@@ -1153,19 +1356,26 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                ? stack_nontex
                : calloc(nr_dag, sizeof(*is_nontex));
 
-         if (dist && max_sink && keys && is_nontex) {
+         if (dist && max_sink && keys && is_nontex &&
+             (!dev_load_slice || sink_bits)) {
             if (dist == stack_dist)
                memset(stack_dist, 0, nr_dag * sizeof(*dist));
+            if (sink_bits == stack_sink_bits)
+               memset(stack_sink_bits, 0, nr_dag * sizeof(*sink_bits));
             if (is_nontex == stack_nontex)
                memset(stack_nontex, 0, nr_dag * sizeof(*is_nontex));
             for (unsigned u = 0; u < nr_dag; ++u)
                max_sink[u] = u;
 
+            unsigned sink_id = 0;
             for (unsigned u = nr_dag; u > 0; --u) {
                const unsigned idx = u - 1;
                const agx_instr *I = nodes[idx]->instr;
                const uint32_t du = dist[idx] + 1;
                const uint32_t ms = max_sink[idx];
+               if (sink_bits && sink_bits[idx] == 0)
+                  sink_bits[idx] = BITFIELD64_BIT(sink_id++ & 63u);
+               const uint64_t sb = sink_bits ? sink_bits[idx] : 0;
                agx_foreach_ssa_src(I, src) {
                   const unsigned v = I->src[src].value;
                   struct sched_node *def = s->def_node[v];
@@ -1175,13 +1385,41 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         dist[vi] = du;
                      if (ms > max_sink[vi])
                         max_sink[vi] = ms;
+                     if (sink_bits)
+                        sink_bits[vi] |= sb;
+                  }
+               }
+            }
+
+            unsigned fanout_limit = UINT_MAX;
+            if (dev_load_slice) {
+               unsigned hist[65] = {0};
+               for (unsigned u = 0; u < nr_dag; ++u) {
+                  if (is_pressure_wide_dev_load(nodes[u]->instr, min_dev_width16)) {
+                     unsigned fo = util_bitcount64(sink_bits[u]);
+                     if (fo > 0)
+                        hist[MIN2(fo, 64u)]++;
+                  }
+               }
+               unsigned acc = 0;
+               for (unsigned fo = 1; fo <= 64; ++fo) {
+                  acc += hist[fo];
+                  if (acc >= 4) {
+                     fanout_limit = fo;
+                     break;
                   }
                }
             }
 
             unsigned k = 0;
             for (unsigned u = 0; u < nr_dag; ++u) {
-               if (is_pressure_tex_read(nodes[u]->instr)) {
+               const bool anchor =
+                  slice_mode == PRESSURE_SLICE_TEX
+                     ? is_pressure_tex_read(nodes[u]->instr)
+                     : (is_pressure_wide_dev_load(nodes[u]->instr, min_dev_width16) &&
+                        util_bitcount64(sink_bits[u]) <= fanout_limit);
+               if (anchor) {
+                  nodes[u]->slice_anchor = true;
                   keys[k++] = (struct tex_slice_key){
                      .max_sink = max_sink[u],
                      .dist = dist[u],
@@ -1189,34 +1427,122 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                   };
                }
             }
-            qsort(keys, nr_tex, sizeof(*keys), cmp_tex_slice_key);
-            for (unsigned r = 0; r < nr_tex; ++r)
-               nodes[keys[r].node_index]->tex_slice = (int32_t)r;
-
-            for (unsigned u = 0; u < nr_dag; ++u) {
-               struct sched_node *nu = nodes[u];
-               int32_t su = nu->tex_slice;
-               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
-                  struct sched_node *nv = (struct sched_node *)e->child;
-                  if (nv->index < nr_dag && nv->tex_slice > su)
-                     su = nv->tex_slice;
+            int32_t k_col_stride = 0;
+            if (k >= 4) {
+               qsort(keys, k, sizeof(*keys), cmp_tex_slice_key);
+               if (k_slice_mode) {
+                  /* Group anchors by column (max_sink, sink_bits), order each
+                   * column's loads by (index base, byte offset, SSA id) in
+                   * K_PAIR/K_SINGLE (or by topological reduction distance
+                   * first in K_COL4/K_DIST_SINGLE to match split-nibble
+                   * subtile chains like (+64B, +0B) in iq4_xs and (+16B, +0B)
+                   * in nvfp4), and transpose (col, pos) into (pos / pair_div,
+                   * col / col_batch). In K_COL4/K_DIST_SINGLE, reserve slot 0
+                   * of each K-subtile for shared intra-subtile producers
+                   * (decoded A weights) so column B loads do not sit live
+                   * across A decoding. */
+                  const unsigned pair_div =
+                     slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ? 2u : 1u;
+                  const unsigned col_batch =
+                     slice_mode == PRESSURE_SLICE_DEV_LOAD_K_COL4 ? 4u : 1u;
+                  unsigned nr_cols = 0;
+                  for (unsigned r = 0; r < k; ++r) {
+                     if (r == 0 ||
+                         keys[r].max_sink != keys[r - 1].max_sink ||
+                         sink_bits[keys[r].node_index] !=
+                            sink_bits[keys[r - 1].node_index])
+                        nr_cols++;
+                  }
+                  const unsigned nr_col_groups =
+                     (nr_cols + col_batch - 1u) / col_batch;
+                  const unsigned stride =
+                     k_dist_mode ? (nr_col_groups + 1u) : nr_cols;
+                  k_col_stride = k_dist_mode ? (int32_t)stride : 0;
+                  unsigned col_id = 0;
+                  unsigned r = 0;
+                  while (r < k) {
+                     unsigned end = r + 1;
+                     while (end < k &&
+                            keys[end].max_sink == keys[r].max_sink &&
+                            sink_bits[keys[end].node_index] ==
+                               sink_bits[keys[r].node_index])
+                        end++;
+                     for (unsigned i = r + 1; i < end; ++i) {
+                        struct tex_slice_key tmp = keys[i];
+                        const agx_instr *ti = nodes[tmp.node_index]->instr;
+                        unsigned j = i;
+                        while (j > r &&
+                               (k_dist_mode
+                                   ? (tmp.dist > keys[j - 1].dist ||
+                                      (tmp.dist == keys[j - 1].dist &&
+                                       dev_load_k_order_less(
+                                          ti, nodes[keys[j - 1].node_index]->instr)))
+                                   : dev_load_k_order_less(
+                                        ti, nodes[keys[j - 1].node_index]->instr))) {
+                           keys[j] = keys[j - 1];
+                           j--;
+                        }
+                        keys[j] = tmp;
+                     }
+                     const unsigned col_slot =
+                        k_dist_mode ? (col_id / col_batch + 1u) : col_id;
+                     for (unsigned i = r; i < end; ++i) {
+                        const unsigned k_group = (i - r) / pair_div;
+                        nodes[keys[i].node_index]->tex_slice =
+                           (int32_t)(k_group * stride + col_slot);
+                     }
+                     col_id++;
+                     r = end;
+                  }
+               } else if (slice_batch_loads) {
+                  int32_t group_rank = 0;
+                  for (unsigned r = 0; r < k; ++r) {
+                     if (r > 0 &&
+                         (keys[r].max_sink != keys[r - 1].max_sink ||
+                          sink_bits[keys[r].node_index] !=
+                             sink_bits[keys[r - 1].node_index]))
+                        group_rank++;
+                     nodes[keys[r].node_index]->tex_slice = group_rank;
+                  }
+               } else {
+                  for (unsigned r = 0; r < k; ++r)
+                     nodes[keys[r].node_index]->tex_slice = (int32_t)r;
                }
-               nu->tex_slice = su;
-               is_nontex[u] = su < 0;
-            }
 
-            for (unsigned u = nr_dag; u > 0; --u) {
-               struct sched_node *nu = nodes[u - 1];
-               const int32_t su = nu->tex_slice;
-               if (su < 0)
-                  continue;
-               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
-                  struct sched_node *nv = (struct sched_node *)e->child;
-                  if (nv->index < nr_dag && is_nontex[nv->index] &&
-                      (nv->tex_slice < 0 || su < nv->tex_slice)) {
-                     nv->tex_slice = su;
+               for (unsigned u = 0; u < nr_dag; ++u) {
+                  struct sched_node *nu = nodes[u];
+                  int32_t su = nu->tex_slice;
+                  util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                     struct sched_node *nv = (struct sched_node *)e->child;
+                     if (nv->index < nr_dag && nv->tex_slice > su)
+                        su = nv->tex_slice;
+                  }
+                  nu->tex_slice = su;
+                  is_nontex[u] = su < 0;
+               }
+
+               for (unsigned u = nr_dag; u > 0; --u) {
+                  struct sched_node *nu = nodes[u - 1];
+                  const int32_t su = nu->tex_slice;
+                  if (su < 0)
+                     continue;
+                  util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                     struct sched_node *nv = (struct sched_node *)e->child;
+                     if (nv->index >= nr_dag || !is_nontex[nv->index])
+                        continue;
+                     if (nv->tex_slice < 0) {
+                        nv->tex_slice = su;
+                     } else if (k_col_stride > 0 && su != nv->tex_slice &&
+                                (su / k_col_stride) ==
+                                   (nv->tex_slice / k_col_stride)) {
+                        nv->tex_slice = (su / k_col_stride) * k_col_stride;
+                     } else if (su < nv->tex_slice) {
+                        nv->tex_slice = su;
+                     }
                   }
                }
+            } else {
+               tex_slice = false;
             }
          } else {
             complete = false;
@@ -1227,6 +1553,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             free(is_nontex);
          if (keys != stack_keys)
             free(keys);
+         if (sink_bits && sink_bits != stack_sink_bits)
+            free(sink_bits);
          if (max_sink != stack_sink)
             free(max_sink);
          if (dist != stack_dist)
@@ -1247,10 +1575,18 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
    unsigned nr_ins = 0;
 
-   while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node =
-         choose_instr(s, lifo_collect, defer_live_in, tex_slice,
-                      defer_vary_store, !ctx->any_interlock);
+   /* Long reductions can leave thousands of producers ready at once.
+    * Reuse the now-dead block order as an indexed heap. Small blocks and
+    * producer-sensitive varying stores keep the direct scan.
+    */
+   s->ready = !defer_vary_store ? all_nodes->data : NULL;
+   s->nr_ready = s->next_ready = 0;
+   s->lifo_collect = lifo_collect;
+   s->tex_slice = tex_slice;
+   s->slice_batch_loads = tex_slice && slice_batch_loads;
+
+   while (s->nr_ready || !list_is_empty(&s->dag->heads)) {
+      struct sched_node *node = choose_instr(s);
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
@@ -1301,6 +1637,238 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       free(schedule);
 
    return complete ? PRESSURE_APPLIED : PRESSURE_INCOMPLETE;
+}
+
+/* Top-down LIFO pressure schedule on the reversed dependency DAG.
+ *
+ * Bottom-up scheduling drains fan-in trees well, but on wide fan-out DAGs
+ * (where shared producers feed multiple independent state chains) every
+ * bottom-up root order can keep multiple chains live simultaneously. Walking
+ * forward with LIFO tie-breaking on pressure delta drains one chain before
+ * opening the next. Invoked only as a fallback on blocks that still exceed the
+ * spill budget after bottom-up scheduling.
+ */
+static bool
+pressure_schedule_block_topdown(agx_context *ctx, agx_block *block,
+                                struct sched_ctx *s,
+                                struct util_dynarray *all_nodes,
+                                signed *out_peak)
+{
+   const unsigned nr_dag =
+      util_dynarray_num_elements(all_nodes, struct sched_node *);
+   if (nr_dag <= 1)
+      return false;
+
+   struct sched_node **nodes = all_nodes->data;
+
+   unsigned total_edges = 0;
+   for (unsigned u = 0; u < nr_dag; ++u)
+      total_edges +=
+         util_dynarray_num_elements(&nodes[u]->dag.edges, struct dag_edge);
+
+   unsigned *indeg = calloc(nr_dag, sizeof(*indeg));
+   unsigned *succ_cnt = calloc(nr_dag, sizeof(*succ_cnt));
+   unsigned *succ_off = malloc((nr_dag + 1) * sizeof(*succ_off));
+   unsigned *succ_idx = total_edges ? malloc(total_edges * sizeof(*succ_idx)) : NULL;
+   unsigned *dist = calloc(nr_dag, sizeof(*dist));
+   unsigned *rem_uses = calloc(ctx->alloc, sizeof(*rem_uses));
+   unsigned *ready = malloc(nr_dag * sizeof(*ready));
+   unsigned *ready_step = malloc(nr_dag * sizeof(*ready_step));
+   struct sched_node **schedule = malloc(nr_dag * sizeof(*schedule));
+   if (!indeg || !succ_cnt || !succ_off || (total_edges && !succ_idx) ||
+       !dist || !rem_uses || !ready || !ready_step || !schedule) {
+      free(indeg);
+      free(succ_cnt);
+      free(succ_off);
+      free(succ_idx);
+      free(dist);
+      free(rem_uses);
+      free(ready);
+      free(ready_step);
+      free(schedule);
+      return false;
+   }
+
+   /* Reverse bottom-up edges (after -> before) into execution order
+    * (before -> after). */
+   for (unsigned u = 0; u < nr_dag; ++u) {
+      util_dynarray_foreach(&nodes[u]->dag.edges, struct dag_edge, e) {
+         struct sched_node *pred = (struct sched_node *)e->child;
+         assert(pred->index < nr_dag);
+         succ_cnt[pred->index]++;
+         indeg[u]++;
+      }
+   }
+
+   succ_off[0] = 0;
+   for (unsigned u = 0; u < nr_dag; ++u) {
+      succ_off[u + 1] = succ_off[u] + succ_cnt[u];
+      succ_cnt[u] = 0;
+   }
+   for (unsigned u = 0; u < nr_dag; ++u) {
+      util_dynarray_foreach(&nodes[u]->dag.edges, struct dag_edge, e) {
+         struct sched_node *pred = (struct sched_node *)e->child;
+         const unsigned p = pred->index;
+         succ_idx[succ_off[p] + succ_cnt[p]++] = u;
+      }
+   }
+
+   /* Longest distance to any sink in execution order: nodes are already in
+    * valid program (topological) order, so one reverse pass suffices. */
+   for (unsigned u = nr_dag; u-- > 0;) {
+      unsigned d = 0;
+      for (unsigned e = succ_off[u]; e < succ_off[u + 1]; ++e) {
+         const unsigned w = succ_idx[e];
+         if (dist[w] + 1 > d)
+            d = dist[w] + 1;
+      }
+      dist[u] = d;
+   }
+
+   /* Count remaining SSA uses (live-out + tail after logical end + DAG body). */
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+      if (v < ctx->alloc)
+         rem_uses[v]++;
+   }
+   unsigned seen = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (seen++ < nr_dag)
+         continue;
+      agx_foreach_ssa_src(I, src) {
+         if (I->src[src].value < ctx->alloc)
+            rem_uses[I->src[src].value]++;
+      }
+   }
+   for (unsigned u = 0; u < nr_dag; ++u) {
+      const agx_instr *I = nodes[u]->instr;
+      agx_foreach_ssa_src(I, src) {
+         if (I->src[src].value < ctx->alloc)
+            rem_uses[I->src[src].value]++;
+      }
+   }
+
+   signed cur_pressure = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+      if (v < ctx->alloc && rem_uses[v] > 0)
+         cur_pressure += s->def_size[v];
+   }
+   signed max_pressure = cur_pressure;
+
+   unsigned nr_ready = 0;
+   for (unsigned u = 0; u < nr_dag; ++u) {
+      if (indeg[u] == 0) {
+         ready[nr_ready++] = u;
+         ready_step[u] = 0;
+      }
+   }
+
+   unsigned step = 1;
+   unsigned nr_ins = 0;
+   while (nr_ready > 0) {
+      unsigned best_pos = 0;
+      int32_t best_delta = INT32_MAX;
+      unsigned best_step = 0;
+      unsigned best_dist = 0;
+
+      for (unsigned r = 0; r < nr_ready; ++r) {
+         const unsigned u = ready[r];
+         const agx_instr *I = nodes[u]->instr;
+         int32_t delta = 0;
+
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            if (v < ctx->alloc && rem_uses[v] > 0)
+               delta += s->def_size[v];
+         }
+         agx_foreach_ssa_src(I, src) {
+            const unsigned v = I->src[src].value;
+            if (v >= ctx->alloc)
+               continue;
+            bool dup = false;
+            for (unsigned prev = 0; prev < src; ++prev) {
+               if (I->src[prev].type == AGX_INDEX_NORMAL &&
+                   I->src[prev].value == v) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (dup)
+               continue;
+            unsigned occ = 1;
+            for (unsigned nxt = src + 1; nxt < I->nr_srcs; ++nxt) {
+               if (I->src[nxt].type == AGX_INDEX_NORMAL &&
+                   I->src[nxt].value == v)
+                  occ++;
+            }
+            if (rem_uses[v] == occ)
+               delta -= s->def_size[v];
+         }
+
+         const unsigned st = ready_step[u];
+         const unsigned du = dist[u];
+         if (delta < best_delta ||
+             (delta == best_delta &&
+              (st > best_step || (st == best_step && du > best_dist)))) {
+            best_delta = delta;
+            best_step = st;
+            best_dist = du;
+            best_pos = r;
+         }
+      }
+
+      const unsigned u = ready[best_pos];
+      ready[best_pos] = ready[--nr_ready];
+      schedule[nr_ins++] = nodes[u];
+
+      const agx_instr *I = nodes[u]->instr;
+      signed transient = 0;
+      agx_foreach_ssa_dest(I, d) {
+         const unsigned v = I->dest[d].value;
+         if (v < ctx->alloc)
+            transient += s->def_size[v];
+      }
+      max_pressure = MAX2(max_pressure, cur_pressure + transient);
+      cur_pressure += best_delta;
+      max_pressure = MAX2(max_pressure, cur_pressure);
+
+      agx_foreach_ssa_src(I, src) {
+         const unsigned v = I->src[src].value;
+         if (v < ctx->alloc && rem_uses[v] > 0)
+            rem_uses[v]--;
+      }
+
+      const unsigned cur_step = step++;
+      const unsigned start = succ_off[u];
+      const unsigned end = succ_off[u + 1];
+      for (unsigned e = start; e < end; ++e) {
+         const unsigned w = succ_idx[e];
+         assert(indeg[w] > 0);
+         if (--indeg[w] == 0) {
+            ready[nr_ready++] = w;
+            ready_step[w] = cur_step;
+         }
+      }
+   }
+
+   assert(nr_ins == nr_dag);
+   for (unsigned i = nr_dag; i-- > 0;) {
+      agx_remove_instruction(schedule[i]->instr);
+      list_add(&schedule[i]->instr->link, &block->instructions);
+   }
+
+   if (out_peak)
+      *out_peak = max_pressure;
+
+   free(indeg);
+   free(succ_cnt);
+   free(succ_off);
+   free(succ_idx);
+   free(dist);
+   free(rem_uses);
+   free(ready);
+   free(ready_step);
+   free(schedule);
+   return true;
 }
 
 static int64_t
@@ -1492,6 +2060,8 @@ agx_pressure_schedule(agx_context *ctx)
        ctx->m5_dense_sample_cap == 0)
          ? MIN2(spill_budget, (signed)ctx->occupancy_remat_cap)
          : spill_budget;
+   const signed ssa_spill_budget =
+      has_spill_budget ? pressure_budget - ilp_ra_reserved_halves(ctx) : 0;
 
    const unsigned nr_blocks = ctx->num_blocks;
    bool stack_block_has_matmad[128];
@@ -1510,6 +2080,7 @@ agx_pressure_schedule(agx_context *ctx)
    signed program_peak = 0;
 
    agx_foreach_block(ctx, block) {
+      block->dev_load_sliced = false;
       if (list_is_empty(&block->instructions) ||
           list_is_singular(&block->instructions))
          continue;
@@ -1583,7 +2154,7 @@ agx_pressure_schedule(agx_context *ctx)
                signed tmp_peak = 0;
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
                                        early_budget, early_modes[m].lifo, false,
-                                       false, true, &tmp_peak);
+                                       PRESSURE_SLICE_NONE, true, &tmp_peak);
                const signed cand_ra =
                   ilp_block_ra_demand_live(ctx, block, ra_size16, live);
                const signed cand_remat =
@@ -1630,8 +2201,8 @@ agx_pressure_schedule(agx_context *ctx)
       const bool break_peak_ties = is_agx3;
       const enum pressure_result initial =
          pressure_schedule_block(ctx, block, &sctx, &all_nodes, break_peak_ties,
-                                 pressure_budget, false, false, false, false,
-                                 &block_peak);
+                                 pressure_budget, false, false,
+                                 PRESSURE_SLICE_NONE, false, &block_peak);
       bool same_deps = false;
       bool retry_reorder = !has_matmad;
 
@@ -1645,8 +2216,8 @@ agx_pressure_schedule(agx_context *ctx)
          if (sctx.dag) {
             const enum pressure_result lifo =
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       pressure_budget, true, false, false,
-                                       false, &block_peak);
+                                       pressure_budget, true, false,
+                                       PRESSURE_SLICE_NONE, false, &block_peak);
 
             /* Without independent loads, the pending lists stay empty and
              * reordering cannot change an edge. Both retries would repeat
@@ -1667,19 +2238,19 @@ agx_pressure_schedule(agx_context *ctx)
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    pressure_budget, false, false, false, false,
-                                    &block_peak);
+                                    pressure_budget, false, false,
+                                    PRESSURE_SLICE_NONE, false, &block_peak);
          if (block_peak > pressure_budget) {
             sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                   &dag_state, false, true);
             if (sctx.dag)
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       pressure_budget, true, false, false,
-                                       false, &block_peak);
+                                       pressure_budget, true, false,
+                                       PRESSURE_SLICE_NONE, false, &block_peak);
          }
       }
 
-      if (has_spill_budget && block_peak > pressure_budget &&
+      if (has_spill_budget && block_peak > ssa_spill_budget &&
           (!ra_size16 || !remat_size16)) {
          free(ra_size16);
          free(remat_size16);
@@ -1701,13 +2272,16 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      if (has_spill_budget && block_peak > pressure_budget &&
+      if (has_spill_budget && block_peak > ssa_spill_budget &&
           ra_size16 && remat_size16) {
+         signed best_remat =
+            ilp_block_ra_demand_live(ctx, block, remat_size16, live);
          unsigned nr_orig = 0;
-         agx_instr **orig_order = save_block_order(block, &nr_orig);
+         agx_instr **orig_order =
+            (block_peak > pressure_budget || best_remat > pressure_budget)
+               ? save_block_order(block, &nr_orig)
+               : NULL;
          if (orig_order) {
-            signed best_remat =
-               ilp_block_ra_demand_live(ctx, block, remat_size16, live);
             int64_t best_excess = block_remat_excess(
                ctx, block, remat_size16, pressure_budget, live);
             signed best_ra =
@@ -1726,8 +2300,9 @@ agx_pressure_schedule(agx_context *ctx)
                signed tmp_peak = 0;
                const enum pressure_result remat =
                   pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                          pressure_budget, false, true, false,
-                                          false, &tmp_peak);
+                                          pressure_budget, false, true,
+                                          PRESSURE_SLICE_NONE, false,
+                                          &tmp_peak);
                const signed cand_remat =
                   ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                const int64_t cand_excess = block_remat_excess(
@@ -1757,11 +2332,14 @@ agx_pressure_schedule(agx_context *ctx)
 
             if (best_remat > pressure_budget) {
                unsigned nr_tex = 0;
+               unsigned nr_wide_dev = 0;
                agx_foreach_instr_in_block(block, I) {
                   if (instr_after_logical_end(I))
                      break;
-                  if (is_pressure_tex_read(I) && ++nr_tex >= 4)
-                     break;
+                  if (is_pressure_tex_read(I))
+                     nr_tex++;
+                  else if (is_pressure_wide_dev_load(I, 4))
+                     nr_wide_dev++;
                }
                if (nr_tex >= 4) {
                   restore_block_order(block, orig_order, nr_orig);
@@ -1771,7 +2349,8 @@ agx_pressure_schedule(agx_context *ctx)
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
                                              true, pressure_budget, true, false,
-                                             true, false, &tmp_peak);
+                                             PRESSURE_SLICE_TEX, false,
+                                             &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
@@ -1788,6 +2367,91 @@ agx_pressure_schedule(agx_context *ctx)
                         best_excess = cand_excess;
                         best_ra = cand_ra;
                         best_peak = tmp_peak;
+                     }
+                  }
+               }
+               /* Wide device-load slicing serializes independent output columns
+                * to collapse peak pressure, so only invoke it when non-remat
+                * demand exceeds pressure_budget by more than the 24-half
+                * window that agx_remat_high_pressure_chains() and RA can
+                * absorb without spilling. First try column-batched slicing so
+                * all loads feeding one reduction group issue back-to-back
+                * (preserving memory-level parallelism). If column batching
+                * still exceeds the 24-half remat window (e.g. 4-row quantized
+                * GEMM where decoded A weights across all K-subtiles overflow
+                * registers), try K-subtile-major slicing (paired loads first,
+                * then single-load when > 32 halves over budget), falling back
+                * to per-load column slicing only if demand still exceeds
+                * budget. */
+               if (best_remat > pressure_budget + 24 &&
+                   ctx->stage == MESA_SHADER_COMPUTE && nr_wide_dev >= 4) {
+                  const enum pressure_slice_mode dev_modes[6] = {
+                     PRESSURE_SLICE_DEV_LOAD_BATCH,
+                     PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+                     PRESSURE_SLICE_DEV_LOAD_K_COL4,
+                     PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE,
+                     PRESSURE_SLICE_DEV_LOAD_K_SINGLE,
+                     PRESSURE_SLICE_DEV_LOAD,
+                  };
+                  for (unsigned dm = 0;
+                       dm < ARRAY_SIZE(dev_modes) && best_remat > pressure_budget;
+                       ++dm) {
+                     const bool is_k_dist =
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_COL4 ||
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE;
+                     const bool is_k_slice =
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                        is_k_dist ||
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_SINGLE;
+                     if (is_k_slice && ctx->key && ctx->key->fast_compile)
+                        continue;
+                     if ((dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                          is_k_dist) &&
+                         best_remat <= pressure_budget + 24)
+                        continue;
+                     if (dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_SINGLE &&
+                         best_remat <= pressure_budget + 32)
+                        continue;
+                     restore_block_order(block, orig_order, nr_orig);
+                     sctx.dag = create_dag_ex(ctx, block, memctx,
+                                              native_uniforms, &all_nodes,
+                                              &dag_state, false, true, true);
+                     if (!sctx.dag)
+                        continue;
+                     signed tmp_peak = 0;
+                     pressure_schedule_block(ctx, block, &sctx, &all_nodes,
+                                             true, pressure_budget, true, false,
+                                             dev_modes[dm], false, &tmp_peak);
+                     const signed cand_remat =
+                        ilp_block_ra_demand_live(ctx, block, remat_size16, live);
+                     const int64_t cand_excess = block_remat_excess(
+                        ctx, block, remat_size16, pressure_budget, live);
+                     const signed cand_ra =
+                        ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+                     /* K-subtile transposition scatters column accesses across
+                      * cache lines, so only adopt it when it brings demand
+                      * into the 24-half remat window or cuts demand by at
+                      * least 16 halves (two vec4 loads). */
+                     const bool k_slice_worthwhile =
+                        !is_k_slice ||
+                        cand_remat <= pressure_budget + 24 ||
+                        cand_remat + 16 <= best_remat;
+                     if (k_slice_worthwhile &&
+                         (cand_remat < best_remat ||
+                          (cand_remat == best_remat &&
+                           (cand_excess < best_excess ||
+                            (cand_excess == best_excess &&
+                             cand_ra < best_ra))))) {
+                        free(best_order);
+                        best_order = save_block_order(block, &best_nr);
+                        best_remat = cand_remat;
+                        best_excess = cand_excess;
+                        best_ra = cand_ra;
+                        best_peak = tmp_peak;
+                        block->dev_load_sliced =
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_BATCH ||
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_COL4;
                      }
                   }
                }
@@ -1810,7 +2474,8 @@ agx_pressure_schedule(agx_context *ctx)
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
                                              true, pressure_budget, true, false,
-                                             false, true, &tmp_peak);
+                                             PRESSURE_SLICE_NONE, true,
+                                             &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
@@ -1832,6 +2497,42 @@ agx_pressure_schedule(agx_context *ctx)
                }
             }
 
+            if (best_remat > pressure_budget) {
+               for (unsigned pass = 0; pass < (has_matmad ? 1u : 2u); ++pass) {
+                  const bool reorder = pass == 1 || has_matmad;
+                  restore_block_order(block, orig_order, nr_orig);
+                  sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
+                                        &all_nodes, &dag_state, false, reorder);
+                  if (!sctx.dag)
+                     continue;
+                  signed tmp_peak = 0;
+                  if (!pressure_schedule_block_topdown(
+                         ctx, block, &sctx, &all_nodes, &tmp_peak))
+                     continue;
+                  const signed cand_remat =
+                     ilp_block_ra_demand_live(ctx, block, remat_size16, live);
+                  const int64_t cand_excess = block_remat_excess(
+                     ctx, block, remat_size16, pressure_budget, live);
+                  const signed cand_ra =
+                     ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+                  if (cand_remat < best_remat ||
+                      (cand_remat == best_remat &&
+                       (cand_excess < best_excess ||
+                        (cand_excess == best_excess && cand_ra < best_ra)))) {
+                     free(best_order);
+                     best_order = save_block_order(block, &best_nr);
+                     best_remat = cand_remat;
+                     best_excess = cand_excess;
+                     best_ra = cand_ra;
+                     best_peak = tmp_peak;
+                     if (!best_order)
+                        continue;
+                  }
+                  if (same_deps)
+                     break;
+               }
+            }
+
             if (best_order) {
                restore_block_order(block, best_order, best_nr);
                free(best_order);
@@ -1840,6 +2541,110 @@ agx_pressure_schedule(agx_context *ctx)
                restore_block_order(block, orig_order, nr_orig);
             }
             free(orig_order);
+         }
+      }
+
+      /* On G18G compute, wide multi-column blocks that barely fit below the
+       * 248-half spill ceiling can still land in the lowest 384-thread
+       * occupancy tier (> 232 halves) by holding all independent columns live
+       * at once. Try column-batched wide device-load slicing (preserving full
+       * intra-column MLP), then column-batched slicing across compiler-only
+       * subgroup-shared barriers for non-spilling 384-thread blocks, and
+       * finally K-paired slicing (accounting for in-place coalesced killed
+       * splits when no texture bank constraints are present). */
+      if (has_spill_budget && ctx->key && agx_is_agx3d(&ctx->key->dev) &&
+          !ctx->is_preamble && !ctx->key->is_helper && !ctx->key->fast_compile &&
+          ctx->stage == MESA_SHADER_COMPUTE && !has_matmad &&
+          block_peak > 232) {
+         unsigned nr_wide_dev = 0;
+         bool has_subgroup_bar = false;
+         bool has_tex = false;
+         agx_foreach_instr_in_block(block, I) {
+            if (instr_after_logical_end(I))
+               break;
+            if (is_pressure_wide_dev_load(I, 4))
+               nr_wide_dev++;
+            else if (I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3 &&
+                     I->imm == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED)
+               has_subgroup_bar = true;
+            else if (is_pressure_tex_read(I))
+               has_tex = true;
+         }
+         if (nr_wide_dev >= 4) {
+            if (!ra_size16 && ctx->alloc > 0) {
+               ra_size16 = calloc(ctx->alloc, sizeof(*ra_size16));
+               if (ra_size16) {
+                  agx_foreach_instr_global(ctx, I) {
+                     agx_foreach_ssa_dest(I, d) {
+                        const unsigned v = I->dest[d].value;
+                        if (v < ctx->alloc) {
+                           ra_size16[v] = util_next_power_of_two(
+                              agx_index_size_16(I->dest[d]));
+                        }
+                     }
+                  }
+               }
+            }
+            if (ra_size16) {
+               const signed cur_ra =
+                  ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+               if (cur_ra > 232) {
+                  unsigned nr_orig = 0;
+                  agx_instr **orig_order = save_block_order(block, &nr_orig);
+                  if (orig_order) {
+                     /* Column-batched slicing preserves intra-column cache
+                      * locality, so any escape out of the 384-thread tier
+                      * (<= 232 halves) pays off. Crossing a subgroup-shared
+                      * barrier or K-paired slicing carries extra ordering /
+                      * cache-line cost, so require at least a two-tier jump
+                      * into >= 512 threads (<= 208 halves). */
+                     const struct {
+                        enum pressure_slice_mode mode;
+                        bool cross_subgroup_shared;
+                        bool coalesce_splits;
+                        signed target_ra;
+                     } rescue_tries[3] = {
+                        {PRESSURE_SLICE_DEV_LOAD_BATCH, false, false, 232},
+                        {PRESSURE_SLICE_DEV_LOAD_BATCH, true, false, 208},
+                        {PRESSURE_SLICE_DEV_LOAD_K_PAIR, false, !has_tex, 208},
+                     };
+                     bool accepted = false;
+                     for (unsigned rm = 0; rm < ARRAY_SIZE(rescue_tries); ++rm) {
+                        if (rescue_tries[rm].mode ==
+                               PRESSURE_SLICE_DEV_LOAD_BATCH &&
+                            block->dev_load_sliced)
+                           continue;
+                        if (rescue_tries[rm].cross_subgroup_shared &&
+                            (!has_subgroup_bar || cur_ra > pressure_budget))
+                           continue;
+                        restore_block_order(block, orig_order, nr_orig);
+                        sctx.dag = create_dag_ex(
+                           ctx, block, memctx, native_uniforms, &all_nodes,
+                           &dag_state, false, true,
+                           rescue_tries[rm].cross_subgroup_shared);
+                        if (!sctx.dag)
+                           continue;
+                        signed tmp_peak = 0;
+                        pressure_schedule_block(ctx, block, &sctx, &all_nodes,
+                                                true, pressure_budget, true,
+                                                false, rescue_tries[rm].mode,
+                                                false, &tmp_peak);
+                        const signed cand_ra = ilp_block_ra_demand_live_ex(
+                           ctx, block, ra_size16, live,
+                           rescue_tries[rm].coalesce_splits);
+                        if (cand_ra <= rescue_tries[rm].target_ra) {
+                           block_peak = MIN2(block_peak, tmp_peak);
+                           block->dev_load_sliced = true;
+                           accepted = true;
+                           break;
+                        }
+                     }
+                     if (!accepted)
+                        restore_block_order(block, orig_order, nr_orig);
+                     free(orig_order);
+                  }
+               }
+            }
          }
       }
 
@@ -2032,8 +2837,8 @@ agx_pressure_schedule(agx_context *ctx)
                         signed tmp_peak = 0;
                         pressure_schedule_block(
                            ctx, block, &sctx, &all_nodes, true, target_tier,
-                           modes[m].lifo_collect, modes[m].defer_live_in, false,
-                           early_vary, &tmp_peak);
+                           modes[m].lifo_collect, modes[m].defer_live_in,
+                           PRESSURE_SLICE_NONE, early_vary, &tmp_peak);
                         const signed cand_ra = ilp_block_ra_demand_live(
                            ctx, block, ra_size16, live);
                         const signed cand_remat = ilp_block_ra_demand_live(
@@ -2083,7 +2888,8 @@ agx_pressure_schedule(agx_context *ctx)
                            pressure_schedule_block(ctx, block, &sctx,
                                                    &all_nodes, true,
                                                    target_tier, true, false,
-                                                   true, false, &tmp_peak);
+                                                   PRESSURE_SLICE_TEX, false,
+                                                   &tmp_peak);
                            const signed cand_ra = ilp_block_ra_demand_live(
                               ctx, block, ra_size16, live);
                            const signed cand_remat = ilp_block_ra_demand_live(
@@ -2537,8 +3343,9 @@ ilp_order_ra_demand(const agx_context *ctx, struct sched_node **order,
 }
 
 static signed
-ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
-                         const uint8_t *ra_size16, BITSET_WORD *live)
+ilp_block_ra_demand_live_ex(agx_context *ctx, agx_block *block,
+                            const uint8_t *ra_size16, BITSET_WORD *live,
+                            bool coalesce_killed_splits)
 {
    signed live_after = ilp_ra_reserved_halves(ctx);
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
@@ -2573,7 +3380,14 @@ ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
             unread_dest_w += ra_size16[dv];
       }
 
-      signed demand_at_i = live_after + unread_dest_w + killed_w;
+      /* RA coalesces a killed SPLIT in place into its source vector, so the
+       * destinations do not simultaneously occupy separate registers from the
+       * killed source. */
+      const bool coalesced_split =
+         coalesce_killed_splits && I->op == AGX_OPCODE_SPLIT && killed_w > 0;
+      signed demand_at_i = coalesced_split
+                              ? (live_after + unread_dest_w)
+                              : (live_after + unread_dest_w + killed_w);
       if (I->op == AGX_OPCODE_PRELOAD) {
          signed floor = (signed)(I->src[0].value + agx_size_align_16(I->src[0].size));
          demand_at_i = MAX2(demand_at_i, floor);
@@ -2592,21 +3406,50 @@ ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
 }
 
 static signed
-ilp_block_ra_demand(agx_context *ctx, agx_block *block,
-                    const uint8_t *ra_size16, void *memctx)
+ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
+                         const uint8_t *ra_size16, BITSET_WORD *live)
+{
+   return ilp_block_ra_demand_live_ex(ctx, block, ra_size16, live, false);
+}
+
+static agx_ra_demand_alloc_fn ilp_ra_demand_alloc_hook;
+
+void
+agx_set_ra_demand_alloc_for_test(agx_ra_demand_alloc_fn fn)
+{
+   ilp_ra_demand_alloc_hook = fn;
+}
+
+static signed
+ilp_block_ra_demand_ex(agx_context *ctx, agx_block *block,
+                       const uint8_t *ra_size16, void *memctx,
+                       bool coalesce_killed_splits)
 {
    const unsigned live_words = BITSET_WORDS(ctx->alloc);
    BITSET_WORD live_stack[BITSET_WORDS(2048)];
-   BITSET_WORD *live = live_words <= ARRAY_SIZE(live_stack)
-                          ? live_stack
-                          : ralloc_array(memctx, BITSET_WORD, live_words);
+   BITSET_WORD *live =
+      live_words <= ARRAY_SIZE(live_stack)
+         ? live_stack
+         : (ilp_ra_demand_alloc_hook
+               ? ilp_ra_demand_alloc_hook(memctx, live_words)
+               : ralloc_array(memctx, BITSET_WORD, live_words));
    if (!live)
-      return 0;
+      return -1;
    memset(live, 0, live_words * sizeof(BITSET_WORD));
-   signed max_demand = ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+   signed max_demand = ilp_block_ra_demand_live_ex(
+      ctx, block, ra_size16, live, coalesce_killed_splits);
    if (live != live_stack)
       ralloc_free(live);
    return max_demand;
+}
+
+static signed
+ilp_block_ra_demand(agx_context *ctx, agx_block *block,
+                    const uint8_t *ra_size16, void *memctx)
+{
+   const signed demand =
+      ilp_block_ra_demand_ex(ctx, block, ra_size16, memctx, false);
+   return demand < 0 ? 0 : demand;
 }
 
 static bool
@@ -3580,6 +4423,97 @@ ilp_mark_consumed_with_dist(unsigned v, const int *load_id,
 
 /* Measure simultaneous in-flight sample overlap and issue-to-use distance
  * across non-loop and loop blocks (ignoring SPLIT/COLLECT plumbing). */
+/* Count how many device_load instructions in `block` issue while at least one
+ * earlier device_load in the same block is still unconsumed. A serialized loop
+ * (where each load is consumed before the next issues) returns 0 or near-0. */
+static unsigned
+ilp_block_device_load_overlaps(const agx_context *ctx, const agx_block *block,
+                               void *memctx)
+{
+   if (!ctx->alloc)
+      return 0;
+
+   unsigned nloads = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         nloads++;
+   }
+   if (nloads < 2)
+      return 0;
+
+   int *load_id = ralloc_array(memctx, int, ctx->alloc);
+   agx_instr **load_collect = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+   bool *consumed = rzalloc_array(memctx, bool, nloads);
+   if (!load_id || !load_collect || !consumed) {
+      ralloc_free(load_id);
+      ralloc_free(load_collect);
+      ralloc_free(consumed);
+      return 0;
+   }
+   for (unsigned v = 0; v < ctx->alloc; ++v)
+      load_id[v] = -1;
+
+   unsigned lid = 0, in_flight = 0, overlapping = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+      if (I->op == AGX_OPCODE_SPLIT && I->src[0].type == AGX_INDEX_NORMAL) {
+         const unsigned sv = I->src[0].value;
+         if (sv < ctx->alloc) {
+            if (load_id[sv] >= 0) {
+               agx_foreach_ssa_dest(I, d)
+                  load_id[I->dest[d].value] = load_id[sv];
+            } else if (load_collect[sv]) {
+               agx_foreach_ssa_dest(I, d)
+                  load_collect[I->dest[d].value] = load_collect[sv];
+            }
+         }
+         continue;
+      }
+      if (I->op == AGX_OPCODE_COLLECT) {
+         bool from_load = false;
+         agx_foreach_ssa_src(I, si) {
+            const unsigned sv = I->src[si].value;
+            if (sv < ctx->alloc && (load_id[sv] >= 0 || load_collect[sv])) {
+               from_load = true;
+               break;
+            }
+         }
+         if (from_load) {
+            agx_foreach_ssa_dest(I, d)
+               load_collect[I->dest[d].value] = I;
+         }
+         continue;
+      }
+
+      agx_foreach_ssa_src(I, si) {
+         const unsigned sv = I->src[si].value;
+         if (sv < ctx->alloc) {
+            ilp_mark_consumed_with_dist(sv, load_id, load_collect, consumed,
+                                        &in_flight, NULL, 0, NULL);
+         }
+      }
+
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         if (in_flight > 0)
+            overlapping++;
+         in_flight++;
+         agx_foreach_ssa_dest(I, d)
+            load_id[I->dest[d].value] = (int)lid;
+         lid++;
+      }
+   }
+
+   ralloc_free(load_id);
+   ralloc_free(load_collect);
+   ralloc_free(consumed);
+   return overlapping;
+}
+
 void
 agx_measure_sample_overlaps(const agx_context *ctx,
                             struct agx_sample_overlap_stats *out)
@@ -3939,6 +4873,103 @@ agx_count_pure_load_stream_overlaps(const agx_context *ctx)
    return overlapping_blocks;
 }
 
+/* Count simultaneous in-flight DEVICE_LOAD overlaps across an instruction order
+ * (ignoring SPLIT/COLLECT plumbing), mirroring agx_measure_sample_overlaps().
+ * Used to ensure ILP rescheduling does not break batched wide device-load
+ * groups produced by spill rescue. */
+static unsigned
+ilp_order_dev_load_overlaps(const agx_context *ctx,
+                            struct sched_node *const *arr, unsigned n)
+{
+   if (!ctx->alloc || n < 2)
+      return 0;
+
+   unsigned nmem = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (arr[i]->instr->op == AGX_OPCODE_DEVICE_LOAD)
+         nmem++;
+   }
+   if (nmem < 2)
+      return 0;
+
+   int *mem_id = malloc(ctx->alloc * sizeof(*mem_id));
+   const agx_instr **mem_collect = calloc(ctx->alloc, sizeof(*mem_collect));
+   bool *consumed = calloc(nmem, sizeof(*consumed));
+   if (!mem_id || !mem_collect || !consumed) {
+      free(mem_id);
+      free(mem_collect);
+      free(consumed);
+      return 0;
+   }
+   for (unsigned v = 0; v < ctx->alloc; ++v)
+      mem_id[v] = -1;
+
+   unsigned mid = 0, in_flight = 0, overlaps = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      const agx_instr *I = arr[i]->instr;
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+      if (I->op == AGX_OPCODE_SPLIT && I->src[0].type == AGX_INDEX_NORMAL) {
+         const unsigned sv = I->src[0].value;
+         if (sv < ctx->alloc) {
+            if (mem_id[sv] >= 0) {
+               agx_foreach_ssa_dest(I, d)
+                  mem_id[I->dest[d].value] = mem_id[sv];
+            } else if (mem_collect[sv]) {
+               agx_foreach_ssa_dest(I, d)
+                  mem_collect[I->dest[d].value] = mem_collect[sv];
+            }
+         }
+         continue;
+      }
+      if (I->op == AGX_OPCODE_COLLECT) {
+         bool from_m = false;
+         agx_foreach_ssa_src(I, si) {
+            const unsigned sv = I->src[si].value;
+            if (sv < ctx->alloc && (mem_id[sv] >= 0 || mem_collect[sv])) {
+               from_m = true;
+               break;
+            }
+         }
+         if (from_m) {
+            agx_foreach_ssa_dest(I, d)
+               mem_collect[I->dest[d].value] = I;
+         }
+         continue;
+      }
+      agx_foreach_ssa_src(I, si) {
+         const unsigned sv = I->src[si].value;
+         if (sv >= ctx->alloc)
+            continue;
+         if (mem_id[sv] >= 0 && !consumed[mem_id[sv]]) {
+            consumed[mem_id[sv]] = true;
+            in_flight--;
+         } else if (mem_collect[sv]) {
+            const agx_instr *col = mem_collect[sv];
+            agx_foreach_ssa_src(col, ci) {
+               const unsigned cv = col->src[ci].value;
+               if (cv < ctx->alloc && mem_id[cv] >= 0 && !consumed[mem_id[cv]]) {
+                  consumed[mem_id[cv]] = true;
+                  in_flight--;
+               }
+            }
+         }
+      }
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         overlaps += in_flight;
+         agx_foreach_ssa_dest(I, d)
+            mem_id[I->dest[d].value] = (int)mid;
+         mid++;
+         in_flight++;
+      }
+   }
+
+   free(mem_id);
+   free(mem_collect);
+   free(consumed);
+   return overlaps;
+}
+
 static bool
 ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                               bool native_uniforms, unsigned alu_latency,
@@ -3953,12 +4984,16 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                               bool strict_ra_cap, bool vertex_sfu_ilp,
                               unsigned width_budget_halves,
                               bool drain_samples,
+                              bool drain_over_cap,
                               struct sched_dag_state *dag_state)
 {
    struct util_dynarray all;
+   const bool reorder_indep_loads =
+      (chained_loads && hoist_loads && loads_in_flight) ||
+      (ctx->is_preamble && chained_loads);
    struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all,
                                 dag_state, hoist_past_writes,
-                                chained_loads && hoist_loads && loads_in_flight);
+                                reorder_indep_loads);
    if (!dag)
       return false;
 
@@ -4593,6 +5628,7 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       }
    }
 
+   unsigned first_word = 0;
    unsigned cycle = 0;
    unsigned ic_ready = 0;
    bool changed = false;
@@ -4606,15 +5642,26 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       signed best_grow = 0;
       signed best_dest_grow = 0;
       bool best_fits = true;
-      unsigned i;
-      BITSET_FOREACH_SET(i, ready_bits, n) {
+      /* Preserve ascending block order for ties. Skip empty words at
+       * either end instead of walking the entire bitset for every issue.
+       */
+      while (!ready_bits[first_word])
+         first_word++;
+      const unsigned start = first_word * BITSET_WORDBITS;
+      unsigned offset, remaining = ready_count;
+      BITSET_FOREACH_SET(offset, ready_bits + first_word, n - start) {
+         const unsigned i = start + offset;
          unsigned t = MAX2(ready[i], cycle);
          if (split_int_pipes && ilp_instr_pipe(nodes[i]->instr, true) == ILP_PIPE_IC)
             t = MAX2(t, ic_ready);
          signed dest_grow = 0;
          signed grow = 0;
-         if (fwd_cap > 0) {
+         if (fwd_cap > 0 && nodes[i]->ilp_dest_plus_one) {
+            dest_grow = nodes[i]->ilp_dest_plus_one - 1;
+            grow = nodes[i]->ilp_grow;
+         } else if (fwd_cap > 0) {
             const agx_instr *I = nodes[i]->instr;
+            bool fixed = true;
             agx_foreach_ssa_dest(I, d)
                dest_grow += agx_index_size_16(I->dest[d]);
             grow = dest_grow;
@@ -4633,8 +5680,20 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                      occ++;
                   }
                }
-               if (!seen_before && uses_left[v] == occ)
+               if (seen_before)
+                  continue;
+               if (uses_left[v] == occ)
                   grow -= agx_index_size_16(I->src[si]);
+               else
+                  fixed = false;
+            }
+
+            /* Once every dying source is used only here, no other issue
+             * can change this delta. Still check it against live each time.
+             */
+            if (fixed) {
+               nodes[i]->ilp_grow = grow;
+               nodes[i]->ilp_dest_plus_one = dest_grow + 1;
             }
          }
          const bool fits =
@@ -4650,6 +5709,9 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             better = fits;
          else if (!fits && grow != best_grow)
             better = grow < best_grow;
+         else if (!fits && drain_over_cap && live > eff_fwd_cap &&
+                  height[i] != height[best])
+            better = height[i] < height[best];
          else if (width_mode) {
             const unsigned ord_i = first_sample[i];
             const unsigned ord_b = first_sample[best];
@@ -4998,6 +6060,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             best_dest_grow = dest_grow;
             best_fits = fits;
          }
+         if (--remaining == 0)
+            break;
       }
 
       BITSET_CLEAR(ready_bits, best);
@@ -5105,6 +6169,7 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
             ilp_reads_result(nodes[*d]->instr, nodes[best]->instr);
          if (--ndeps[*d] == 0) {
             BITSET_SET(ready_bits, *d);
+            first_word = MIN2(first_word, BITSET_BITWORD(*d));
             ready_count++;
          }
          ready[*d] = MAX2(ready[*d], best_t + (data ? lat : 1));
@@ -5205,6 +6270,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                                      memctx, dag_state))
       return false;
 
+   if (block->dev_load_sliced &&
+       ilp_order_dev_load_overlaps(ctx, order, n) <
+          ilp_order_dev_load_overlaps(ctx, nodes, n))
+      return false;
+
    for (unsigned i = 0; i < n; ++i)
       agx_remove_instruction(order[i]->instr);
    for (unsigned i = 0; i < n; ++i) {
@@ -5234,7 +6304,7 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
       cap, size16, place_exit_compare, order_edges_free, fwd_cap,
       hoist_samples, hoist_past_writes, hoist_loads, loads_in_flight,
       interleave_alu, split_int_pipes, interleave_in_flight, chained_loads,
-      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, false,
+      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, false, false,
       dag_state);
 }
 
@@ -5257,7 +6327,7 @@ ilp_schedule_block_drain(agx_context *ctx, agx_block *block, void *memctx,
       cap, size16, place_exit_compare, order_edges_free, fwd_cap,
       hoist_samples, hoist_past_writes, hoist_loads, loads_in_flight,
       interleave_alu, split_int_pipes, interleave_in_flight, chained_loads,
-      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, true,
+      sfu_ilp, pin_tile_loads, strict_ra_cap, vertex_sfu_ilp, 0, true, false,
       dag_state);
 }
 
@@ -6438,6 +7508,45 @@ g18_block_has_direct_matmad_local_stores(agx_context *ctx,
           direct_local_stores * 2u >= total_local_stores;
 }
 
+/* Direct-load matmad loops (f16/bf16) skip full ILP scheduling to keep their
+ * pre-barrier device_load/local_store copy waves intact, which otherwise leaves
+ * a trailing threadgroup barrier stranded after the final register-only matmad
+ * pair. Hoist such a barrier directly ahead of the trailing matmad instructions
+ * (right after the local_loads feeding them), matching quantized matmad loops.
+ */
+static void
+g18_hoist_trailing_matmad_barrier(agx_block *block)
+{
+   agx_foreach_instr_in_block_safe(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op != AGX_OPCODE_SCOPED_BARRIER_AGX3 &&
+          I->op != AGX_OPCODE_THREADGROUP_BARRIER)
+         continue;
+
+      agx_instr *target = NULL;
+      for (struct list_head *n = I->link.prev; n != &block->instructions;
+           n = n->prev) {
+         agx_instr *P = list_entry(n, agx_instr, link);
+         if (P->op == AGX_OPCODE_MATMAD16_AGX3 ||
+             P->op == AGX_OPCODE_MATMAD8_AGX3) {
+            target = P;
+            continue;
+         }
+         if (P->op == AGX_OPCODE_COLLECT || P->op == AGX_OPCODE_SPLIT ||
+             (P->op == AGX_OPCODE_MOV && !P->dest[0].memory &&
+              !P->src[0].memory))
+            continue;
+         break;
+      }
+
+      if (target) {
+         list_del(&I->link);
+         list_addtail(&I->link, &target->link);
+      }
+   }
+}
+
 void
 agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
 {
@@ -7155,7 +8264,7 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                16 * alu_latency, w_slack, w_cap, ra_size16, false, true,
                AGX_ILP_FS_SAMPLE_HALVES, eff_wb, false, true,
                true, false, false, pass == 0, chained, false, false, true,
-               false, eff_wb, false, &dag_state);
+               false, eff_wb, false, false, &dag_state);
          }
          block->no_hoist_loads = true;
          continue;
@@ -7289,8 +8398,16 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                g18_compute && in_loop[block->index] && loads &&
                g18_block_has_direct_matmad_local_stores(
                   ctx, block, memctx, &g18_direct_defs, true);
+            const bool g18_raw_direct_matmad_stores =
+               g18_direct_matmad_stores &&
+               g18_block_has_direct_matmad_local_stores(
+                  ctx, block, memctx, &g18_direct_defs, false);
+            if (g18_raw_direct_matmad_stores)
+               g18_hoist_trailing_matmad_barrier(block);
             signed g18_matmad_ra_cap = 0;
             signed g18_matmad_ra_peak = 0;
+            signed g18_devload_ra_cap = 0;
+            signed g18_devload_ra_peak = 0;
             if (g18_compute && in_loop[block->index] && loads &&
                 load_cap == 0 && !ctx->ra_budget_cut && ra_size16 &&
                 device_loads >= 2 && !g18_direct_matmad_stores) {
@@ -7335,12 +8452,41 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      if (cap >= g18_matmad_ra_peak + 8)
                         g18_matmad_ra_cap = cap;
                   }
+               } else if (ctx->occupancy_remat_cap == 0 && samples == 0 &&
+                          device_loads >= 8 && program_peak >= 0 &&
+                          program_peak <= 112 && ctx->nir &&
+                          !ctx->nir->info.workgroup_size_variable) {
+                  /* High-occupancy G18G pure device-load loops sitting near
+                   * their occupancy ceiling get load_cap == 0 and serialize
+                   * every load one-by-one. When the loop's device loads are
+                   * genuinely serialized (< 1/4 overlapping before first use),
+                   * allow growth up to the 128-half (832-thread) tier so the
+                   * ILP scheduler can overlap multi-load waves without
+                   * disturbing loops that already pair loads at 1024 threads. */
+                  const unsigned tpw = ctx->nir->info.workgroup_size[0] *
+                                       ctx->nir->info.workgroup_size[1] *
+                                       ctx->nir->info.workgroup_size[2];
+                  const unsigned tier128_threads =
+                     agx_occupancy_for_register_count(128).max_threads;
+                  g18_devload_ra_peak =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  if (tpw > 0 && tpw <= tier128_threads &&
+                      g18_devload_ra_peak <= 104) {
+                     const signed cap =
+                        MIN2(128 - AGX_ILP_M5_OCCUPANCY_MARGIN,
+                             g18_static_compute_cap);
+                     if (cap >= g18_devload_ra_peak + 16 &&
+                         ilp_block_device_load_overlaps(ctx, block, memctx) *
+                            4u < device_loads)
+                        g18_devload_ra_cap = cap;
+                  }
                }
             }
             const bool g18_matmad_loop = g18_matmad_ra_cap > 0;
+            const bool g18_devload_loop = g18_devload_ra_cap > 0;
             if (loads && !g18_direct_matmad_stores &&
                 (dynamic || load_cap > 0 || g18_subpeak_load_enter ||
-                 g18_matmad_loop)) {
+                 g18_matmad_loop || g18_devload_loop)) {
                /* Prefer to hoist a bounded window of loads ahead of the oldest
                 * one no instruction has read yet, whichever first fits the
                 * register budget. This ranks candidates; register
@@ -7524,6 +8670,10 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                } else if (g18_matmad_loop) {
                   m5_matmad_ra_cap = g18_matmad_ra_cap;
                   cs_hard_cap = g18_matmad_ra_cap;
+                  cs_cap_sizes = ra_size16;
+                  cs_strict_ra = true;
+               } else if (g18_devload_loop) {
+                  cs_hard_cap = g18_devload_ra_cap;
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;
                }
@@ -7770,6 +8920,8 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      w_growth = g18_matmad_loop
                         ? MAX2(m5_matmad_ra_cap - peak, 0)
                         : MIN2(w_growth, MAX2(m5_matmad_ra_cap - peak, 0));
+                  } else if (g18_devload_loop) {
+                     w_growth = MAX2(g18_devload_ra_cap - g18_devload_ra_peak, 0);
                   }
                   if (occ_cap && w_growth <= 0)
                      continue;
@@ -9724,6 +10876,15 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
           * spill into legacy scratch. */
          signed cprog_cap = AGX_ILP_CPROG_HALVES;
          signed cprog_slack = AGX_ILP_SLACK;
+         if (is_agx3 && !ctx->key->dev.emit_agx3d) {
+            /* Keep the same 64-half RA headroom below the physical register
+             * file on larger dynamic-allocation files (252h on AGX3C vs 192h
+             * on AGX3B) so wide constant programs parallelize without
+             * spilling. */
+            signed arch_cap = (signed)agx3_register_budget(ctx) - 64;
+            if (arch_cap > cprog_cap)
+               cprog_cap = arch_cap;
+         }
          if ((!is_agx3 || ctx->key->dev.emit_agx3d) &&
              mesa_shader_stage_is_compute(ctx->stage)) {
             signed static_cap = ilp_static_compute_cap(ctx);
@@ -9733,12 +10894,31 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
             }
          }
          if (cprog_cap > 16) {
-            ilp_schedule_block(ctx, block, memctx, native_uniforms, alu_latency,
-                               16 * alu_latency, cprog_slack,
-                               cprog_cap, size16, false, true,
-                               cprog_cap - 16, 0, false, false, false,
-                               false, false, false, false, false, false, false,
-                               false, &dag_state);
+            const bool has_indep_loads =
+               has_independent_load_candidate(block);
+            const struct {
+               signed fwd;
+               bool drain;
+            } cprog_tries[] = {
+               {cprog_cap - 16, false},
+               {has_indep_loads ? cprog_cap - 16 : 0, true},
+               {(has_indep_loads && cprog_cap > 40) ? cprog_cap - 32 : 0, true},
+               {(has_indep_loads && cprog_cap > 56) ? cprog_cap / 2 : 0, true},
+            };
+            bool scheduled = false;
+            for (unsigned i = 0; i < ARRAY_SIZE(cprog_tries) && !scheduled;
+                 ++i) {
+               if (cprog_tries[i].fwd <= 0)
+                  continue;
+               scheduled = ilp_schedule_block_with_width(
+                  ctx, block, memctx, native_uniforms, alu_latency,
+                  16 * alu_latency, cprog_slack, cprog_cap, size16, false, true,
+                  cprog_tries[i].fwd, 0, false, false, false, false, false,
+                  false, has_indep_loads, false, false, false, false, 0, false,
+                  cprog_tries[i].drain, &dag_state);
+            }
+            if (scheduled)
+               block->no_hoist_loads = true;
          }
       }
    }
@@ -9926,10 +11106,12 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
       return instr->op != AGX_OPCODE_TEXTURE_SAMPLE &&
              instr->op != AGX_OPCODE_TEXTURE_LOAD &&
              instr->op != AGX_OPCODE_IMAGE_LOAD &&
+             instr->op != AGX_OPCODE_LOCAL_LOAD &&
              (instr->op != AGX_OPCODE_DEVICE_LOAD ||
               instr->memory_can_reorder);
-   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE ||
-       P->op == AGX_OPCODE_ST_VARY)
+   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
+      return instr->op != AGX_OPCODE_LOCAL_LOAD;
+   if (P->op == AGX_OPCODE_ST_VARY)
       return true;
 
    /* On AGX3, same-base non-coherent loads stay in ascending address order so
@@ -9945,7 +11127,7 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
     * when their addresses are distinct-base or disjoint, so texture fetches
     * batch ahead of wide vector loads and kill shared coord/grad vectors early. */
    if (P->op == AGX_OPCODE_DEVICE_LOAD) {
-      if (P->coherent)
+      if (P->coherent || instr->op == AGX_OPCODE_LOCAL_LOAD)
          return false;
       if (agx3 && instr->op == AGX_OPCODE_DEVICE_LOAD) {
          if (allow_narrow_cross_wide && agx_instr_dest_halves(P) > 4u &&
@@ -10462,11 +11644,49 @@ agx_hoist_loads(agx_context *ctx)
       use_ra_cap;
    void *memctx = NULL;
    uint8_t *ra_size16 = NULL;
+   uint8_t *local_ra_size16 = NULL;
    bool *ssa_is_async = NULL;
    bool *hoist_in_loop = NULL;
    unsigned hoist_nr_blocks = 0;
    signed ra_cap = 0;
    signed prog_ra_peak = 0;
+   bool ra_peak_failed = false;
+   const bool try_uncapped_local =
+      !use_ra_cap && agx3 && ctx->stage == MESA_SHADER_COMPUTE &&
+      !ctx->is_preamble;
+   const bool coalesce_uncapped_splits =
+      try_uncapped_local && agx_trial_coalesces_killed_split(ctx);
+   if (try_uncapped_local) {
+      bool any_local_load = false;
+      agx_foreach_block(ctx, block) {
+         if (block->no_hoist_loads)
+            continue;
+         agx_foreach_instr_in_block(block, I) {
+            if (instr_after_logical_end(I))
+               break;
+            if (I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent &&
+                agx_instr_dest_halves(I) <= 2u) {
+               any_local_load = true;
+               break;
+            }
+         }
+         if (any_local_load)
+            break;
+      }
+      if (any_local_load) {
+         agx_compute_liveness(ctx);
+         memctx = ralloc_context(ctx);
+         local_ra_size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
+         if (local_ra_size16) {
+            agx_foreach_instr_global(ctx, I) {
+               agx_foreach_ssa_dest(I, d) {
+                  const uint8_t sz = agx_index_size_16(I->dest[d]);
+                  local_ra_size16[I->dest[d].value] = util_next_power_of_two(sz);
+               }
+            }
+         }
+      }
+   }
    if (use_ra_cap) {
       agx_compute_liveness(ctx);
       memctx = ralloc_context(ctx);
@@ -10502,9 +11722,13 @@ agx_hoist_loads(agx_context *ctx)
          if (eff_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER ||
              eff_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE) {
             agx_foreach_block(ctx, block) {
-               prog_ra_peak = MAX2(
-                  prog_ra_peak,
-                  ilp_block_ra_demand(ctx, block, ra_size16, memctx));
+               const signed demand = ilp_block_ra_demand_ex(
+                  ctx, block, ra_size16, memctx, false);
+               if (demand < 0) {
+                  ra_peak_failed = true;
+                  break;
+               }
+               prog_ra_peak = MAX2(prog_ra_peak, demand);
             }
             const signed budget =
                agx3 ? (signed)agx3_register_budget(ctx) : AGX_NUM_REGS;
@@ -10525,9 +11749,13 @@ agx_hoist_loads(agx_context *ctx)
             ra_cap = (signed)eff_hoist_ra_cap;
             if (agx3 && hoist_tex) {
                agx_foreach_block(ctx, block) {
-                  prog_ra_peak = MAX2(
-                     prog_ra_peak,
-                     ilp_block_ra_demand(ctx, block, ra_size16, memctx));
+                  const signed demand = ilp_block_ra_demand_ex(
+                     ctx, block, ra_size16, memctx, false);
+                  if (demand < 0) {
+                     ra_peak_failed = true;
+                     break;
+                  }
+                  prog_ra_peak = MAX2(prog_ra_peak, demand);
                }
             }
          }
@@ -10535,6 +11763,8 @@ agx_hoist_loads(agx_context *ctx)
    }
 
    agx_foreach_block(ctx, block) {
+      if (ra_peak_failed)
+         break;
       if (block->no_hoist_loads)
          continue;
       if (hoist_in_loop && block->index < hoist_nr_blocks &&
@@ -10544,7 +11774,10 @@ agx_hoist_loads(agx_context *ctx)
       signed orig_demand = 0;
       signed block_eff_cap = ra_cap;
       if (ra_size16 && (!prog_ra_peak || prog_ra_peak > ra_cap)) {
-         orig_demand = ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+         orig_demand =
+            ilp_block_ra_demand_ex(ctx, block, ra_size16, memctx, false);
+         if (orig_demand < 0)
+            continue;
          if (subpeak_only_cap && orig_demand > ra_cap)
             continue;
          block_eff_cap = MAX2(ra_cap, orig_demand);
@@ -10562,6 +11795,8 @@ agx_hoist_loads(agx_context *ctx)
       const bool block_no_hoist_past_local_store =
          g18_block_has_direct_matmad_local_stores(ctx, block, NULL,
                                                   &direct_defs, false);
+      unsigned block_dev_loads = 0;
+      bool block_moved_dev_load = false;
       if (ra_size16 && agx3 && hoist_tex && !block->no_hoist_tex) {
          if (agx3_hoist_shared_grad_sample_groups(
                 ctx, block, ra_size16, ra_cap, orig_demand, prog_ra_peak,
@@ -10571,27 +11806,92 @@ agx_hoist_loads(agx_context *ctx)
             ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, 1u);
          }
       }
-      const unsigned nr_passes = (narrow_first_cap && ra_size16) ? 2u : 1u;
+      /* On AGX3 compute blocks with an RA demand cap, threadgroup SRAM
+       * local_load instructions are async scoreboarded reads (e.g. shared
+       * lookup tables in quantized GEMM/GEMV decode loops) that otherwise stay
+       * serialized one consumer at a time. When a block contains non-coherent
+       * local_load instructions, schedule hoisting in three passes ordered by
+       * latency/register-cost hierarchy:
+       *   Pass 0: narrow (<= 4-half) device loads and texture reads
+       *   Pass 1: non-coherent local_loads (FIFO-ordered, never crossing
+       *           barriers, local stores/atomics, or device loads)
+       *   Pass 2: wide (> 4-half) vector device loads into remaining headroom
+       *
+       * Uncapped AGX3 compute blocks (ra_size16 == NULL, e.g. large unrolled
+       * quantized GEMV kernels above the trial-ladder instruction cutoff) run
+       * Pass 0 uncapped as before, followed by an RA-capped Pass 1 that
+       * batches narrow (<= 2-half) non-coherent local_loads directly behind an
+       * earlier local_load or device_load within 24 instructions strictly
+       * without growing the block's existing peak RA demand.
+       * Blocks without eligible local_loads keep the existing 1- or 2-pass
+       * flow unchanged. */
+      bool split_local = false;
+      bool uncapped_local = false;
+      if (agx3 && ctx->stage == MESA_SHADER_COMPUTE &&
+          (ra_size16 || local_ra_size16)) {
+         agx_foreach_instr_in_block(block, I) {
+            if (instr_after_logical_end(I))
+               break;
+            if (I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent) {
+               if (ra_size16) {
+                  split_local = true;
+                  break;
+               } else if (agx_instr_dest_halves(I) <= 2u) {
+                  uncapped_local = true;
+                  break;
+               }
+            }
+         }
+      }
+      const unsigned nr_passes =
+         split_local ? 3u
+                     : ((uncapped_local || (narrow_first_cap && ra_size16))
+                           ? 2u
+                           : 1u);
       for (unsigned hoist_pass = 0; hoist_pass < nr_passes; ++hoist_pass) {
+         const bool local_pass =
+            (split_local || uncapped_local) && hoist_pass == 1u;
+         const bool narrow_pass =
+            split_local ? (hoist_pass == 0u)
+                        : (narrow_first_cap && ra_size16 && hoist_pass == 0u);
+         const bool wide_pass =
+            split_local ? (hoist_pass == 2u)
+                        : (narrow_first_cap && ra_size16 && hoist_pass == 1u);
          const bool allow_narrow_cross_wide =
-            narrow_first_cap && ra_size16 && hoist_pass == 0;
+            narrow_first_cap && ra_size16 && narrow_pass;
+         const uint8_t *pass_ra_size16 =
+            ra_size16 ? ra_size16 : (local_pass ? local_ra_size16 : NULL);
+         const bool pass_coalesce_splits =
+            !ra_size16 && local_pass && coalesce_uncapped_splits;
+         if (uncapped_local && local_pass && pass_ra_size16) {
+            block_eff_cap = ilp_block_ra_demand_ex(
+               ctx, block, pass_ra_size16, memctx, pass_coalesce_splits);
+            if (block_eff_cap <= 0)
+               continue;
+         }
          if (narrow_first_cap && ra_size16) {
-            if (hoist_pass == 0) {
-               /* Pass 0: on blocks already above ra_cap, stop after the
-                * surgical shared-grad group pass so unrelated high-width
-                * sample/gradient chains do not inflate RA above the tier.
-                * Sub-peak blocks hoist narrow loads and texture reads first
-                * strictly within ra_cap before Pass 1 hoists wide loads. */
-               if (orig_demand > ra_cap)
-                  continue;
-               block_eff_cap = ra_cap;
+            if (narrow_pass || local_pass) {
+               /* Pass 0 / local pass: on non-compute blocks already above
+                * ra_cap, stop after the surgical shared-grad group pass so
+                * unrelated high-width sample/gradient chains do not inflate RA
+                * above the tier. On compute blocks (unless SUBPEAK_ONLY is
+                * set), hoist narrow (<= 4-half) loads and non-coherent
+                * local_loads strictly without growing orig_demand while the
+                * wide pass still skips wide loads above ra_cap. */
+               if (orig_demand > ra_cap) {
+                  if (ctx->stage != MESA_SHADER_COMPUTE || subpeak_only_cap)
+                     continue;
+                  block_eff_cap = orig_demand;
+               } else {
+                  block_eff_cap = ra_cap;
+               }
             } else {
-               /* Pass 1: strictly cap wide (> 4-half) vector loads at ra_cap
+               /* Wide pass: strictly cap wide (> 4-half) vector loads at ra_cap
                 * so peak blocks do not overflow the tier with simultaneous
                 * 8-half vector loads. */
                const signed cur_demand =
-                  ilp_block_ra_demand(ctx, block, ra_size16, memctx);
-               if (cur_demand > ra_cap)
+                  ilp_block_ra_demand_ex(ctx, block, ra_size16, memctx, false);
+               if (cur_demand < 0 || cur_demand > ra_cap)
                   continue;
                block_eff_cap = ra_cap;
             }
@@ -10605,9 +11905,12 @@ agx_hoist_loads(agx_context *ctx)
             break;
 
          const bool is_dev_load =
-            I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent;
+            !local_pass && I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent;
+         const bool is_local_load =
+            local_pass && I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent &&
+            (!uncapped_local || agx_instr_dest_halves(I) <= 2u);
          const bool is_tex_load =
-            hoist_tex && !block->no_hoist_tex && !I->coherent &&
+            !local_pass && hoist_tex && !block->no_hoist_tex && !I->coherent &&
             (I->op == AGX_OPCODE_TEXTURE_LOAD ||
              I->op == AGX_OPCODE_IMAGE_LOAD ||
              hoist_is_explicit_lod_sample(I));
@@ -10628,15 +11931,17 @@ agx_hoist_loads(agx_context *ctx)
                }
             }
          }
-         if (!is_dev_load && !is_tex_load)
+         if (!is_dev_load && !is_tex_load && !is_local_load)
             continue;
-         if (narrow_first_cap && ra_size16) {
+         if (is_dev_load && hoist_pass == 0)
+            block_dev_loads++;
+         if (!local_pass && (narrow_pass || wide_pass)) {
             unsigned dest_halves = 0;
             agx_foreach_ssa_dest(I, d)
                dest_halves += agx_index_size_16(I->dest[d]);
             const bool is_wide_dev = is_dev_load && dest_halves > 4u;
-            if ((hoist_pass == 0 && is_wide_dev) ||
-                (hoist_pass == 1 && !is_wide_dev))
+            if ((narrow_pass && is_wide_dev) ||
+                (wide_pass && !is_wide_dev))
                continue;
          }
          if (load_dep_if &&
@@ -10659,9 +11964,13 @@ agx_hoist_loads(agx_context *ctx)
          unsigned best_chain_len = 0;
          unsigned best_dist = 0;
          unsigned n = 0;
+         const unsigned pass_window =
+            (uncapped_local && local_pass) ? MIN2(hoist_window, 24u)
+                                           : hoist_window;
+         bool hit_load_anchor = false;
 
          for (agx_instr *P = list_entry(I->link.prev, agx_instr, link);
-              &P->link != &block->instructions && n < hoist_window;
+              &P->link != &block->instructions && n < pass_window;
               P = list_entry(P->link.prev, agx_instr, link), ++n) {
 
             /* Preserve FIFO issue order across texture/image loads: stop
@@ -10705,13 +12014,18 @@ agx_hoist_loads(agx_context *ctx)
                   break;
                }
             }
-            if (!can_cross_all)
+            if (!can_cross_all) {
+               if (!P->coherent &&
+                   (P->op == AGX_OPCODE_LOCAL_LOAD ||
+                    P->op == AGX_OPCODE_DEVICE_LOAD))
+                  hit_load_anchor = true;
                break;
+            }
 
             best_target = P;
             best_chain_len = chain_len;
             best_dist = n + 1;
-            if (ra_size16 && nr_cands < ARRAY_SIZE(cands)) {
+            if (pass_ra_size16 && nr_cands < ARRAY_SIZE(cands)) {
                cands[nr_cands].target = P;
                cands[nr_cands].chain_len = chain_len;
                cands[nr_cands].dist = n + 1;
@@ -10719,7 +12033,12 @@ agx_hoist_loads(agx_context *ctx)
             }
          }
 
-         if (ra_size16 && nr_cands > 0) {
+         if (uncapped_local && local_pass && !hit_load_anchor) {
+            nr_cands = 0;
+            best_target = NULL;
+         }
+
+         if (pass_ra_size16 && nr_cands > 0) {
             struct list_head *orig_next[AGX_HOIST_MAX_CHAIN];
             for (unsigned ci = 0; ci < chain_len; ++ci)
                orig_next[ci] = chain[ci]->link.next;
@@ -10730,8 +12049,9 @@ agx_hoist_loads(agx_context *ctx)
                agx_remove_instruction(chain[ci]);
                list_addtail(&chain[ci]->link, &cands[last].target->link);
             }
-            if (ilp_block_ra_demand(ctx, block, ra_size16, memctx) <=
-                   block_eff_cap &&
+            const signed last_demand = ilp_block_ra_demand_ex(
+               ctx, block, pass_ra_size16, memctx, pass_coalesce_splits);
+            if (last_demand > 0 && last_demand <= block_eff_cap &&
                 (!ssa_is_async ||
                  hoist_block_max_async_in_flight(ctx, block, ssa_is_async,
                                                  memctx) <= block_async_cap)) {
@@ -10742,7 +12062,10 @@ agx_hoist_loads(agx_context *ctx)
                   list_addtail(&chain[ci]->link, orig_next[ci]);
                }
 
-               int lo = 0, hi = last - 1;
+               /* On uncapped blocks, only batch directly behind the preceding
+                * local_load or device_load; do not leave the load stranded
+                * mid-ALU. */
+               int lo = 0, hi = (uncapped_local && local_pass) ? -1 : last - 1;
                while (lo <= hi) {
                   const int mid = lo + (hi - lo) / 2;
                   const unsigned clen = cands[mid].chain_len;
@@ -10750,8 +12073,8 @@ agx_hoist_loads(agx_context *ctx)
                      agx_remove_instruction(chain[ci]);
                      list_addtail(&chain[ci]->link, &cands[mid].target->link);
                   }
-                  const signed d =
-                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  const signed d = ilp_block_ra_demand_ex(
+                     ctx, block, pass_ra_size16, memctx, pass_coalesce_splits);
                   const bool async_ok =
                      !ssa_is_async ||
                      hoist_block_max_async_in_flight(ctx, block, ssa_is_async,
@@ -10760,7 +12083,7 @@ agx_hoist_loads(agx_context *ctx)
                      agx_remove_instruction(chain[ci]);
                      list_addtail(&chain[ci]->link, orig_next[ci]);
                   }
-                  if (d <= block_eff_cap && async_ok) {
+                  if (d > 0 && d <= block_eff_cap && async_ok) {
                      chosen = mid;
                      lo = mid + 1;
                   } else {
@@ -10778,11 +12101,15 @@ agx_hoist_loads(agx_context *ctx)
 
             if (chosen >= 0) {
                moved = true;
+               if (is_dev_load)
+                  block_moved_dev_load = true;
                ctx->m5_hoist_max_dist =
                   MAX2(ctx->m5_hoist_max_dist, cands[chosen].dist);
             }
-         } else if (best_target) {
+         } else if (!pass_ra_size16 && best_target) {
             moved = true;
+            if (is_dev_load)
+               block_moved_dev_load = true;
             ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, best_dist);
             for (int ci = (int)best_chain_len - 1; ci >= 0; --ci) {
                agx_remove_instruction(chain[ci]);
@@ -10791,6 +12118,18 @@ agx_hoist_loads(agx_context *ctx)
          }
          }
       }
+
+      /* Narrowing f2f16 matmad tile loops (e.g. G18G f32 mul_mm) skip
+       * agx_ilp_schedule_ex() load hoisting so agx_hoist_loads() forms their
+       * multi-load [LDx4, STx2] waves. Record m5_matmad_ilp_capped once a
+       * device load actually hoists in such a multi-load block so
+       * check_compute_hoist does not fall back to m5_hoist_window = 0 and
+       * serialize the tile loads back to 1x MLP for a single occupancy step. */
+      if (block_moved_dev_load && block_dev_loads >= 2 && ctx->out &&
+          !block_no_hoist_past_local_store &&
+          g18_block_has_direct_matmad_local_stores(ctx, block, NULL,
+                                                   &direct_defs, true))
+         ctx->out->m5_matmad_ilp_capped = true;
    }
 
    agx_foreach_instr_global(ctx, I) {

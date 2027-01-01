@@ -13612,6 +13612,214 @@ TEST(AGX3NativeFormRegressions, Materialize16BitShiftImmediateSrc1)
    }
 }
 
+/* 16-bit BFI immediate shifts past 8 (e.g. `h << #11` in compute shaders and
+ * constant programs) encode as a single native `sll` via agx3_alu_sll_imm16()
+ * across AGX3B, AGX3C, and AGX3D, while out-of-range 16-bit BFI/BFEIL/ASR
+ * immediates materialize cleanly before RA. */
+TEST(AGX3NativeFormRegressions, Shift16BitImmediateBfiBfeilAsr)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+
+   /* 1. Direct post-RA packing + decode + AGX3D transcode for shifts 0..15,
+    *    including dst == src1 (reg137 and reg1.discard in preambles) and
+    *    dst != src1 with cache hints. */
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      const bool agx3d = agx_is_agx3d(&key.dev);
+      const bool m5 = key.dev.encoding == AGX_ISA_ENCODING_AGX3C;
+      const agx3_table *tbl = agx3d ? &agx3d_table
+                              : m5  ? &agx3c_table
+                                    : &agx3b_table;
+
+      struct Case {
+         uint16_t dst, src;
+         bool discard, cache, dcache, preamble;
+      };
+      const Case cases[] = {
+         {137, 137, false, false, false, false},
+         {1, 1, true, false, false, true},
+         {7, 12, false, true, true, false},
+      };
+
+      for (const Case &c : cases) {
+         for (unsigned shift = 0; shift <= 15; ++shift) {
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            b->shader->stage = MESA_SHADER_COMPUTE;
+            b->shader->is_preamble = c.preamble;
+            b->shader->max_reg = 160;
+
+            agx_index dst = agx_register(c.dst, AGX_SIZE_16);
+            dst.cache = c.dcache;
+            agx_index src = agx_register(c.src, AGX_SIZE_16);
+            src.discard = c.discard;
+            src.cache = c.cache;
+            agx_bfi_to(b, dst, agx_immediate(0), src, agx_immediate(shift), 0);
+            agx_stop(b);
+
+            util_dynarray bin;
+            util_dynarray_init(&bin, mem);
+            ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+               << "chip=" << chip << " shift=" << shift << " "
+               << agx3_last_pack_refusal();
+            if (agx3d) {
+               const char *why = NULL;
+               unsigned fail_off = 0;
+               ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+                  << (why ? why : "transcode failed") << " at " << fail_off;
+            }
+            if (shift >= (agx3d ? 5u : 9u)) {
+               const unsigned expect_len = m5 ? 14u : 12u;
+               ASSERT_GE(bin.size, expect_len);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               const int32_t form = agx3_decode(tbl, (const uint8_t *)bin.data,
+                                                expect_len, AGX3_MN_sll, f);
+               ASSERT_GE(form, 0);
+               EXPECT_EQ(tbl->forms[form].mnemonic, AGX3_MN_sll);
+               EXPECT_EQ(f[2], c.dst);
+               EXPECT_EQ(f[10], 1u);
+               EXPECT_EQ(f[11], c.dcache ? 1u : 0u);
+               EXPECT_EQ(f[16], c.src);
+               EXPECT_EQ(f[24], 1u);
+               EXPECT_EQ(f[25], c.cache ? 1u : 0u);
+               EXPECT_EQ(f[27], c.discard ? 1u : 0u);
+               EXPECT_EQ(f[30], shift);
+               EXPECT_EQ(f[38], 1u);
+               EXPECT_EQ(f[39], 2u);
+            }
+            ralloc_free(mem);
+         }
+      }
+   }
+
+   /* 2. Pre-RA materialization preserves valid 16-bit immediate shifts and
+    *    materializes out-of-range BFI/BFEIL/ASR immediates cleanly. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+      const enum agx_size expect_count_size =
+         agx_is_agx3d(&key.dev) ? AGX_SIZE_16 : AGX_SIZE_32;
+
+      agx_index val = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_instr *shl_ok =
+         agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16), agx_immediate(0), val,
+                    agx_immediate(11), 0);
+      agx_instr *shr_ok =
+         agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_16), agx_immediate(0),
+                      val, agx_immediate(11), 0);
+      agx_instr *shl_oor =
+         agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16), agx_immediate(0), val,
+                    agx_immediate(16), 0);
+      agx_instr *shr_zero =
+         agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_16), agx_immediate(0),
+                      val, agx_immediate(0), 0);
+      agx_instr *shr_oor =
+         agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_16), agx_immediate(0),
+                      val, agx_immediate(16), 0);
+      agx_instr *bfi_masked =
+         agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16), agx_immediate(0), val,
+                    agx_immediate(4), 3);
+      agx_instr *asr_zero =
+         agx_asr_to(b, agx_temp(b->shader, AGX_SIZE_16), val, agx_immediate(0));
+      agx_instr *asr_oor =
+         agx_asr_to(b, agx_temp(b->shader, AGX_SIZE_16), val,
+                    agx_immediate(16));
+      agx_unit_test(b, shl_ok->dest[0]);
+      agx_unit_test(b, shr_ok->dest[0]);
+      agx_unit_test(b, shl_oor->dest[0]);
+      agx_unit_test(b, shr_zero->dest[0]);
+      agx_unit_test(b, shr_oor->dest[0]);
+      agx_unit_test(b, bfi_masked->dest[0]);
+      agx_unit_test(b, asr_zero->dest[0]);
+      agx_unit_test(b, asr_oor->dest[0]);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(shl_ok->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(shl_ok->src[2].value, 11u);
+      EXPECT_EQ(shr_ok->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(shr_ok->src[2].value, 11u);
+      EXPECT_EQ(shl_oor->src[2].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shl_oor->src[2].size, expect_count_size);
+      EXPECT_EQ(shr_zero->src[2].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shr_zero->src[2].size, expect_count_size);
+      EXPECT_EQ(shr_oor->src[2].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shr_oor->src[2].size, expect_count_size);
+      EXPECT_EQ(bfi_masked->src[2].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(bfi_masked->src[2].size, expect_count_size);
+      EXPECT_EQ(asr_zero->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(asr_zero->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(asr_oor->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(asr_oor->src[1].size, AGX_SIZE_32);
+      ralloc_free(mem);
+   }
+
+   /* 3. End-to-end NIR compute shaders (main + constant/preamble program)
+    *    exercising 16-bit ishl, ushr, and ishr for counts 0..15 across
+    *    AGX3B, AGX3C, and AGX3D. */
+   for (enum agx_chip chip :
+        {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
+         AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3 shift16 imm sweep");
+      b.shader->info.workgroup_size[0] = 64;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *uni_val = _nir_build_load_agx(
+         &b, 1, 16, base, nir_imm_int(&b, 0),
+         {.access = (enum gl_access_qualifier)(ACCESS_CAN_REORDER |
+                                               ACCESS_IN_BOUNDS),
+          .base = 1,
+          .format = PIPE_FORMAT_R16_UINT});
+      nir_def *uni_shl11 = nir_ishl_imm(&b, uni_val, 11);
+      nir_def *val = _nir_build_load_agx(
+         &b, 1, 16, base, gid,
+         {.access = ACCESS_CAN_REORDER, .base = 1,
+          .format = PIPE_FORMAT_R16_UINT});
+      nir_def *acc = uni_shl11;
+      for (unsigned shift = 0; shift <= 15; ++shift) {
+         nir_def *l = nir_ishl_imm(&b, val, shift);
+         nir_def *r = nir_ushr_imm(&b, val, shift);
+         nir_def *a = nir_ishr_imm(&b, val, shift);
+         acc = nir_ixor(&b, acc, nir_ixor(&b, l, nir_ixor(&b, r, a)));
+      }
+      _nir_build_store_agx(
+         &b, nir_u2u32(&b, acc), base, gid,
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      if (chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S ||
+          chip == AGX_CHIP_G18G)
+         agx_preprocess_nir_m5(b.shader);
+      else
+         agx_preprocess_nir(b.shader);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(NativeForms, G18GSecondaryFragmentLayerIdUsesBackgroundSR)
 {
    for (bool secondary : {true, false}) {
@@ -16721,5 +16929,57 @@ TEST(NativeForms, M5FoldsCfBarrierPackSmpirAndInterpWaits)
             << (why ? why : "transcode failed") << " at " << fail_off;
       }
       ralloc_free(mem);
+   }
+}
+
+/* An enclosing condition can prove a select constant after the multiply-adds
+ * are formed: `if (x < 8) y = (x < 16 ? 255 : z) * 32 + w` leaves a
+ * multiply-add with two constant factors, which AGX3 cannot encode. */
+TEST(NativeForms, GuardedConstantSelectTimesConstantCompiles)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15G, AGX_CHIP_G16S,
+         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guarded select times 32");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *in = nir_load_global_constant(
+         &b, 3, 32,
+         nir_iadd(&b, base,
+                  nir_u2u64(&b, nir_imul_imm(
+                                   &b, nir_load_local_invocation_index(&b),
+                                   16))),
+         .align_mul = 16);
+      nir_def *x = nir_channel(&b, in, 0);
+      nir_def *z = nir_channel(&b, in, 1);
+      nir_def *w = nir_channel(&b, in, 2);
+
+      nir_push_if(&b, nir_ult_imm(&b, x, 8));
+      nir_def *factor = nir_bcsel(&b, nir_ult_imm(&b, x, 16),
+                                  nir_imm_int(&b, 255), z);
+      nir_def *y = nir_iadd(&b, nir_imul_imm(&b, factor, 32), w);
+      nir_push_else(&b, NULL);
+      nir_def *other = nir_ixor(&b, z, w);
+      nir_pop_if(&b, NULL);
+      nir_store_global(&b, nir_if_phi(&b, y, other),
+                       nir_load_preamble(&b, 1, 64, .base = 4),
+                       .align_mul = 4);
+      nir_validate_shader(b.shader, "guarded select times 32");
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+      EXPECT_TRUE(compiled) << agx_last_compile_refusal();
+      if (compiled)
+         free(part.binary);
+      ralloc_free(b.shader);
    }
 }

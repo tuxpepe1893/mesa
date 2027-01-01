@@ -148,11 +148,19 @@ struct ra_ctx {
    /* Optional loop-header phi target for back-edge sources and RMW chains. */
    agx_instr *const *rmw_phi;
 
+   /* Reusable scratch for transient texture model simulations (owned by
+    * agx_ra_with_liveness, allocated lazily on first use). */
+   void **tex_model_scratch;
+
    /* Registers owned by enclosing loop-header phis for the current block;
     * avoid stealing them for unrelated temps or bank-conflict detours. */
    const BITSET_WORD *loop_phi_targets;
    /* Per-header output bitset populated after assigning phis in a loop header. */
    BITSET_WORD *loop_header_phi_out;
+   /* Stack slots owned by enclosing loop-header memory phis; avoid stealing
+    * them for unrelated spills while the header phi is temporarily dead. */
+   const BITSET_WORD *loop_mem_phi_targets;
+   BITSET_WORD *loop_header_mem_phi_out;
 
    /* Matrix operand groups, and for each phi web root its group plus one
     * (zero for none).
@@ -1962,11 +1970,11 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
       return NULL;
 
    const unsigned blk_sz = MAX2(nr_blocks, 1u);
-   bool stack_in_loop[128];
-   uint16_t stack_alu_uses[1024];
-   uint32_t stack_split_parent[1024];
-   uint8_t stack_split_offset[1024];
-   uint32_t stack_phi_init[1024];
+   bool stack_in_loop[32];
+   uint16_t stack_alu_uses[128];
+   uint32_t stack_split_parent[128];
+   uint8_t stack_split_offset[128];
+   uint32_t stack_phi_init[128];
 
    bool *in_loop = !any_loop ? NULL
                              : (blk_sz <= ARRAY_SIZE(stack_in_loop)
@@ -2504,6 +2512,19 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
                       : agx_round_registers(used));
          unsigned other;
          if (agx_ra_find_regs_simple(avoid, count, align, minimum, cap, &other))
+            reg = other;
+      }
+
+      if (cls == RA_MEM && rctx->loop_mem_phi_targets &&
+          BITSET_TEST_COUNT(rctx->loop_mem_phi_targets, reg, count)) {
+         BITSET_DECLARE(avoid, AGX_NUM_MODELED_REGS);
+         const unsigned words = BITSET_WORDS(rctx->bound[RA_MEM]);
+         for (unsigned w = 0; w < words; ++w)
+            avoid[w] =
+               rctx->used_regs[RA_MEM][w] | rctx->loop_mem_phi_targets[w];
+         unsigned other;
+         if (agx_ra_find_regs_simple(avoid, count, align, minimum, limit,
+                                     &other))
             reg = other;
       }
 
@@ -3390,6 +3411,15 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       }
    }
 
+   if (cls == RA_MEM && rctx->loop_mem_phi_targets) {
+      const unsigned words = BITSET_WORDS(rctx->bound[RA_MEM]);
+      for (unsigned w = 0; w < words; ++w) {
+         claimed[w] |= rctx->loop_mem_phi_targets[w];
+         if (rctx->loop_mem_phi_targets[w])
+            any = true;
+      }
+   }
+
    if (!any)
       return false;
 
@@ -3529,13 +3559,16 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
    }
 
    /* For a loop-header phi back-edge source or intermediate RMW chain node,
-    * stay in the loop-header phi's actual assigned register whenever it is
-    * free so loop-carried values coalesce cleanly across the back edge
-    * without permutation copies (even when the pre-header source remains live
-    * across the loop so phi_web[root].reg points elsewhere). */
-   if (cls == RA_GPR && rctx->rmw_phi && rctx->rmw_phi[idx.value]) {
+    * stay in the loop-header phi's actual assigned register or stack slot
+    * whenever it is free so loop-carried values coalesce cleanly across the
+    * back edge without permutation or stack-to-stack copies (even when the
+    * pre-header source remains live across the loop so phi_web[root].reg
+    * points elsewhere). */
+   if ((cls == RA_GPR || cls == RA_MEM) && rctx->rmw_phi &&
+       rctx->rmw_phi[idx.value]) {
       const agx_instr *hdr_phi = rctx->rmw_phi[idx.value];
-      if (hdr_phi->dest[0].has_reg) {
+      if (hdr_phi->dest[0].has_reg &&
+          ra_class_for_index(hdr_phi->dest[0]) == cls) {
          unsigned reg = hdr_phi->dest[0].reg;
          if ((reg % align) == 0 && reg + count <= rctx->bound[cls] &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count))
@@ -3890,6 +3923,35 @@ texture_region_retired(struct ra_ctx *rctx, agx_instr *I, unsigned reg,
 }
 
 static bool
+ra_tex_model_acquire(struct ra_ctx *rctx, struct ra_ctx *model)
+{
+   const unsigned alloc = rctx->shader->alloc;
+   const size_t ssa_bytes = align(alloc * sizeof(uint16_t), 8);
+   const size_t vis_bytes = align(BITSET_BYTES(alloc), 8);
+   const size_t web_bytes = alloc * sizeof(struct phi_web_node);
+   const size_t total = ssa_bytes + vis_bytes + web_bytes;
+
+   uint8_t *buf = NULL;
+   if (rctx->tex_model_scratch) {
+      if (!*rctx->tex_model_scratch)
+         *rctx->tex_model_scratch = malloc(total);
+      buf = *rctx->tex_model_scratch;
+   } else {
+      buf = malloc(total);
+   }
+   if (!buf)
+      return false;
+
+   model->ssa_to_reg = (uint16_t *)buf;
+   model->visited = (BITSET_WORD *)(buf + ssa_bytes);
+   model->phi_web = (struct phi_web_node *)(buf + ssa_bytes + vis_bytes);
+   memcpy(model->ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
+   memcpy(model->visited, rctx->visited, BITSET_BYTES(alloc));
+   memcpy(model->phi_web, rctx->phi_web, web_bytes);
+   return true;
+}
+
+static bool
 texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
                   unsigned reg, unsigned *peak, unsigned *copies)
 {
@@ -3899,27 +3961,21 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
    model.used_regs[RA_GPR] = used;
    model.touched_ssa = NULL;
    model.touched_async = NULL;
-   const unsigned alloc = rctx->shader->alloc;
-   uint16_t stack_ssa_to_reg[1024];
-   BITSET_DECLARE(stack_visited, 1024);
-   struct phi_web_node stack_phi_web[1024];
-   if (alloc <= ARRAY_SIZE(stack_ssa_to_reg)) {
-      memcpy(stack_ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.ssa_to_reg = stack_ssa_to_reg;
-      memcpy(stack_visited, rctx->visited, BITSET_BYTES(alloc));
-      model.visited = stack_visited;
-      memcpy(stack_phi_web, rctx->phi_web, alloc * sizeof(struct phi_web_node));
-      model.phi_web = stack_phi_web;
-   } else {
-      model.ssa_to_reg = mem_dup(rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.visited = mem_dup(rctx->visited, BITSET_BYTES(alloc));
-      model.phi_web = mem_dup(rctx->phi_web, alloc * sizeof(struct phi_web_node));
-   }
+   model.ssa_to_reg = NULL;
+   model.visited = NULL;
+   model.phi_web = NULL;
    unsigned footprint = *rctx->count[RA_GPR], moves = 0;
    model.count[RA_GPR] = &footprint;
    model.transient_texture_used = true;
    bool ok = false;
-   if (!model.ssa_to_reg || !model.visited || !model.phi_web)
+
+   agx_index stack_sources[16], stack_dests[16];
+   unsigned stack_source_regs[16];
+   agx_index *heap_sources = NULL, *heap_dests = NULL;
+   unsigned *heap_source_regs = NULL;
+   unsigned heap_srcs_cap = 0, heap_dests_cap = 0;
+
+   if (!ra_tex_model_acquire(rctx, &model))
       goto done;
    assign_regs(&model, I->dest[0], reg);
    agx_foreach_ssa_src(I, q) {
@@ -3927,12 +3983,41 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
          BITSET_CLEAR_COUNT(used, model.ssa_to_reg[I->src[q].value],
                             model.ncomps[I->src[q].value]);
    }
+
    for (struct list_head *node = &split->link;
         node != &rctx->block->instructions; node = node->next) {
       agx_instr *next = list_entry(node, agx_instr, link);
       agx_instr proxy = *next;
       agx_instr *proxy_ptr = &proxy;
-      agx_index sources[256], destinations[256];
+      agx_index *sources = stack_sources;
+      unsigned *source_regs = stack_source_regs;
+      if (next->nr_srcs > ARRAY_SIZE(stack_sources)) {
+         if (next->nr_srcs > heap_srcs_cap) {
+            agx_index *ns = realloc(heap_sources, next->nr_srcs * sizeof(*ns));
+            unsigned *nr =
+               realloc(heap_source_regs, next->nr_srcs * sizeof(*nr));
+            if (ns)
+               heap_sources = ns;
+            if (nr)
+               heap_source_regs = nr;
+            if (!ns || !nr)
+               goto done;
+            heap_srcs_cap = next->nr_srcs;
+         }
+         sources = heap_sources;
+         source_regs = heap_source_regs;
+      }
+      agx_index *destinations = stack_dests;
+      if (next->nr_dests > ARRAY_SIZE(stack_dests)) {
+         if (next->nr_dests > heap_dests_cap) {
+            agx_index *nd = realloc(heap_dests, next->nr_dests * sizeof(*nd));
+            if (!nd)
+               goto done;
+            heap_dests = nd;
+            heap_dests_cap = next->nr_dests;
+         }
+         destinations = heap_dests;
+      }
       memcpy(sources, next->src, next->nr_srcs * sizeof(agx_index));
       memcpy(destinations, next->dest, next->nr_dests * sizeof(agx_index));
       proxy.src = sources;
@@ -3957,7 +4042,6 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
           proxy.op == AGX_OPCODE_BFEIL || proxy.op == AGX_OPCODE_BITOP ||
           proxy.op == AGX_OPCODE_IADD)
          goto done;
-      unsigned source_regs[256];
       agx_foreach_ssa_src(proxy_ptr, q)
          source_regs[q] = model.ssa_to_reg[proxy.src[q].value];
       model.early_killed = false;
@@ -4026,12 +4110,11 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
    *peak = footprint;
    *copies = moves;
 done:
-   if (model.ssa_to_reg != stack_ssa_to_reg)
+   free(heap_sources);
+   free(heap_dests);
+   free(heap_source_regs);
+   if (!rctx->tex_model_scratch)
       free(model.ssa_to_reg);
-   if (model.visited != stack_visited)
-      free(model.visited);
-   if (model.phi_web != stack_phi_web)
-      free(model.phi_web);
    return ok;
 }
 
@@ -4094,26 +4177,13 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    model.used_regs[RA_GPR] = used;
    model.touched_ssa = NULL;
    model.touched_async = NULL;
-   const unsigned alloc = rctx->shader->alloc;
-   uint16_t stack_ssa_to_reg[1024];
-   BITSET_DECLARE(stack_visited, 1024);
-   struct phi_web_node stack_phi_web[1024];
-   if (alloc <= ARRAY_SIZE(stack_ssa_to_reg)) {
-      memcpy(stack_ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.ssa_to_reg = stack_ssa_to_reg;
-      memcpy(stack_visited, rctx->visited, BITSET_BYTES(alloc));
-      model.visited = stack_visited;
-      memcpy(stack_phi_web, rctx->phi_web, alloc * sizeof(struct phi_web_node));
-      model.phi_web = stack_phi_web;
-   } else {
-      model.ssa_to_reg = mem_dup(rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.visited = mem_dup(rctx->visited, BITSET_BYTES(alloc));
-      model.phi_web = mem_dup(rctx->phi_web, alloc * sizeof(struct phi_web_node));
-   }
+   model.ssa_to_reg = NULL;
+   model.visited = NULL;
+   model.phi_web = NULL;
    unsigned footprint = *rctx->count[RA_GPR];
    model.count[RA_GPR] = &footprint;
    bool ok = false;
-   if (!model.ssa_to_reg || !model.visited || !model.phi_web)
+   if (!ra_tex_model_acquire(rctx, &model))
       goto done;
    assign_regs(&model, I->dest[0], reg);
    agx_foreach_ssa_src(I, q) {
@@ -4170,12 +4240,8 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       assign_regs(&model, next->dest[0], chosen);
    }
 done:
-   if (model.ssa_to_reg != stack_ssa_to_reg)
+   if (!rctx->tex_model_scratch)
       free(model.ssa_to_reg);
-   if (model.visited != stack_visited)
-      free(model.visited);
-   if (model.phi_web != stack_phi_web)
-      free(model.phi_web);
    if (ok) {
       unsigned candidate_peak, baseline_peak, candidate_copies, baseline_copies;
       ok = standard != ~0u &&
@@ -4296,6 +4362,40 @@ pick_packed_split_half(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    return false;
 }
 
+static void
+record_loop_header_phis(struct ra_ctx *rctx, agx_block *block,
+                        BITSET_WORD *loop_phi_targets,
+                        BITSET_WORD *loop_mem_phi_targets)
+{
+   bool any_gpr_target = false;
+   bool any_mem_target = false;
+
+   agx_foreach_phi_in_block(block, phi) {
+      if (phi->dest[0].type != AGX_INDEX_NORMAL || !phi->dest[0].has_reg)
+         continue;
+
+      unsigned reg = phi->dest[0].reg;
+      unsigned nr = rctx->ncomps[phi->dest[0].value];
+      if (!phi->dest[0].memory) {
+         if (rctx->loop_header_phi_out && reg + nr <= AGX_NUM_REGS) {
+            BITSET_SET_COUNT(loop_phi_targets, reg, nr);
+            BITSET_SET_COUNT(rctx->loop_header_phi_out, reg, nr);
+            any_gpr_target = true;
+         }
+      } else if (rctx->loop_header_mem_phi_out &&
+                 reg + nr <= rctx->bound[RA_MEM]) {
+         BITSET_SET_COUNT(loop_mem_phi_targets, reg, nr);
+         BITSET_SET_COUNT(rctx->loop_header_mem_phi_out, reg, nr);
+         any_mem_target = true;
+      }
+   }
+
+   if (any_gpr_target)
+      rctx->loop_phi_targets = loop_phi_targets;
+   if (any_mem_target)
+      rctx->loop_mem_phi_targets = loop_mem_phi_targets;
+}
+
 /** Assign registers to SSA values in a block. */
 
 static void
@@ -4304,6 +4404,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    BITSET_DECLARE(used_regs_gpr, AGX_NUM_REGS) = {0};
    BITSET_DECLARE(used_regs_mem, AGX_NUM_MODELED_REGS);
    BITSET_DECLARE(loop_phi_targets, AGX_NUM_REGS) = {0};
+   BITSET_DECLARE(loop_mem_phi_targets, AGX_NUM_MODELED_REGS);
    if (rctx->bound[RA_MEM] > 0) {
       memset(used_regs_mem, 0,
              BITSET_WORDS(rctx->bound[RA_MEM]) * sizeof(BITSET_WORD));
@@ -4359,6 +4460,18 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    if (rctx->loop_phi_targets) {
       memcpy(loop_phi_targets, rctx->loop_phi_targets, sizeof(loop_phi_targets));
       rctx->loop_phi_targets = loop_phi_targets;
+   }
+   if (rctx->bound[RA_MEM] > 0 &&
+       (rctx->loop_mem_phi_targets ||
+        (block->loop_header && rctx->loop_header_mem_phi_out))) {
+      const size_t mem_bytes =
+         BITSET_WORDS(rctx->bound[RA_MEM]) * sizeof(BITSET_WORD);
+      if (rctx->loop_mem_phi_targets) {
+         memcpy(loop_mem_phi_targets, rctx->loop_mem_phi_targets, mem_bytes);
+         rctx->loop_mem_phi_targets = loop_mem_phi_targets;
+      } else {
+         memset(loop_mem_phi_targets, 0, mem_bytes);
+      }
    }
    memset(rctx->reg_to_ssa, 0xFF, sizeof(rctx->reg_to_ssa));
 
@@ -4760,23 +4873,11 @@ agx_ra_assign_local(struct ra_ctx *rctx)
        * because of the SSA form.
        */
       if (I->op != AGX_OPCODE_PHI && block->loop_header &&
-          rctx->loop_header_phi_out && !recorded_header_phis) {
+          (rctx->loop_header_phi_out || rctx->loop_header_mem_phi_out) &&
+          !recorded_header_phis) {
          recorded_header_phis = true;
-         bool any_phi_target = false;
-         agx_foreach_phi_in_block(block, phi) {
-            if (phi->dest[0].type == AGX_INDEX_NORMAL && !phi->dest[0].memory &&
-                phi->dest[0].has_reg) {
-               unsigned reg = phi->dest[0].reg;
-               unsigned nr = rctx->ncomps[phi->dest[0].value];
-               if (reg + nr <= AGX_NUM_REGS) {
-                  BITSET_SET_COUNT(loop_phi_targets, reg, nr);
-                  BITSET_SET_COUNT(rctx->loop_header_phi_out, reg, nr);
-                  any_phi_target = true;
-               }
-            }
-         }
-         if (any_phi_target)
-            rctx->loop_phi_targets = loop_phi_targets;
+         record_loop_header_phis(rctx, block, loop_phi_targets,
+                                 loop_mem_phi_targets);
       }
 
       agx_foreach_ssa_dest(I, d) {
@@ -4895,6 +4996,13 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          agx_set_sources(rctx, I);
 
       agx_set_dests(rctx, I);
+   }
+
+   if (block->loop_header &&
+       (rctx->loop_header_phi_out || rctx->loop_header_mem_phi_out) &&
+       !recorded_header_phis) {
+      record_loop_header_phis(rctx, block, loop_phi_targets,
+                              loop_mem_phi_targets);
    }
 
    /* Keep dense reg_to_ssa_out only for RA_GPR (at most AGX_NUM_REGS entries,
@@ -6062,9 +6170,13 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
        * check after agx_spill() sets ctx->ra_failed = true and discards the
        * trial cleanly without asserting. */
       const unsigned AGX_OCCUPANCY_REMAT_HEADROOM_HALVES = 56u;
-      const unsigned remat_slack_headroom =
-         AGX_OCCUPANCY_REMAT_HEADROOM_HALVES;
+      unsigned remat_slack_headroom = AGX_OCCUPANCY_REMAT_HEADROOM_HALVES;
       const unsigned dem_remat = agx_calc_register_demand(ctx, true);
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          effective_demand > target &&
+          dem_remat >= target + remat_slack_headroom) {
+         remat_slack_headroom += agx_readonly_local_load_remat_halves(ctx);
+      }
       const bool reject_spilling =
          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B && spilling;
       if (reject_spilling || (effective_demand > target &&
@@ -6397,7 +6509,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       11u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
-   uint64_t ra_stack_slab[16384 / sizeof(uint64_t)];
+   uint64_t ra_stack_slab[2048 / sizeof(uint64_t)];
    uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
                          ? (uint8_t *)ra_stack_slab
                          : calloc(1, ra_slab_bytes ? ra_slab_bytes : 1);
@@ -6437,7 +6549,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    }
 
    if (!list_is_singular(&ctx->blocks)) {
-      uint32_t stack_phi_edge_owner[512];
+      uint32_t stack_phi_edge_owner[128];
       uint32_t *phi_edge_owner =
          alloc <= ARRAY_SIZE(stack_phi_edge_owner)
             ? stack_phi_edge_owner
@@ -6504,11 +6616,11 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    unsigned *loop_last = NULL;
    if (any_loop_header) {
       const unsigned blk_sz = MAX2(nr_blocks, 1u);
-      int32_t stack_innermost_hdr[128];
-      unsigned stack_innermost_span[128];
-      agx_instr *stack_rmw_defs[1024];
-      unsigned stack_def_blk[1024];
-      uint32_t stack_use_cnt[1024];
+      int32_t stack_innermost_hdr[32];
+      unsigned stack_innermost_span[32];
+      agx_instr *stack_rmw_defs[64];
+      unsigned stack_def_blk[64];
+      uint32_t stack_use_cnt[64];
 
       rmw_phi = calloc(ctx->alloc, sizeof(*rmw_phi));
       loop_last = calloc(blk_sz, sizeof(unsigned));
@@ -6596,7 +6708,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                continue;
             agx_foreach_phi_in_block(header, phi) {
                agx_index pd = phi->dest[0];
-               if (pd.type != AGX_INDEX_NORMAL || pd.memory)
+               if (pd.type != AGX_INDEX_NORMAL)
                   continue;
 
                unsigned pred_idx = 0;
@@ -6604,7 +6716,8 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                   if ((*pred)->index >= header->index &&
                       pred_idx < phi->nr_srcs) {
                      agx_index back = phi->src[pred_idx];
-                     if (back.type == AGX_INDEX_NORMAL && !back.memory &&
+                     if (back.type == AGX_INDEX_NORMAL &&
+                         back.memory == pd.memory &&
                          back.size == pd.size &&
                          agx_channels(back) == agx_channels(pd) &&
                          back.value != pd.value) {
@@ -6614,7 +6727,55 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
                                 (int32_t)header->index))
                            rmw_phi[back.value] = phi;
 
-                        if (agx_channels(pd) != 1) {
+                        /* Peel bypass merge PHIs inside the loop (e.g.
+                         * merge = phi(updated, header_phi)) so the updated
+                         * producer also coalesces into the loop-header phi's
+                         * register or stack slot. */
+                        for (unsigned depth = 0; depth < 8; ++depth) {
+                           agx_instr *def = rmw_defs[back.value];
+                           if (!def || def->op != AGX_OPCODE_PHI ||
+                               def_blk[back.value] >= nr_blocks ||
+                               innermost_hdr[def_blk[back.value]] !=
+                                  (int32_t)header->index)
+                              break;
+
+                           agx_index next = agx_null();
+                           bool saw_bypass = false;
+                           bool ok = true;
+                           agx_foreach_src(def, s) {
+                              agx_index src = def->src[s];
+                              if (src.type == AGX_INDEX_UNDEF)
+                                 continue;
+                              if (src.type != AGX_INDEX_NORMAL ||
+                                  src.memory != pd.memory ||
+                                  src.size != pd.size ||
+                                  agx_channels(src) != agx_channels(pd)) {
+                                 ok = false;
+                                 break;
+                              }
+                              if (src.value == pd.value) {
+                                 saw_bypass = true;
+                              } else if (agx_is_null(next)) {
+                                 next = src;
+                              } else if (next.value != src.value) {
+                                 ok = false;
+                                 break;
+                              }
+                           }
+
+                           if (!ok || !saw_bypass || agx_is_null(next) ||
+                               next.value == back.value)
+                              break;
+
+                           back = next;
+                           if (!rmw_phi[back.value] ||
+                               (def_blk[back.value] < nr_blocks &&
+                                innermost_hdr[def_blk[back.value]] ==
+                                   (int32_t)header->index))
+                              rmw_phi[back.value] = phi;
+                        }
+
+                        if (pd.memory || agx_channels(pd) != 1) {
                            pred_idx++;
                            continue;
                         }
@@ -6739,7 +6900,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    }
 
    if (any_matrix) {
-      agx_instr *stack_defs[1024];
+      agx_instr *stack_defs[64];
       agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                             ? stack_defs
                             : calloc(ctx->alloc, sizeof(*defs));
@@ -7506,18 +7667,45 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
     * to a NIR invariant, so we do not need special handling for this.
     */
    BITSET_WORD *dest_read = any_enter_query_m5 ? agx_values_read(ctx) : NULL;
-   uint16_t stack_pred_ssa_to_reg[1024];
+   uint16_t stack_pred_ssa_to_reg[128];
+   /* Heap-allocate the scratch pointer holder before setjmp so cleanup: reads
+    * only pointer values that never change after setjmp (survives longjmp). */
+   void **tex_model_scratch = calloc(1, sizeof(*tex_model_scratch));
    uint16_t *pred_ssa_to_reg =
       list_is_singular(&ctx->blocks)
          ? NULL
          : (ctx->alloc <= ARRAY_SIZE(stack_pred_ssa_to_reg)
                ? stack_pred_ssa_to_reg
                : malloc(ctx->alloc * sizeof(uint16_t)));
+   const unsigned mem_bound = any_mem ? agx_ra_mem_bound(ctx) : 0;
+   const unsigned mem_words = mem_bound ? BITSET_WORDS(mem_bound) : 0;
    BITSET_WORD *hdr_phi_targets =
       (any_loop_header && loop_last && nr_blocks)
          ? calloc((size_t)nr_blocks * BITSET_WORDS(AGX_NUM_REGS),
                   sizeof(BITSET_WORD))
          : NULL;
+   unsigned nr_mem_hdrs = 0;
+   if (any_mem && any_loop_header && loop_last && nr_blocks && mem_bound > 0) {
+      agx_foreach_block(ctx, b) {
+         if (b->loop_header && b->index < nr_blocks &&
+             loop_last[b->index] >= b->index)
+            nr_mem_hdrs++;
+      }
+   }
+   unsigned *mem_hdr_blocks =
+      nr_mem_hdrs ? malloc((size_t)nr_mem_hdrs * sizeof(unsigned)) : NULL;
+   BITSET_WORD *hdr_mem_phi_targets =
+      (nr_mem_hdrs && mem_hdr_blocks)
+         ? calloc((size_t)nr_mem_hdrs * mem_words, sizeof(BITSET_WORD))
+         : NULL;
+   if (hdr_mem_phi_targets) {
+      unsigned k = 0;
+      agx_foreach_block(ctx, b) {
+         if (b->loop_header && b->index < nr_blocks &&
+             loop_last[b->index] >= b->index)
+            mem_hdr_blocks[k++] = b->index;
+      }
+   }
 
    BITSET_WORD low_any = 0, tex_any = 0, tex_low128_any = 0,
                g18g_sample_any = 0, log2_any = 0, high_any = 0;
@@ -7558,8 +7746,6 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
       goto cleanup;
    }
    ctx->ra_abort = &ra_abort;
-
-   const unsigned mem_bound = any_mem ? agx_ra_mem_bound(ctx) : 0;
 
    unsigned nr_single16_splits = 0;
    if (!ctx->is_preamble) {
@@ -7639,6 +7825,28 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
             }
          }
       }
+      BITSET_DECLARE(enclosing_mem_phi_targets, AGX_NUM_MODELED_REGS);
+      bool has_enclosing_mem_phis = false;
+      BITSET_WORD *loop_header_mem_phi_out = NULL;
+      if (hdr_mem_phi_targets && block->index < nr_blocks) {
+         memset(enclosing_mem_phi_targets, 0,
+                mem_words * sizeof(BITSET_WORD));
+         for (unsigned k = 0; k < nr_mem_hdrs; ++k) {
+            unsigned h = mem_hdr_blocks[k];
+            if (h == block->index) {
+               loop_header_mem_phi_out =
+                  &hdr_mem_phi_targets[(size_t)k * mem_words];
+            } else if (h < block->index && loop_last[h] >= block->index) {
+               const BITSET_WORD *src =
+                  &hdr_mem_phi_targets[(size_t)k * mem_words];
+               for (unsigned w = 0; w < mem_words; ++w) {
+                  enclosing_mem_phi_targets[w] |= src[w];
+                  if (src[w])
+                     has_enclosing_mem_phis = true;
+               }
+            }
+         }
+      }
       struct ra_ctx lctx = {
          .shader = ctx,
          .block = block,
@@ -7652,12 +7860,16 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          .early_scalar_export = early_scalar_export,
          .phi_web = phi_web,
          .rmw_phi = rmw_phi,
+         .tex_model_scratch = tex_model_scratch,
          .loop_phi_targets = has_enclosing_phis ? enclosing_phi_targets : NULL,
          .loop_header_phi_out =
             (hdr_phi_targets && block->loop_header && block->index < nr_blocks)
                ? &hdr_phi_targets[(size_t)block->index *
                                   BITSET_WORDS(AGX_NUM_REGS)]
                : NULL,
+         .loop_mem_phi_targets =
+            has_enclosing_mem_phis ? enclosing_mem_phi_targets : NULL,
+         .loop_header_mem_phi_out = loop_header_mem_phi_out,
          .matrix_groups = matrix_groups.data,
          .web_matrix_group = web_matrix_group,
          .ncomps = ncomps,
@@ -7785,7 +7997,15 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          unsigned base = ins->dest[0].value;
          unsigned width = agx_size_align_16(ins->src[0].size);
 
-         struct agx_copy *copies = alloca(sizeof(copies[0]) * ins->nr_srcs);
+         struct agx_copy stack_copies[16];
+         struct agx_copy *copies =
+            ins->nr_srcs <= ARRAY_SIZE(stack_copies)
+               ? stack_copies
+               : malloc(sizeof(copies[0]) * ins->nr_srcs);
+         if (!copies) {
+            ctx->ra_failed = true;
+            goto cleanup;
+         }
          unsigned n = 0;
 
          /* Move the sources */
@@ -7802,6 +8022,8 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          }
 
          agx_emit_parallel_copies(&b, copies, n);
+         if (copies != stack_copies)
+            free(copies);
          agx_remove_instruction(ins);
          continue;
       } else if (ins->op == AGX_OPCODE_SPLIT) {
@@ -7905,9 +8127,15 @@ cleanup:
    }
    if (pred_ssa_to_reg != stack_pred_ssa_to_reg)
       free(pred_ssa_to_reg);
+   if (tex_model_scratch) {
+      free(*tex_model_scratch);
+      free(tex_model_scratch);
+   }
    free(rmw_phi);
    free(loop_last);
    free(hdr_phi_targets);
+   free(mem_hdr_blocks);
+   free(hdr_mem_phi_targets);
    free(agx3c_late_read);
    free(g17p_coread);
    util_dynarray_fini(&matrix_groups);

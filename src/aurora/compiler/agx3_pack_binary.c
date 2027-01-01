@@ -2555,7 +2555,6 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                           !(g18g &&
                             (g18g_ms || bindless_image || native_indexed_fetch) &&
                             I->mask && !(I->mask & ~15u))) ||
-                        I->dest[0].size != AGX_SIZE_32 ||
                         (g18g_ms
                            ? (I->op != AGX_OPCODE_TEXTURE_LOAD &&
                               I->op != AGX_OPCODE_IMAGE_LOAD)
@@ -3086,8 +3085,12 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
             return false;
          wait_mask = 0;
       } else {
-         uint16_t retire = bank_retire | wait_mask;
-         if (!agx3_cached_array_waits(emission, enc, I, &retire))
+         /* A direct X cannot carry the wait. Only a fetch with its level in a
+          * register gets here with one, so carry the whole mask on the level:
+          * the fetch's own wait covers every pending write of it. */
+         if (!agx3_src_is_register(I->src[1]) ||
+             !agx3_retire_wait_on(emission, enc, I->src[1],
+                                  bank_retire | wait_mask))
             return false;
          wait_mask = 0;
       }
@@ -8166,7 +8169,9 @@ agx3_translate_static_spill(const agx_instr *I, bool is_store, uint8_t slot,
  * keeps its cell live whenever another reload of any of its halves comes
  * later in the linearized program, or when it sits in a loop, whose next
  * iteration may read the cell again. Later stores are not taken as ending
- * the lifetime: on another path the value may still be read.
+ * the lifetime: on another path the value may still be read. Loads at computed
+ * offsets do not say which cell they read, so they keep every cell of the
+ * program's own scratch live. They cannot reach the spill slots above it.
  */
 static bool *
 agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
@@ -8204,11 +8209,15 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
    }
 
    uint32_t halves = 0;
+   bool indirect = false;
    for (unsigned i = 0; i < count; ++i) {
       const agx_instr *I = ordered[i];
-      if (I->op == AGX_OPCODE_STACK_LOAD &&
-          I->src[0].type == AGX_INDEX_IMMEDIATE)
+      if (I->op != AGX_OPCODE_STACK_LOAD)
+         continue;
+      if (I->src[0].type == AGX_INDEX_IMMEDIATE)
          halves = MAX2(halves, (I->src[0].value >> 1) + 2);
+      else
+         indirect = true;
    }
 
    BITSET_WORD *read_later =
@@ -8251,7 +8260,8 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
             reread |= BITSET_TEST(read_later, h);
             BITSET_SET(read_later, h);
          }
-         live[k] = reread;
+         /* An indirect load may read any cell below the spill slots. */
+         live[k] = reread || (indirect && first < ctx->spill_base_B / 2);
       }
    }
    assert(k == 0);
@@ -18542,8 +18552,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           entry_I->op == AGX_OPCODE_ZS_EMIT_AGX3)
          ctx->agx3_colour_link.straight_line = false;
    }
+   /* AGX3B and AGX3D acquire the pixel before a fragment's first ray, which
+    * takes one sample and one colour class. AGX3C traces first and leaves every
+    * acquire where the program has it without rays: a class taken for the ray
+    * would sit ahead of an interlock's or a depth write's. */
    const bool fragment_ray_query = has_ray_traversal &&
-      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+      (enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d) &&
       ctx->stage == MESA_SHADER_FRAGMENT;
    if (fragment_ray_query && (ctx->key->fs.nr_samples > 1 ||
        (ctx->agx3_colour_link.colour_classes & ~1u)))
@@ -22649,13 +22663,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             } else if (use_stage_cache && ctx->key->dev.emit_agx3d && staged) {
                const bool live_pub_resource = agx3_has_live_pub_resource(
                   resources, resource_last_use, resource_count, instr_index);
-               if (g18g_rotated_fetch && !open_pixel_fetch &&
+               /* When open_pixel_fetch is set, agx3_pixel_colour_entry is
+                * emitted after staging and immediately before the fetch, and
+                * g17p_colour_open becomes true right after it, so the staged
+                * coordinates stay intact across pixel entry for later reads. */
+               if (g18g_rotated_fetch &&
                    !live_pub_resource &&
                    fetch_group.coord + 8u <= 64 &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
                   const bool g18g_disjoint_imgw = g18g_image_write_floor >= 64;
                   const bool allow_samples =
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open ||
+                     open_pixel_fetch ||
                      !ctx->agx3_colour_link.straight_line ||
                      ctx->key->fs.ignore_tib_dependencies;
                   const agx_instr *cand = agx3_m5_next_fetch(
@@ -23317,8 +23336,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   (ctx->key->dev.emit_agx3d && agx3_g17g_staged_block(I, true))
                      ? 8u
                      : sample_span;
+               /* On G18G, open_pixel emits agx3_pixel_colour_entry after
+                * coordinate staging and immediately before SMP, then sets
+                * g17p_colour_open, so the staged bank survives pixel entry and
+                * can populate stage_cache for subsequent samples. */
                if (staged_sample && !published && !native_staged_coords &&
-                   !is_inline_sample && !open_pixel && !live_pub_resource &&
+                   !is_inline_sample &&
+                   (!open_pixel || ctx->key->dev.emit_agx3d) &&
+                   !live_pub_resource &&
                    bank_base + cache_span <= 64 &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
                   const agx_instr *next_sample = NULL;
@@ -23328,7 +23353,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   const bool allow_interleaved =
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open ||
                      (ctx->key->dev.emit_agx3d &&
-                      (!ctx->agx3_colour_link.straight_line ||
+                      (open_pixel ||
+                       !ctx->agx3_colour_link.straight_line ||
                        ctx->key->fs.ignore_tib_dependencies));
                   const bool array = I->dim == AGX_DIM_2D_ARRAY;
                   const bool g18g_block_cache =
@@ -28803,8 +28829,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx3_src_is_register(a) &&
                agx3_src_is_register(b) && a.size == AGX_SIZE_16 &&
                b.size == AGX_SIZE_32;
+            /* G18G half-width register-register isel16 encodes ULT (not UGT);
+             * swap the comparands to turn UGT into ULT. */
+            const bool swap_half_ugt =
+               enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
+               dest.size == AGX_SIZE_16 && I->icond == AGX_ICOND_UGT &&
+               agx3_src_is_register(a) && agx3_src_is_register(b) &&
+               a.size == AGX_SIZE_16 && b.size == AGX_SIZE_16;
             const bool swap_compare =
-               a.type == AGX_INDEX_IMMEDIATE || narrow_first;
+               a.type == AGX_INDEX_IMMEDIATE || narrow_first || swap_half_ugt;
             if (swap_compare) {
                const agx_index tmp = a;
                a = b;
@@ -31370,15 +31403,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             continue;
          }
 
-         /* Native G17G/G18G half shifts through eight bits use the same
-          * one/two shift-add lowering as G17P, with the GPU1 iadd32 field
-          * layout. Keep the temporary in the destination's own half and
-          * put the producer wait on the first instruction only. */
+         /* Native G17G half shifts through eight bits (G18G through four;
+          * G18G 5..8 fall through to single-instruction agx3_alu_sll_imm16())
+          * use the same one/two shift-add lowering as G17P, with the GPU1
+          * iadd32 field layout. Keep the temporary in the destination's own
+          * half and put the producer wait on the first instruction only. */
          if (enc == AGX_ISA_ENCODING_AGX3C && I->op == AGX_OPCODE_BFI &&
              I->nr_dests == 1 && I->nr_srcs == 3 && !I->bfi_mask && !I->saturate &&
              agx3_src_is_zero_imm(I->src[0]) && agx3_half_reg(I->dest[0]) &&
              agx3_half_reg(I->src[1]) && !I->src[1].abs && !I->src[1].neg &&
-             I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value <= 8) {
+             I->src[2].type == AGX_INDEX_IMMEDIATE &&
+             I->src[2].value <= (agx_is_agx3d(&ctx->key->dev) ? 4 : 8)) {
             const unsigned amount = I->src[2].value;
             const bool split = amount > 4;
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
@@ -31455,6 +31490,38 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
             }
+            continue;
+         }
+
+         /* Native 16-bit logical shift-left for immediate counts beyond the
+          * one/two shift-add range (9..15): one native `sll` with half dest
+          * and source (f10=1, f24=1) and immediate count f30, matching Apple's
+          * G17P `sll $h11, ^h2, #10` witness and AGX3C/AGX3D `form sll 0`. */
+         if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+             I->op == AGX_OPCODE_BFI && I->nr_dests == 1 && I->nr_srcs == 3 &&
+             I->bfi_mask == 0 && agx3_src_is_zero_imm(I->src[0]) &&
+             I->dest[0].size == AGX_SIZE_16 &&
+             I->src[1].size == AGX_SIZE_16 &&
+             I->src[2].type == AGX_INDEX_IMMEDIATE &&
+             I->src[2].value >= 1 && I->src[2].value <= 15 &&
+             !I->src[2].memory && !I->src[2].abs && !I->src[2].neg &&
+             !I->src[2].kill && !I->src[2].cache && !I->src[2].discard) {
+            const agx_index dest = I->dest[0], value = I->src[1];
+            const agx_index base = I->src[0];
+            if (I->saturate || base.memory || base.abs || base.neg ||
+                base.kill || base.cache || base.discard ||
+                !agx3_src_is_register(dest) || dest.memory ||
+                agx_channels(dest) != 1 || !agx3_src_is_register(value) ||
+                value.memory || agx_channels(value) != 1 || value.abs ||
+                value.neg || value.kill || (value.cache && value.discard))
+               AGX3_REFUSE(I);
+
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+            if (!agx3_alu_sll_imm16(
+                   enc, dest.value, value.value, I->src[2].value,
+                   agx3_post_ra_hint(value), dest.cache, wait, bytes, &len) ||
+                !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
             continue;
          }
 

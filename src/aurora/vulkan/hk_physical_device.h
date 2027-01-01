@@ -306,6 +306,8 @@ void hk_get_device_properties(const struct agx_device *dev,
 void hk_init_memory_types(struct hk_physical_device *pdev,
                           uint32_t sysmem_heap_idx);
 
+bool hk_system_is_swapless(void);
+
 void hk_init_sysmem_heap(struct hk_physical_device *pdev,
                          struct hk_memory_heap *heap, bool swapless,
                          uint64_t sysmem_override);

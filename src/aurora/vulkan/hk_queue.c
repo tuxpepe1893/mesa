@@ -165,14 +165,14 @@ hk_queue_host_seq_init(struct hk_device *dev, struct hk_queue *queue)
       uint32_t gen = ((slot->generation + 1u) | 1u) & HK_HOST_SEQ_GEN_MASK;
       __atomic_store_n(&slot->signalled_value,
                        p_atomic_read(&queue->drm.signalled_value),
-                       __ATOMIC_RELAXED);
+                       __ATOMIC_RELEASE);
       uint64_t next_drm_gen =
          (__atomic_load_n(&slot->drm_gen, __ATOMIC_RELAXED) + 2u) & ~UINT64_C(1);
-      __atomic_store_n(&slot->drm_gen, next_drm_gen, __ATOMIC_RELAXED);
+      __atomic_store_n(&slot->drm_gen, next_drm_gen, __ATOMIC_RELEASE);
       __atomic_store_n(&slot->drm_id, p_atomic_read(&queue->drm.id),
-                       __ATOMIC_RELAXED);
+                       __ATOMIC_RELEASE);
       __atomic_store_n(&slot->sib_used, p_atomic_read(&queue->sib.used),
-                       __ATOMIC_RELAXED);
+                       __ATOMIC_RELEASE);
       __atomic_store_n(&slot->generation, gen, __ATOMIC_RELEASE);
       queue->host_seq_slot = slot;
       queue->host_seq_src = hk_host_seq_encode_src(i, gen);
@@ -253,25 +253,18 @@ hk_queue_host_seq_status(struct vk_device *vk_dev, const void *src, uint32_t seq
 
    const uint64_t signalled =
       __atomic_load_n(&slot->signalled_value, __ATOMIC_ACQUIRE);
-   if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
-                expected_gen))
-      return VK_HOST_SEQ_UNKNOWN;
-
-   if (signalled != 0 && (int32_t)((uint32_t)signalled - seq) >= 0)
+   if (signalled != 0 && (int32_t)((uint32_t)signalled - seq) >= 0) {
+      if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
+                   expected_gen))
+         return VK_HOST_SEQ_UNKNOWN;
       return VK_HOST_SEQ_PASSED;
+   }
 
    const uint64_t drm_gen = __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE);
    if (unlikely((drm_gen & 1u) != 0))
       return VK_HOST_SEQ_UNKNOWN;
 
    const uint32_t qid = __atomic_load_n(&slot->drm_id, __ATOMIC_ACQUIRE);
-   const bool sib_used = __atomic_load_n(&slot->sib_used, __ATOMIC_ACQUIRE);
-
-   if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
-                   expected_gen ||
-                __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE) != drm_gen))
-      return VK_HOST_SEQ_UNKNOWN;
-
    if (unlikely(qid == UINT32_MAX))
       return VK_HOST_SEQ_UNKNOWN;
 
@@ -285,7 +278,8 @@ hk_queue_host_seq_status(struct vk_device *vk_dev, const void *src, uint32_t seq
       return VK_HOST_SEQ_UNKNOWN;
 
    if (done != 0 && (int32_t)((uint32_t)done - seq) >= 0) {
-      if (!sib_used && done > signalled) {
+      if (!__atomic_load_n(&slot->sib_used, __ATOMIC_ACQUIRE) &&
+          done > signalled) {
          simple_mtx_lock(&dev->host_seq.lock);
          if (__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) ==
                 expected_gen &&
@@ -1966,7 +1960,23 @@ hk_gen1_scs_programs(struct hk_device *dev, const struct hk_cs *cs,
       return 0;
 
    struct drm_asahi_render_ray_query_stage stages[2] = {0};
-   hk_gen1_render_ray_query_stages(dev, cs, stages);
+   uint32_t auxiliary = 0;
+   if (cs->gen1_native_fragment_rq && hk_m5_fragment_rq(dev)) {
+      struct drm_asahi_cmd_compute_with_prior m5 = {0};
+      hk_m5_rt_fill_compute(dev, &m5);
+      stages[1] = (struct drm_asahi_render_ray_query_stage){
+         .scs_layout = m5.scs_layout,
+         .intersection_pool = m5.intersection_pool,
+         .intersection_pool_bytes = m5.intersection_pool_bytes,
+         .intersection_first = m5.intersection_first,
+         .intersection_count = m5.intersection_count,
+         .intersection_default = m5.intersection_default_program,
+         .intersection_default_control = m5.intersection_default_control,
+      };
+      auxiliary = m5.cdm_auxiliary_allocation;
+   } else {
+      hk_gen1_render_ray_query_stages(dev, cs, stages);
+   }
    unsigned n = 0;
    for (unsigned i = 0; i < 2; ++i) {
       const struct drm_asahi_render_ray_query_stage *rt = &stages[i];
@@ -1977,6 +1987,7 @@ hk_gen1_scs_programs(struct hk_device *dev, const struct hk_cs *cs,
          .legacy.stage = i,
          .usage_flags = DRM_ASAHI_RENDER_PROGRAM_SCS,
          .scs_layout = rt->scs_layout,
+         .auxiliary_allocation = auxiliary,
          .intersection_pool = rt->intersection_pool,
          .intersection_pool_bytes = rt->intersection_pool_bytes,
          .intersection_first = rt->intersection_first,
@@ -2756,8 +2767,8 @@ hk_queue_select_fused_copy_vdms(
 struct hk_dead_clear_cand {
    unsigned prod_idx;
    const struct hk_dead_clear_info *dc;
-   uint16_t remaining_mask;
-   uint16_t plane_avail_mask;
+   uint64_t remaining_mask;
+   uint64_t plane_avail_mask;
    bool has_general;
    uint8_t plane_reach[HK_DEAD_CLEAR_MAX_PLANES];
    unsigned consumer_count;
@@ -2887,7 +2898,7 @@ hk_dead_clear_apply_sync_events(struct hk_dead_clear_cand *active,
             continue;
          }
          bool drop = false;
-         u_foreach_bit(pi, c->remaining_mask) {
+         u_foreach_bit64(pi, c->remaining_mask) {
             const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
             if (!p->general_layout)
                continue;
@@ -2898,9 +2909,9 @@ hk_dead_clear_apply_sync_events(struct hk_dead_clear_cand *active,
                p->kind == HK_DEAD_CLEAR_COLOR ? HK_CSYNC_EV_COLOR_AVAIL
                                               : HK_CSYNC_EV_DS_AVAIL;
             if (ev->flags & avail_bit)
-               c->plane_avail_mask |= BITFIELD_BIT(pi);
+               c->plane_avail_mask |= BITFIELD64_BIT(pi);
             if ((ev->flags & HK_CSYNC_EV_MEM_NON_ATT) &&
-                (c->plane_avail_mask & BITFIELD_BIT(pi))) {
+                (c->plane_avail_mask & BITFIELD64_BIT(pi))) {
                drop = true;
                break;
             }
@@ -2923,7 +2934,7 @@ hk_dead_clear_cancel_ranges(struct hk_dead_clear_cand *active,
    for (unsigned ci = *active_count; ci-- > 0;) {
       const struct hk_dead_clear_cand *c = &active[ci];
       bool hit = false;
-      u_foreach_bit(pi, c->remaining_mask) {
+      u_foreach_bit64(pi, c->remaining_mask) {
          const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
          if (!p->uab_layout_hidden) {
             if (hk_cclear_ranges_overlap(ranges + start, count, p->lo, p->hi,
@@ -3290,7 +3301,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                   for (unsigned ci = active_count; ci-- > 0;) {
                      const struct hk_dead_clear_cand *c = &active[ci];
                      bool hit = false;
-                     u_foreach_bit(pi, c->remaining_mask) {
+                     u_foreach_bit64(pi, c->remaining_mask) {
                         const struct hk_dead_clear_plane *p =
                            &c->dc->planes[pi];
                         if ((cs->compute_attachments.count > 0 &&
@@ -3352,7 +3363,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                   struct hk_dead_clear_cand *c = &active[ci];
                   if (cs->m5_shader_writes_memory && c->has_general) {
                      bool shader_waw = false;
-                     u_foreach_bit(pi, c->remaining_mask) {
+                     u_foreach_bit64(pi, c->remaining_mask) {
                         const struct hk_dead_clear_plane *p =
                            &c->dc->planes[pi];
                         if (p->general_layout && p->storage_capable &&
@@ -3367,20 +3378,20 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                         continue;
                      }
                   }
-                  uint16_t consumed = 0;
+                  uint64_t consumed = 0;
                   if (consumer_ok) {
-                     u_foreach_bit(pi, c->remaining_mask) {
+                     u_foreach_bit64(pi, c->remaining_mask) {
                         if (hk_dead_clear_plane_matches_consumer(
                                cs, &zc, eff_w, eff_h, &c->dc->planes[pi]))
-                           consumed |= BITFIELD_BIT(pi);
+                           consumed |= BITFIELD64_BIT(pi);
                      }
                   }
 
-                  const uint16_t left_mask = c->remaining_mask & ~consumed;
+                  const uint64_t left_mask = c->remaining_mask & ~consumed;
                   /* Exact consumption does not consult att_bloom. Never
                    * carry an unmatched plane across a stale bloom. */
                   bool conflict = left_mask && alias_att_bloom_stale;
-                  u_foreach_bit(pi, consumed) {
+                  u_foreach_bit64(pi, consumed) {
                      const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
                      if (p->uab_layout_hidden &&
                          hk_dead_clear_consumer_vdm_may_pre_read_uab_plane(
@@ -3390,7 +3401,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                         break;
                      }
                   }
-                  u_foreach_bit(pi, left_mask) {
+                  u_foreach_bit64(pi, left_mask) {
                      const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
                      if (hk_dead_clear_vdm_touches_plane(cs, has_frag_atts,
                                                          is_fused_prod, p) ||
@@ -3425,7 +3436,8 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          }
 
          if (cs->dead_clear && !is_fused_prod && cs != uts_cs &&
-             !dead_clear_pet_mask[cur_idx] && hk_dead_clear_cs_eligible(cs)) {
+             !dead_clear_pet_mask[cur_idx] &&
+             hk_dead_clear_cs_eligible_ex(cs, true)) {
             const struct hk_dead_clear_info *dc = cs->dead_clear;
             const uint8_t dc_mark =
                MIN2(dc->att_only_expose_mark, cc->att_only_expose_count);
@@ -3472,8 +3484,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                *cand = (struct hk_dead_clear_cand){
                   .prod_idx = cur_idx,
                   .dc = dc,
-                  .remaining_mask =
-                     (uint16_t)BITFIELD_MASK(dc->plane_count),
+                  .remaining_mask = BITFIELD64_MASK(dc->plane_count),
                   .plane_avail_mask = 0,
                   .has_general = false,
                   .consumer_count = 0,
@@ -11145,6 +11156,7 @@ hk_queue_materialize_ts_aliases(
          if (extra_cdm) {
             mat_cb->sync.req[k][HK_SYNC_CDM].cut = hk_sync_later(
                mat_cb->sync.req[k][HK_SYNC_CDM].cut, extra_cdm);
+            mat_cb->sync.req_mask[HK_SYNC_CDM] |= BITFIELD_BIT(k);
          }
       }
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -11184,6 +11196,7 @@ hk_queue_materialize_ts_aliases(
             const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
             mat_cb->sync.req[comp_k][HK_SYNC_CDM].cut = hk_sync_later(
                mat_cb->sync.req[comp_k][HK_SYNC_CDM].cut, car);
+            mat_cb->sync.req_mask[HK_SYNC_CDM] |= HK_SYNC_COMPUTE;
          }
          mat_cb->sync.req_cdm_vdm_ta.cut = hk_ts_mat_remap_cs(
             mat_cb->sync.req_cdm_vdm_ta.cut, old_map, new_map, cb_streams);
@@ -11191,6 +11204,7 @@ hk_queue_materialize_ts_aliases(
       if (cb_last_carrier) {
          mat_cb->sync.last[stamp_k][HK_SYNC_CDM] = hk_sync_later(
             mat_cb->sync.last[stamp_k][HK_SYNC_CDM], cb_last_carrier);
+         mat_cb->sync.last_mask[HK_SYNC_CDM] |= HK_SYNC_STAMP;
          mat_cb->sync.last_any[HK_SYNC_CDM] = hk_sync_later(
             mat_cb->sync.last_any[HK_SYNC_CDM], cb_last_carrier);
       }
@@ -11668,13 +11682,29 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                 stream_count * sizeof(*combined_strip_mask));
          if (dev->host_qcopy_enabled && has_host_qcopy_candidates &&
              !hk_device_has_unpublished_qcopy_cdm(dev, queue) &&
-             !hk_queue_has_pending_external_wait_for_qreset(dev, queue) &&
-             hk_queue_submit_waits_internal(dev, queue, submit)) {
-            host_alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
-            stripped_qcopy = hk_host_qcopy_select_streams_for_dev(
-               dev, queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
-               submit->command_buffer_count, host_alias_gen, strip_mask,
-               fb_reasons, stream_count, &host_op_count);
+             !hk_queue_has_pending_external_wait_for_qreset(dev, queue)) {
+            bool can_wait = hk_queue_submit_waits_internal(dev, queue, submit);
+            /* An isolated copy can transfer a materialized binary fence onto
+             * empty_wait_syncobj. The host worker waits for that point before
+             * touching the destination. Do not move mixed submissions or
+             * future signals onto the worker behind an external wait. */
+            if (!can_wait && stream_count == 1 && !flush_sstt && !host_flush &&
+                !any_oq_ends && !submit->is_protected && !submit->signal_count &&
+                submit->wait_count == 1 && submit->waits[0].sync &&
+                !(vk_sync_get_flags(submit->waits[0].sync) & VK_SYNC_IS_TIMELINE)) {
+               bool unmaterialized;
+               hk_submit_classify_waits(dev, submit, true, NULL, &unmaterialized,
+                                        NULL);
+               can_wait = !unmaterialized;
+            }
+            if (can_wait) {
+               host_alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
+               stripped_qcopy = hk_host_qcopy_select_streams_for_dev(
+                  dev, queue,
+                  (struct hk_cmd_buffer *const *)submit->command_buffers,
+                  submit->command_buffer_count, host_alias_gen, strip_mask,
+                  fb_reasons, stream_count, &host_op_count);
+            }
          }
          if (dev->host_qreset_enabled && !queue->disallow_host_qreset &&
              has_host_qreset_candidates &&

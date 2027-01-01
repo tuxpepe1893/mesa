@@ -5,15 +5,15 @@
  * Geometry and tessellation stages on the CPU, for G17G.
  *
  * G17G cannot encode the geometry-assisted draw that poly builds (the
- * rasterization program and its draw), and it has no precompiled
- * tessellation kernels, so draws with either stage were dropped. Run every
+ * rasterization program and its draw), so those draws were dropped. Run every
  * stage before rasterization on the CPU with Gallium's draw module, and draw
  * its output vertices on the GPU through a vertex shader that passes them on
  * to the fragment shader. Transform feedback from the last stage is written
  * by the draw module's stream-output stage on the way.
  *
- * Tessellation runs here when the draw module can tessellate (an LLVM
- * build), otherwise on the GPU (agx_draw_patches, agx_m5_gpu_tess()).
+ * Tessellation runs on the GPU (agx_draw_patches), and here only if a geometry
+ * shader has to follow it and the draw module can tessellate, which takes LLVM
+ * (agx_m5_gpu_tess()).
  */
 
 #include <math.h>
@@ -73,6 +73,17 @@ struct swtnl_tgsi_sampler {
    unsigned nr_samplers;
 };
 
+/* A range of a storage buffer that the CPU stages access. They work on a
+ * copy: atomics need cacheable memory. */
+struct swtnl_ssbo_range {
+   struct pipe_resource *res;
+   unsigned start;
+   unsigned end;
+   struct pipe_transfer *transfer;
+   uint8_t *mapped;
+   uint8_t *shadow;
+};
+
 struct agx_swtnl_render {
    struct vbuf_render base;
    struct agx_context *ctx;
@@ -89,6 +100,9 @@ struct agx_swtnl_render {
    uint64_t slots;
    bool psiz;
 
+   /* The enabled clip planes, whose distances are among those slots */
+   uint8_t clip_planes;
+
    /* With a layered framebuffer: the attribute after all of those holding
     * the last stage's gl_Layer, and its byte offset in the vertex; -1 when
     * the stage writes none (every primitive goes to layer 0). */
@@ -100,22 +114,33 @@ struct agx_swtnl_render {
    uint16_t vertex_size, nr_vertices;
    enum mesa_prim prim;
 
-   /* What the draw produced, drawn on the GPU in one go at its end: the
-    * draw module hands its output over a primitive or a patch at a time. */
+   /* What the draw produced, drawn on the GPU at its end, or in portions if
+    * there is a lot of it: the draw module hands its output over a primitive
+    * or a patch at a time. */
    struct util_dynarray acc_vertices, acc_indices;
-   unsigned acc_count, cur_base;
+   unsigned acc_count, acc_vertex_size, cur_base;
    enum mesa_prim acc_prim;
+
+   /* The storage buffers of the draw in progress */
+   struct swtnl_ssbo_range *ssbo_ranges;
+   unsigned nr_ssbo_ranges;
 
    uint64_t written[PIPE_MAX_VERTEX_STREAMS];
    uint64_t generated[PIPE_MAX_VERTEX_STREAMS];
    struct pipe_query_data_pipeline_statistics statistics;
 };
 
+/* The most vertices, and the most indices, to collect before they are drawn:
+ * an upload and the indices into it have to stay well within 32 bits. */
+#define AGX_SWTNL_MAX_COLLECTED_BYTES (64u << 20)
+
 static struct agx_swtnl_render *
 agx_swtnl_render(struct vbuf_render *render)
 {
    return (struct agx_swtnl_render *)render;
 }
+
+static void swtnl_flush_portion(struct agx_swtnl_render *r);
 
 static const struct vertex_info *
 swtnl_get_vertex_info(struct vbuf_render *render)
@@ -129,6 +154,12 @@ swtnl_allocate_vertices(struct vbuf_render *render, uint16_t vertex_size,
 {
    struct agx_swtnl_render *r = agx_swtnl_render(render);
    size_t size = (size_t)vertex_size * nr_vertices;
+
+   /* All runs over the vertices collected so far are queued. */
+   if (r->acc_vertices.size &&
+       size > AGX_SWTNL_MAX_COLLECTED_BYTES -
+                 MIN2(r->acc_vertices.size, AGX_SWTNL_MAX_COLLECTED_BYTES))
+      swtnl_flush_portion(r);
 
    if (size == 0) {
       r->vertex_size = vertex_size;
@@ -186,6 +217,7 @@ swtnl_unmap_vertices(struct vbuf_render *render, uint16_t min_index,
       }
       memcpy(dst, r->vertices, bytes);
       r->acc_count += r->nr_vertices;
+      r->acc_vertex_size = r->vertex_size;
    }
 }
 
@@ -236,9 +268,13 @@ swtnl_destroy(struct vbuf_render *render)
 /* The vertex shader that hands the CPU's output vertices to the fragment
  * shader: attribute 0 is the position, then one vec4 per varying slot, then
  * the point size. The primitive ID and fog coordinate are 1-component
- * varyings carried in a vec4 attribute, and one component is passed on. */
+ * varyings carried in a vec4 attribute, and one component is passed on.
+ * The hardware clips with every clip distance that the shader declares, so it
+ * declares those up to the last one in clip_planes, and writes 0, which clips
+ * nothing, for the others among them. */
 static void *
-agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
+agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz,
+                         uint8_t clip_planes)
 {
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    agx_shader_wait_ready(fs);
@@ -250,9 +286,11 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
    if (nr_total > MIN3(PIPE_MAX_ATTRIBS, AGX_MAX_ATTRIBS, VERT_ATTRIB_EDGEFLAG))
       return NULL;
 
-   /* slots and psiz identify the layout; flat and linear the linkage */
-   const uint64_t key = _mesa_hash_data(&(uint64_t[]){slots, flat, linear, psiz},
-                                        4 * sizeof(uint64_t));
+   /* slots, psiz and clip_planes identify the layout; flat and linear the
+    * linkage */
+   const uint64_t key =
+      _mesa_hash_data(&(uint64_t[]){slots, flat, linear, psiz, clip_planes},
+                      5 * sizeof(uint64_t));
    if (!ctx->swtnl_vs)
       ctx->swtnl_vs = _mesa_hash_table_u64_create(NULL);
    if (!ctx->swtnl_vs)
@@ -266,6 +304,9 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
                                                   &agx_nir_options,
                                                   "G17G CPU vertex passthrough");
    gl_varying_slot order[PIPE_MAX_ATTRIBS];
+   const unsigned clip_distances = util_last_bit(clip_planes);
+   const unsigned disabled_planes =
+      BITFIELD_MASK(clip_distances) & ~clip_planes;
    unsigned nr = 0;
    order[nr++] = VARYING_SLOT_POS;
    u_foreach_bit64(slot, slots)
@@ -291,13 +332,19 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
       out->data.location = slot;
       out->data.driver_location = attrib;
 
-      nir_store_var(&b, out,
-                    nir_trim_vector(&b, nir_load_var(&b, in), out_comps),
-                    nir_component_mask(out_comps));
+      nir_def *value = nir_trim_vector(&b, nir_load_var(&b, in), out_comps);
+      if (slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1) {
+         const unsigned first = (slot - VARYING_SLOT_CLIP_DIST0) * 4;
+         u_foreach_bit(c, (disabled_planes >> first) & 0xf)
+            value =
+               nir_vector_insert_imm(&b, value, nir_imm_float(&b, 0.0f), c);
+      }
+      nir_store_var(&b, out, value, nir_component_mask(out_comps));
    }
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    b.shader->info.next_stage = MESA_SHADER_FRAGMENT;
+   b.shader->info.clip_distance_array_size = clip_distances;
    b.shader->info.known_interpolation_qualifiers = true;
    b.shader->info.linear_varyings = linear & slots;
    b.shader->info.perspective_varyings = slots & ~flat & ~linear;
@@ -383,7 +430,7 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
    if (nr_attribs > MIN2(PIPE_MAX_ATTRIBS, AGX_MAX_ATTRIBS))
       goto reset;
 
-   void *vs = agx_swtnl_passthrough_vs(ctx, r->slots, r->psiz);
+   void *vs = agx_swtnl_passthrough_vs(ctx, r->slots, r->psiz, r->clip_planes);
    if (!vs)
       goto reset;
 
@@ -402,7 +449,7 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
          .src_format = r->psiz && i == nr_attribs - 1
                           ? PIPE_FORMAT_R32_FLOAT
                           : PIPE_FORMAT_R32G32B32A32_FLOAT,
-         .src_stride = r->vertex_size,
+         .src_stride = r->acc_vertex_size,
       };
    }
    void *velems = pctx->create_vertex_elements_state(pctx, nr_attribs, elements);
@@ -444,8 +491,8 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
    } else {
       /* Each primitive goes to the layer its provoking vertex names. */
       const unsigned per_prim = mesa_vertices_per_prim(r->acc_prim);
-      if (per_prim > 0 && r->vertex_size >= sizeof(uint32_t) &&
-          r->layer_offset_B <= r->vertex_size - sizeof(uint32_t)) {
+      if (per_prim > 0 && r->acc_vertex_size >= sizeof(uint32_t) &&
+          r->layer_offset_B <= r->acc_vertex_size - sizeof(uint32_t)) {
          const unsigned provoking =
             ctx->rast && ctx->rast->base.flatshade_first ? 0 : per_prim - 1;
          const unsigned layers = util_framebuffer_get_num_layers(layered);
@@ -458,7 +505,7 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
                if (vidx >= nr_vertices)
                   continue;
                const size_t voff =
-                  (size_t)vidx * r->vertex_size + r->layer_offset_B;
+                  (size_t)vidx * r->acc_vertex_size + r->layer_offset_B;
                if (voff > r->acc_vertices.size ||
                    sizeof(uint32_t) > r->acc_vertices.size - voff)
                   continue;
@@ -498,6 +545,62 @@ reset:
    r->acc_count = r->cur_base = 0;
 }
 
+/* Map a storage buffer range and copy it for the CPU stages. This waits for
+ * the GPU where it uses the buffer. */
+static bool
+swtnl_map_ssbo(struct agx_context *ctx, struct swtnl_ssbo_range *sr,
+               unsigned usage)
+{
+   const unsigned len = sr->end - sr->start;
+
+   sr->mapped = (uint8_t *)pipe_buffer_map_range(
+      &ctx->base, sr->res, sr->start, len, usage, &sr->transfer);
+   if (!sr->mapped)
+      return false;
+
+   if (!sr->shadow)
+      sr->shadow = malloc(len);
+   if (!sr->shadow)
+      return false;
+
+   memcpy(sr->shadow, sr->mapped, len);
+   return true;
+}
+
+/* Give the GPU what the CPU stages left in a storage buffer range. */
+static void
+swtnl_unmap_ssbo(struct agx_context *ctx, struct swtnl_ssbo_range *sr,
+                 bool write)
+{
+   if (sr->mapped && sr->shadow && write)
+      memcpy(sr->mapped, sr->shadow, sr->end - sr->start);
+   if (sr->transfer)
+      pipe_buffer_unmap(&ctx->base, sr->transfer);
+   sr->transfer = NULL;
+   sr->mapped = NULL;
+}
+
+/* Draw what has been collected while the draw module still works on the draw.
+ * The fragment shader may use the storage buffers of the CPU stages, too: it
+ * gets what they have written so far, and they go on with what it leaves. */
+static void
+swtnl_flush_portion(struct agx_swtnl_render *r)
+{
+   for (unsigned k = 0; k < r->nr_ssbo_ranges; ++k)
+      swtnl_unmap_ssbo(r->ctx, &r->ssbo_ranges[k], true);
+
+   agx_swtnl_flush(r);
+
+   /* Wait for the GPU instead of moving the buffer: the draw has other
+    * mappings, which may be of the same one. */
+   for (unsigned k = 0; k < r->nr_ssbo_ranges; ++k) {
+      if (!swtnl_map_ssbo(r->ctx, &r->ssbo_ranges[k],
+                          PIPE_MAP_READ | PIPE_MAP_WRITE |
+                             TC_TRANSFER_MAP_NO_INVALIDATE))
+         mesa_loge_once("aurora: CPU vertex stages: a storage buffer could "
+                        "not be mapped again, writes to it are lost");
+   }
+}
 
 /* The list type a run of this primitive type is collected as: runs are
  * concatenated into one indexed draw, and concatenated strips, fans and
@@ -558,14 +661,18 @@ swtnl_collect(struct agx_swtnl_render *r, const uint16_t *indices,
       needed_indices = count > 2 ? (size_t)(count - 2) * 3 : 0;
    }
 
-   /* One GPU draw per primitive type: start over with this buffer. */
-   const bool switched = r->acc_indices.size && r->acc_prim != list;
-   const size_t base_indices = switched ? 0 : cur_indices;
+   /* One GPU draw per primitive type, and a limited one: start over with this
+    * buffer. */
+   const size_t max_indices = AGX_SWTNL_MAX_COLLECTED_BYTES / sizeof(uint32_t);
+   const bool restart =
+      cur_indices && (r->acc_prim != list || needed_indices > max_indices ||
+                      cur_indices > max_indices - needed_indices);
+   const size_t base_indices = restart ? 0 : cur_indices;
    if (needed_indices > UINT32_MAX / sizeof(uint32_t) - base_indices)
       return;
 
-   if (switched) {
-      agx_swtnl_flush(r);
+   if (restart) {
+      swtnl_flush_portion(r);
       const size_t bytes = (size_t)r->vertex_size * r->nr_vertices;
       if (!r->vertices || !bytes || bytes > UINT32_MAX)
          return;
@@ -575,6 +682,7 @@ swtnl_collect(struct agx_swtnl_render *r, const uint16_t *indices,
       memcpy(dst, r->vertices, bytes);
       r->cur_base = 0;
       r->acc_count = r->nr_vertices;
+      r->acc_vertex_size = r->vertex_size;
    }
 
    if (r->cur_base > UINT32_MAX - r->nr_vertices ||
@@ -796,6 +904,22 @@ swtnl_fetch_raw_texel(const struct swtnl_texture *t, unsigned lvl,
          raw[1] = raw[2] = 0;
          raw[3] = 1;
       }
+      return true;
+   }
+
+   const struct util_format_description *desc =
+      util_format_description(t->format);
+   if (desc->block.width > 1 || desc->block.height > 1) {
+      /* Compressed: decode the texel within its block. ETC2 and ASTC have no
+       * decoder here. */
+      util_format_fetch_rgba_func_ptr fetch =
+         util_format_fetch_rgba_func(t->format);
+      if (!fetch)
+         return false;
+      const uint8_t *block =
+         slice + (size_t)t->row_stride[lvl] * (y / desc->block.height) +
+         (size_t)(x / desc->block.width) * (desc->block.bits / 8);
+      fetch(raw, block, x % desc->block.width, y % desc->block.height);
       return true;
    }
 
@@ -2286,7 +2410,7 @@ agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *s
 
 /*
  * Does this draw take the CPU path? G17G, a geometry stage (or tessellation
- * the draw module can do, see agx_m5_gpu_tess()), and nothing the CPU copy
+ * that the GPU does not do, see agx_m5_gpu_tess()), and nothing the CPU copy
  * does not see: no textures, images or storage buffers before rasterization.
  *
  * A layered framebuffer is drawn a layer at a time (agx_g17g_layered_draw),
@@ -2323,8 +2447,7 @@ agx_swtnl_applies(struct agx_context *ctx)
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader && !vs_layer)
       return false;
 
-   /* The draw module tessellates only with LLVM: without it, tessellation
-    * runs on the GPU (agx_m5_gpu_tess()). */
+   /* Most tessellation runs on the GPU */
    if (ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
        agx_m5_gpu_tess(ctx))
       return false;
@@ -2530,6 +2653,22 @@ map_buffer(struct agx_context *ctx, struct pipe_resource *prsc, unsigned usage,
                                 transfer);
 }
 
+/* Usage of a mapping that the CPU stages write. Only the first one of a buffer
+ * may move it to new memory (agx_shadow()). A later one waits for the GPU, or
+ * the one before it would be left with the old memory. */
+static unsigned
+swtnl_write_usage(const struct pipe_resource **written, unsigned *nr_written,
+                  const struct pipe_resource *res)
+{
+   const unsigned usage = PIPE_MAP_READ | PIPE_MAP_WRITE;
+   for (unsigned i = 0; i < *nr_written; ++i) {
+      if (written[i] == res)
+         return usage | TC_TRANSFER_MAP_NO_INVALIDATE;
+   }
+   written[(*nr_written)++] = res;
+   return usage;
+}
+
 static enum mesa_prim
 agx_swtnl_output_prim(struct agx_context *ctx, enum mesa_prim mode)
 {
@@ -2560,19 +2699,16 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct draw_context *draw = ctx->swtnl_draw;
    struct agx_swtnl_render *r = agx_swtnl_render(ctx->swtnl_render);
    struct pipe_transfer *transfers[MESA_SHADER_FRAGMENT][PIPE_MAX_CONSTANT_BUFFERS] = {0};
-   struct swtnl_ssbo_range {
-      struct pipe_resource *res;
-      unsigned start;
-      unsigned end;
-      struct pipe_transfer *transfer;
-      uint8_t *mapped;
-      uint8_t *shadow;
-   } ssbo_ranges[MESA_SHADER_FRAGMENT * PIPE_MAX_SHADER_BUFFERS] = {0};
+   struct swtnl_ssbo_range
+      ssbo_ranges[MESA_SHADER_FRAGMENT * PIPE_MAX_SHADER_BUFFERS] = {0};
    unsigned nr_ssbo_ranges = 0;
    uint32_t ssbo_masks[MESA_SHADER_FRAGMENT] = {0};
    unsigned cb_masks[MESA_SHADER_FRAGMENT] = {0};
    struct pipe_transfer *vb_transfers[PIPE_MAX_ATTRIBS] = {0};
    struct pipe_transfer *so_transfers[PIPE_MAX_SO_BUFFERS] = {0};
+   const struct pipe_resource
+      *written[ARRAY_SIZE(ssbo_ranges) + ARRAY_SIZE(so_transfers)];
+   unsigned nr_written = 0;
    struct pipe_transfer *ib_transfer = NULL;
    struct draw_so_target targets[PIPE_MAX_SO_BUFFERS];
    struct draw_so_target *target_ptrs[PIPE_MAX_SO_BUFFERS] = {0};
@@ -2647,6 +2783,22 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
                     ~((uint64_t)sprite_coord_enable << VARYING_SLOT_TEX0);
 
    draw_prepare_shader_outputs(draw);
+
+   /* The GPU clips, so it needs the clip distances even if the fragment shader
+    * does not read them. Leave out disabled planes: the last stage need not
+    * write their distances, and keeps their values for transform feedback. */
+   struct agx_uncompiled_shader *last = gs ?: tes ?: vs;
+   r->clip_planes = ctx->rast->base.clip_plane_enable &
+                    BITFIELD_MASK(last->info.clip_distance_size);
+   if (draw_find_shader_output(draw, TGSI_SEMANTIC_CLIPDIST, 0) < 0)
+      r->clip_planes &= 0xf0;
+   if (draw_find_shader_output(draw, TGSI_SEMANTIC_CLIPDIST, 1) < 0)
+      r->clip_planes &= 0x0f;
+   if (r->clip_planes)
+      slots |= VARYING_BIT_CLIP_DIST0;
+   if (r->clip_planes & 0xf0)
+      slots |= VARYING_BIT_CLIP_DIST1;
+
    if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && (tes || gs)) {
       /* The GPU would count the primitives these stages output. A geometry
        * shader writes the ID itself; after tessellation it is the index of the
@@ -2693,56 +2845,6 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
-   static const struct pipe_vertex_element empty_elem = {0};
-   unsigned nr_velems =
-      MIN2(ctx->attributes->num_attribs,
-           (unsigned)ARRAY_SIZE(ctx->attributes->pipe));
-   draw_set_vertex_elements(draw, nr_velems,
-                            nr_velems ? ctx->attributes->pipe : &empty_elem);
-   const unsigned nr_vbs =
-      MIN2(util_last_bit(ctx->vb_mask), (unsigned)ARRAY_SIZE(vb_transfers));
-   draw_set_vertex_buffers(draw, nr_vbs, ctx->vertex_buffers);
-   for (unsigned i = 0; i < nr_vbs; ++i) {
-      const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[i];
-      const void *ptr = NULL;
-      size_t size = 0;
-
-      if (vb->is_user_buffer) {
-         ptr = vb->buffer.user;
-         size = ptr ? ~(size_t)0 : 0;
-      } else if (vb->buffer.resource) {
-         ptr = map_buffer(ctx, vb->buffer.resource, PIPE_MAP_READ,
-                          &vb_transfers[i]);
-         size = ptr ? vb->buffer.resource->width0 : 0;
-         mapped &= ptr != NULL;
-      }
-      draw_set_mapped_vertex_buffer(draw, i, ptr, size);
-   }
-
-   const void *indices = NULL;
-   if (info->index_size) {
-      unsigned available = 0;
-      if (info->index_size != 1 && info->index_size != 2 &&
-          info->index_size != 4) {
-         mapped = false;
-      } else if (info->has_user_indices) {
-         indices = info->index.user;
-         available = indices ? ~0u : 0;
-         mapped &= indices != NULL;
-      } else if (info->index.resource) {
-         indices = map_buffer(ctx, info->index.resource, PIPE_MAP_READ,
-                              &ib_transfer);
-         available = indices ? info->index.resource->width0 : 0;
-         mapped &= indices != NULL;
-      } else {
-         mapped = false;
-      }
-      draw_set_indexes(draw, indices, indices ? info->index_size : 0,
-                       available);
-   } else {
-      draw_set_indexes(draw, NULL, 0, 0);
-   }
-
    if (!draw->llvm) {
       for (unsigned t = 0; t < 2; ++t) {
          memset(r->tgsi_buffers[t].ptrs, 0, sizeof(r->tgsi_buffers[t].ptrs));
@@ -2755,16 +2857,13 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
+   /* First map what the stages write: this can move a buffer to new memory
+    * (agx_shadow()), and a mapping from before that would point to memory
+    * that is freed with the last batch that uses it. */
    for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
       struct agx_stage *stage = &ctx->stage[s];
       if (!stage->shader)
          continue;
-
-      cb_masks[s] = stage->cb_mask & BITFIELD_MASK(ARRAY_SIZE(transfers[s]));
-      u_foreach_bit(i, cb_masks[s]) {
-         mapped &= agx_cpu_bind_constant_buffer(ctx, draw, s, i,
-                                                &transfers[s][i]);
-      }
 
       /* Collect bound storage buffer ranges across all CPU stages first so
        * overlapping bindings to the same pipe_resource share one cacheable
@@ -2816,23 +2915,13 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* The executor's atomics (atomic counters, SSBO atomics) need cacheable
     * memory: on the write-combined BO mapping they raised SIGBUS (GLES31
     * opaque_type_indexing.atomic_counter.*_geometry). Map and shadow each
-    * merged range once and write it back once after draw_flush(). */
+    * merged range once and write it back once after draw_flush(), or between
+    * the portions of a large draw (swtnl_flush_portion()). */
    for (unsigned k = 0; k < nr_ssbo_ranges; ++k) {
-      struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
-      const unsigned len = sr->end - sr->start;
-      sr->mapped = (uint8_t *)pipe_buffer_map_range(
-         &ctx->base, sr->res, sr->start, len, PIPE_MAP_READ | PIPE_MAP_WRITE,
-         &sr->transfer);
-      if (!sr->mapped) {
+      if (!swtnl_map_ssbo(
+             ctx, &ssbo_ranges[k],
+             swtnl_write_usage(written, &nr_written, ssbo_ranges[k].res)))
          mapped = false;
-         continue;
-      }
-      sr->shadow = malloc(len);
-      if (sr->shadow) {
-         memcpy(sr->shadow, sr->mapped, len);
-      } else {
-         mapped = false;
-      }
    }
 
    for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
@@ -2869,6 +2958,102 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
             r->tgsi_buffers[tgsi_idx].ptrs[i] = ptr;
             r->tgsi_buffers[tgsi_idx].sizes[i] = ptr ? size : 0;
          }
+      }
+   }
+
+   const unsigned num_targets =
+      MIN2(ctx->streamout.num_targets, PIPE_MAX_SO_BUFFERS);
+   for (unsigned i = 0; i < num_targets && last->has_xfb_info; ++i) {
+      struct pipe_stream_output_target *tgt = ctx->streamout.targets[i];
+      if (!tgt)
+         continue;
+
+      struct agx_streamout_target *atgt = agx_so_target(tgt);
+      if (!tgt->buffer || !atgt->offset) {
+         mapped = false;
+         continue;
+      }
+
+      uint32_t offset_B = 0;
+      pipe_buffer_read(&ctx->base, atgt->offset, 0, 4, &offset_B);
+
+      struct pipe_stream_output_target clamped_tgt = *tgt;
+      clamped_tgt.buffer_size = agx_buffer_range_in_resource(
+         tgt->buffer, tgt->buffer_offset, tgt->buffer_size);
+
+      targets[i] = (struct draw_so_target){
+         .target = clamped_tgt,
+         .mapping = (void *)map_buffer(
+            ctx, tgt->buffer,
+            swtnl_write_usage(written, &nr_written, tgt->buffer),
+            &so_transfers[i]),
+         .internal_offset = offset_B,
+      };
+      mapped &= targets[i].mapping != NULL;
+      target_ptrs[i] = &targets[i];
+   }
+   draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
+                              target_ptrs);
+
+   static const struct pipe_vertex_element empty_elem = {0};
+   unsigned nr_velems =
+      MIN2(ctx->attributes->num_attribs,
+           (unsigned)ARRAY_SIZE(ctx->attributes->pipe));
+   draw_set_vertex_elements(draw, nr_velems,
+                            nr_velems ? ctx->attributes->pipe : &empty_elem);
+   const unsigned nr_vbs =
+      MIN2(util_last_bit(ctx->vb_mask), (unsigned)ARRAY_SIZE(vb_transfers));
+   draw_set_vertex_buffers(draw, nr_vbs, ctx->vertex_buffers);
+   for (unsigned i = 0; i < nr_vbs; ++i) {
+      const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[i];
+      const void *ptr = NULL;
+      size_t size = 0;
+
+      if (vb->is_user_buffer) {
+         ptr = vb->buffer.user;
+         size = ptr ? ~(size_t)0 : 0;
+      } else if (vb->buffer.resource) {
+         ptr = map_buffer(ctx, vb->buffer.resource, PIPE_MAP_READ,
+                          &vb_transfers[i]);
+         size = ptr ? vb->buffer.resource->width0 : 0;
+         mapped &= ptr != NULL;
+      }
+      draw_set_mapped_vertex_buffer(draw, i, ptr, size);
+   }
+
+   const void *indices = NULL;
+   if (info->index_size) {
+      unsigned available = 0;
+      if (info->index_size != 1 && info->index_size != 2 &&
+          info->index_size != 4) {
+         mapped = false;
+      } else if (info->has_user_indices) {
+         indices = info->index.user;
+         available = indices ? ~0u : 0;
+         mapped &= indices != NULL;
+      } else if (info->index.resource) {
+         indices = map_buffer(ctx, info->index.resource, PIPE_MAP_READ,
+                              &ib_transfer);
+         available = indices ? info->index.resource->width0 : 0;
+         mapped &= indices != NULL;
+      } else {
+         mapped = false;
+      }
+      draw_set_indexes(draw, indices, indices ? info->index_size : 0,
+                       available);
+   } else {
+      draw_set_indexes(draw, NULL, 0, 0);
+   }
+
+   for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
+      struct agx_stage *stage = &ctx->stage[s];
+      if (!stage->shader)
+         continue;
+
+      cb_masks[s] = stage->cb_mask & BITFIELD_MASK(ARRAY_SIZE(transfers[s]));
+      u_foreach_bit(i, cb_masks[s]) {
+         mapped &= agx_cpu_bind_constant_buffer(ctx, draw, s, i,
+                                                &transfers[s][i]);
       }
    }
 
@@ -2913,39 +3098,6 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
-   const unsigned num_targets =
-      MIN2(ctx->streamout.num_targets, PIPE_MAX_SO_BUFFERS);
-   struct agx_uncompiled_shader *last = gs ?: tes ?: vs;
-   for (unsigned i = 0; i < num_targets && last->has_xfb_info; ++i) {
-      struct pipe_stream_output_target *tgt = ctx->streamout.targets[i];
-      if (!tgt)
-         continue;
-
-      struct agx_streamout_target *atgt = agx_so_target(tgt);
-      if (!tgt->buffer || !atgt->offset) {
-         mapped = false;
-         continue;
-      }
-
-      uint32_t offset_B = 0;
-      pipe_buffer_read(&ctx->base, atgt->offset, 0, 4, &offset_B);
-
-      struct pipe_stream_output_target clamped_tgt = *tgt;
-      clamped_tgt.buffer_size = agx_buffer_range_in_resource(
-         tgt->buffer, tgt->buffer_offset, tgt->buffer_size);
-
-      targets[i] = (struct draw_so_target){
-         .target = clamped_tgt,
-         .mapping = (void *)map_buffer(ctx, tgt->buffer,
-                                       PIPE_MAP_READ | PIPE_MAP_WRITE,
-                                       &so_transfers[i]),
-         .internal_offset = offset_B,
-      };
-      mapped &= targets[i].mapping != NULL;
-      target_ptrs[i] = &targets[i];
-   }
-   draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
-                              target_ptrs);
    draw_collect_primitives_generated(draw, true);
    draw_collect_pipeline_statistics(draw, ctx->active_queries);
 
@@ -2956,6 +3108,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    util_dynarray_clear(&r->acc_vertices);
    util_dynarray_clear(&r->acc_indices);
    r->acc_count = r->cur_base = 0;
+   r->ssbo_ranges = ssbo_ranges;
+   r->nr_ssbo_ranges = nr_ssbo_ranges;
 
    /* A buffer or texture that could not be mapped or copied leaves the draw
     * out. */
@@ -3022,15 +3176,11 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          draw_set_mapped_shader_buffer(draw, s, i, NULL, 0);
    }
    for (unsigned k = 0; k < nr_ssbo_ranges; ++k) {
-      struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
-      if (sr->shadow) {
-         if (mapped)
-            memcpy(sr->mapped, sr->shadow, sr->end - sr->start);
-         free(sr->shadow);
-      }
-      if (sr->transfer)
-         pipe_buffer_unmap(&ctx->base, sr->transfer);
+      swtnl_unmap_ssbo(ctx, &ssbo_ranges[k], mapped);
+      free(ssbo_ranges[k].shadow);
    }
+   r->ssbo_ranges = NULL;
+   r->nr_ssbo_ranges = 0;
    draw_bind_vertex_shader(draw, NULL);
    draw_bind_tess_ctrl_shader(draw, NULL);
    draw_bind_tess_eval_shader(draw, NULL);
@@ -3053,6 +3203,12 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
     * shadow writeback can overwrite GPU updates. */
    if (mapped)
       agx_swtnl_flush(r);
+
+   /* Do not keep the memory of a draw as large as a portion. */
+   if (r->acc_vertices.capacity >= AGX_SWTNL_MAX_COLLECTED_BYTES)
+      util_dynarray_trim(&r->acc_vertices);
+   if (r->acc_indices.capacity >= AGX_SWTNL_MAX_COLLECTED_BYTES)
+      util_dynarray_trim(&r->acc_indices);
 
    if (mapped && ctx->active_queries) {
       for (unsigned s = 0; s < ARRAY_SIZE(ctx->tf_prims_generated); ++s) {

@@ -101,7 +101,7 @@ hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
 {
    if (info->borderColor != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
        info->borderColor != VK_BORDER_COLOR_INT_CUSTOM_EXT)
-      return info->borderColor;
+      return vk_sampler_effective_border_color(info);
 
    const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
       vk_find_struct_const(info->pNext,
@@ -577,8 +577,10 @@ hk_CreateSampler(VkDevice device,
     * scoped set checks and submit-time lazy-twin scans can stay O(1) zero
     * cost until needed. Publish before the sampler can reach a descriptor. */
    if (custom_border && !HK_PERF(dev, NOBORDER) &&
-       !p_atomic_read(&pdev->border_emulation))
+       !p_atomic_read(&pdev->border_emulation)) {
       p_atomic_set(&pdev->border_emulation, 1);
+      hk_twin_prebuild_start(dev);
+   }
 
    /* On Gen4 samplers and AGX3 hardware-bias samplers, software LOD-bias
     * lowering is deferred until a sampler with a non-zero (or NaN) mipLodBias

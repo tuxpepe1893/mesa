@@ -211,38 +211,40 @@ bool hk_vs_buffer_coverage_rect(const float pos[6][4],
 bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
                            enum hk_vs_cover_winding *winding);
 
+struct hk_shader_vs_info {
+   uint32_t attribs_read;
+   BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
+   bool use_prolog;
+   /* G17P/M5: the shader places the vertices of a direct draw on a
+    * triangle or convex quad covering the whole clip-space square in
+    * front of the viewer (hk_vs_analyze_coverage()). */
+   bool covers_clip_square;
+   /* Per-pipeline vertex input robustness (enum agx_robustness_level).
+    * Valid only when has_vertex_robustness is true; shader objects leave
+    * it false so draw-time prolog/index robustness derives from enabled
+    * device features. */
+   uint8_t vertex_robustness;
+   bool has_vertex_robustness;
+   /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
+    * gl_InstanceID separately: any instance read enters solely through
+    * gl_InstanceIndex (base_instance + instance_id). Consecutive
+    * indirect draws with identical vertex/index parameters and
+    * contiguous firstInstance can then coalesce into one instanced draw
+    * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
+   bool instance_index_only;
+   /* Detailed clip-space coverage shapes, independence flags and
+    * per-shape clip-space winding (struct hk_vs_cover_info). */
+   uint8_t covers_clip_mask;
+   uint8_t covers_clip_winding;
+   uint8_t covers_clip_z_mask;
+   float covers_clip_z;
+   struct hk_vs_position position;
+   struct hk_vs_position_note note;
+};
+
 struct hk_shader_info {
    union {
-      struct {
-         uint32_t attribs_read;
-         BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
-         bool use_prolog;
-         /* G17P/M5: the shader places the vertices of a direct draw on a
-          * triangle or convex quad covering the whole clip-space square in
-          * front of the viewer (hk_vs_analyze_coverage()). */
-         bool covers_clip_square;
-         /* Per-pipeline vertex input robustness (enum agx_robustness_level).
-          * Valid only when has_vertex_robustness is true; shader objects leave
-          * it false so draw-time prolog/index robustness derives from enabled
-          * device features. */
-         uint8_t vertex_robustness;
-         bool has_vertex_robustness;
-         /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
-          * gl_InstanceID separately: any instance read enters solely through
-          * gl_InstanceIndex (base_instance + instance_id). Consecutive
-          * indirect draws with identical vertex/index parameters and
-          * contiguous firstInstance can then coalesce into one instanced draw
-          * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
-         bool instance_index_only;
-         /* Detailed clip-space coverage shapes, independence flags and
-          * per-shape clip-space winding (struct hk_vs_cover_info). */
-         uint8_t covers_clip_mask;
-         uint8_t covers_clip_winding;
-         uint8_t covers_clip_z_mask;
-         float covers_clip_z;
-         struct hk_vs_position position;
-         struct hk_vs_position_note note;
-      } vs;
+      struct hk_shader_vs_info vs;
 
       struct {
          struct agx_interp_info interp;
@@ -631,6 +633,8 @@ hk_compute_has_texture_loop(const nir_shader *nir)
    return agx_compute_has_texture_loop(nir);
 }
 
+struct hk_first_fan_source;
+
 struct hk_shader {
    struct agx_shader_part b;
 
@@ -639,10 +643,16 @@ struct hk_shader {
    struct hk_shader *static_tests_variant;
    /* AGX3 fragment main that folded the first-provoking-fan coefficient
     * select (info.fs.needs_first_fan_variant): the same shader with that
-    * select kept, which draws rasterizing a triangle fan with the first
-    * vertex provoking bind instead (hk_bound_fs()). Owned, serialized with
-    * this shader. */
+    * select kept, compiled lazily from first_fan_source on the first draw
+    * that rasterizes a first-provoking triangle fan (hk_bound_fs()).
+    * Published via __ATOMIC_RELEASE once complete; owned, serialized with
+    * this shader (compiled form or deferred source). */
    struct hk_shader *first_fan_variant;
+   /* Deferred compile inputs for first_fan_variant when
+    * info.fs.needs_first_fan_variant is set. Owned by this hk_shader and
+    * immutable after creation (apart from its internal build lock) until
+    * hk_shader_destroy(). */
+   struct hk_first_fan_source *first_fan_source;
    /* Root table prefix a compute shader (or native HAL200 graphics shader)
     * reads (whole table for other stages, zero when unmeasured); serialized
     * after hk_shader_info. */
@@ -1506,11 +1516,23 @@ enum hk_reopt_tier {
    HK_REOPT_TIER_HOT = 3,
 };
 
+enum hk_reopt_work_flags {
+   /* Compute or ray-tracing stage, or ray traversal inside the shader. */
+   HK_REOPT_WORK_COMPUTE_OR_RT = 1u << 0,
+   /* Fragment stage (pixel-rate heavy). */
+   HK_REOPT_WORK_FRAGMENT      = 1u << 1,
+   /* Tier-0 shader contains at least one loop. */
+   HK_REOPT_WORK_HAS_LOOPS     = 1u << 2,
+   /* Tier-0 shader spilled registers or used scratch memory. */
+   HK_REOPT_WORK_SPILLS        = 1u << 3,
+};
+
 struct hk_reopt_prio_key {
    uint32_t use_count;
    uint32_t last_use_epoch;
    size_t nir_size;
    uint64_t seq;
+   uint8_t work_flags;
 };
 
 static inline uint32_t
@@ -1533,6 +1555,29 @@ hk_reopt_tier_for(const struct hk_reopt_prio_key *k, uint32_t cur_epoch)
    return recent ? HK_REOPT_TIER_WARM : HK_REOPT_TIER_STALE_ONCE;
 }
 
+static inline uint64_t
+hk_reopt_work_weight(const struct hk_reopt_prio_key *k)
+{
+   /* Approximate per-invocation GPU work and Tier-0 -> Tier-1 speedup
+    * headroom. Large active compute/RT/fragment shaders with loops or Tier-0
+    * spills dominate frame time and benefit most from Tier-1 re-optimization,
+    * so prioritize heavy work rather than penalizing large NIRs by dividing
+    * by nir_size. Clamped to <= 163840 (< 2^18) so use_count * weight fits
+    * safely in uint64_t (32-bit * 18-bit <= 50 bits). */
+   const uint64_t size_kib =
+      CLAMP((uint64_t)(k->nir_size >> 10), 8ull, 16384ull);
+   uint64_t mult = 1u;
+   if (k->work_flags & HK_REOPT_WORK_COMPUTE_OR_RT)
+      mult += 3u;
+   else if (k->work_flags & HK_REOPT_WORK_FRAGMENT)
+      mult += 1u;
+   if (k->work_flags & HK_REOPT_WORK_HAS_LOOPS)
+      mult += 2u;
+   if (k->work_flags & HK_REOPT_WORK_SPILLS)
+      mult += 4u;
+   return size_kib * mult;
+}
+
 /* Return true when candidate `a` should be compiled before `b`. */
 static inline bool
 hk_reopt_outranks(const struct hk_reopt_prio_key *a,
@@ -1553,16 +1598,20 @@ hk_reopt_outranks(const struct hk_reopt_prio_key *a,
    }
 
    if (ta >= HK_REOPT_TIER_WARM) {
-      /* Cost-efficiency ratio: higher use_count / max(nir_size, 8 KiB) first
-       * so hot medium-sized shaders upgrade rapidly while keeping large active
-       * kernels ahead of all lower tiers. Cross-multiplication avoids integer
-       * truncation and cannot overflow uint64_t (32-bit * 30-bit <= 62 bits). */
-      const uint64_t a_cost = CLAMP((uint64_t)a->nir_size, 8192ull, 1ull << 30);
-      const uint64_t b_cost = CLAMP((uint64_t)b->nir_size, 8192ull, 1ull << 30);
-      const uint64_t lhs = (uint64_t)a->use_count * b_cost;
-      const uint64_t rhs = (uint64_t)b->use_count * a_cost;
-      if (lhs != rhs)
-         return lhs > rhs;
+      /* Prioritize hot heavy shaders by total expected work (use_count *
+       * work_weight) so large compute/RT/loop/spilling shaders upgrade ahead
+       * of tiny low-impact shaders instead of starving at the tail. */
+      const uint64_t wa = hk_reopt_work_weight(a);
+      const uint64_t wb = hk_reopt_work_weight(b);
+      const uint64_t sa = (uint64_t)a->use_count * wa;
+      const uint64_t sb = (uint64_t)b->use_count * wb;
+      if (sa != sb)
+         return sa > sb;
+      if (wa != wb)
+         return wa > wb;
+      if (a->nir_size != b->nir_size)
+         return a->nir_size > b->nir_size;
+      return a->seq < b->seq;
    }
 
    if (a->nir_size != b->nir_size)
@@ -1739,16 +1788,17 @@ struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
 struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
 
-/* Build now the LOD-bias twin that dispatching a compute shader would build
+/* Build the LOD-bias twin that binding or dispatching a shader would build
  * while recording. False if a twin it needs cannot be built. */
 bool hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj);
 
-/* The LOD-bias twin of a ray tracing kernel or a large ray-query shader takes
- * up to minutes to compile, and recording needs them one after another. So
- * once a biased sampler exists, build those of every live large compute shader
- * on dev->rt_compile_queue. Recording waits only for a twin whose build is
- * running and builds one that has not started itself. */
-#define HK_TWIN_PREBUILD_MIN_CODE_B (128u * 1024u)
+/* Compiling LOD-bias twins on the recording thread stalls frame delivery when a
+ * biased sampler arrives after shaders have already been created (both large
+ * ray-tracing/compute kernels and graphics fragment/vertex shaders). Once a
+ * biased sampler exists, prebuild twins for live shaders above this code-size
+ * threshold on dev->rt_compile_queue. Recording waits only for a twin whose
+ * build is running and builds one that has not started itself. */
+#define HK_TWIN_PREBUILD_MIN_CODE_B (2u * 1024u)
 
 void hk_twin_prebuild_init(struct hk_device *dev);
 void hk_twin_prebuild_finish(struct hk_device *dev);
@@ -1794,6 +1844,12 @@ struct hk_api_shader *hk_per_vertex_twin(struct hk_device *dev,
 VkResult hk_fs_build_sample_variant(struct hk_device *dev,
                                     struct hk_api_shader *obj,
                                     unsigned samples);
+
+/* Lazily compile (or load from disk cache) the first-provoking-fan form of
+ * fragment main `main` when info.fs.needs_first_fan_variant is set.
+ * Thread-safe; a no-op if not needed or already published. */
+VkResult hk_fs_build_first_fan_variant(struct hk_device *dev,
+                                       struct hk_shader *main);
 
 /* Whether variant `idx` of a fragment shader has been completely published
  * and is safe to read locklessly (acquire-loads sample_source->ready_mask
@@ -2559,6 +2615,56 @@ hk_cmat_has_native_f16_accum(enum agx_isa_encoding enc, bool gemm16,
                                   enc == AGX_ISA_ENCODING_AGX3C ||
                                   enc == AGX_ISA_ENCODING_AGX3D;
    return native_f16_accum8 && (size == 8 || !gemm16);
+}
+
+struct hk_cmat_wg_shape {
+   uint32_t wg_invocations;
+   uint32_t m_gran, n_gran, k_gran;
+};
+
+/* Return the supported workgroup-scope cooperative-matrix granularities.
+ * Floating-point configs expose 32x16@64 (always 16x16 per subgroup) plus
+ * 32x16@128 and 32x32@256 (whose 1x1 minimums fall back to 8x8 tiles while
+ * larger multiples use 16x16 tiles). Integer configs (iGeMM16x16x16) have no
+ * 8x8 fallback and require shapes whose 1x1 minimum splits into 16x16
+ * subgroup tiles. */
+static inline const struct hk_cmat_wg_shape *
+hk_cmat_wg_shape_table(bool gemm16, bool is_int8, unsigned *count)
+{
+   static const struct hk_cmat_wg_shape fp_shapes[] = {
+      {64, 32, 16, 16},
+      {128, 32, 16, 16},
+      {256, 32, 32, 16},
+   };
+   static const struct hk_cmat_wg_shape int8_shapes[] = {
+      {64, 32, 16, 16},
+      {128, 32, 32, 16},
+      {256, 64, 32, 16},
+   };
+   if (is_int8) {
+      if (!gemm16) {
+         *count = 0;
+         return NULL;
+      }
+      *count = ARRAY_SIZE(int8_shapes);
+      return int8_shapes;
+   }
+   *count = ARRAY_SIZE(fp_shapes);
+   return fp_shapes;
+}
+
+static inline uint32_t
+hk_cmat_max_workgroup_size(void)
+{
+   unsigned n_fp = 0, n_i8 = 0;
+   const struct hk_cmat_wg_shape *fp = hk_cmat_wg_shape_table(true, false, &n_fp);
+   const struct hk_cmat_wg_shape *i8 = hk_cmat_wg_shape_table(true, true, &n_i8);
+   uint32_t max_size = 0;
+   for (unsigned i = 0; i < n_fp; ++i)
+      max_size = MAX2(max_size, fp[i].wg_invocations);
+   for (unsigned i = 0; i < n_i8; ++i)
+      max_size = MAX2(max_size, i8[i].wg_invocations);
+   return max_size;
 }
 
 static inline bool
